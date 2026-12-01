@@ -42,9 +42,9 @@ bool SameReport(const std::string &a, const std::string &b);
 
 using SendReport = std::function<std::string(ReportCall, const std::string &report_path)>;
 
-//! Runs one statement through the JSON model, with its fallback: duplicate
-//! names (ORA-00918) and types JSON_OBJECT does not write (ORA-40654: ROWID, LONG, XMLTYPE) go
-//! through `xmlgen_report`; the types also as RAW when that one cannot run it.
+//! Runs one statement through the JSON model. Types JSON_OBJECT does not write
+//! (ORA-40654: ROWID, LONG, XMLTYPE) go through `xmlgen_report`, or as RAW when
+//! that one cannot run the statement.
 std::string ExecuteJsonReport(const std::string &json_report, const std::string &xmlgen_report,
                               const SendReport &send);
 

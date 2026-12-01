@@ -37,6 +37,9 @@ struct ParsedReport {
 //! Throws if the response is not a report -- a SOAP fault included.
 std::string ExtractReportXML(const std::string &soap_xml);
 
+//! Rows are keyed by name, so of two columns of one name only one would be left.
+[[noreturn]] void ThrowDuplicateColumn(const std::string &name);
+
 //! Parses the decoded payload into rows plus the column list.
 //!
 //! The payload nests two documents: each <RESULT> element's *text* is itself an

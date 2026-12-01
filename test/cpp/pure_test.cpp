@@ -1703,18 +1703,22 @@ void TestJsonReportFallbacks() {
 		});
 	};
 	CHECK(run("", "", "/x.xdo") == "ABS");
-	for (const std::string refusal : {"ORA-00918: ambiguous", "ORA-40654: type"}) {
-		CHECK(run(refusal, "", "/x.xdo") == "XMLGEN");
-		CHECK(Throws([&]() { run(refusal, "ORA-01722: number", "/x.xdo"); }));
-		CHECK(Throws([&]() { run(refusal, "401", "/x.xdo"); }));
-	}
-	CHECK(run("ORA-40654: type", "", "/J.xdo") == "RAW");
-	CHECK(run("ORA-40654: type", "Report definition not found", "/x.xdo") == "RAW");
+	const std::string type = "ORA-40654: type";
+	CHECK(run(type, "", "/x.xdo") == "XMLGEN");
+	CHECK(Throws([&]() { run(type, "ORA-01722: number", "/x.xdo"); }));
+	CHECK(Throws([&]() { run(type, "401", "/x.xdo"); }));
+	CHECK(run(type, "", "/J.xdo") == "RAW");
+	CHECK(run(type, "Report definition not found", "/x.xdo") == "RAW");
 	CHECK(calls == "ABS/j.xdo XMLGEN/x.xdo RAW/j.xdo ");
-	// Never duplicate names: RAW would keep one of the two.
-	CHECK(Throws([&]() { run("ORA-00918: ambiguous", "", "/J.xdo"); }));
-	CHECK(Throws([&]() { run("ORA-00918: ambiguous", "Report definition not found", "/x.xdo"); }));
-	CHECK(calls == "ABS/j.xdo XMLGEN/x.xdo ");
+	// Duplicate names are refused by every model; asking the next is a waste.
+	std::string refusal;
+	try {
+		run("ORA-00918: ambiguous", "", "/x.xdo");
+	} catch (const ofquack::QueryRejectedError &error) {
+		refusal = error.what();
+	}
+	CHECK(Contains(refusal, "ORA-00918") && Contains(refusal, "aliases"));
+	CHECK(calls == "ABS/j.xdo ");
 	CHECK(Throws([&]() { run("ORA-00904: invalid", "", "/x.xdo"); }));
 	CHECK(calls == "ABS/j.xdo ");
 }
@@ -1775,6 +1779,11 @@ void TestXmlgenLayoutKeepsValuesVerbatim() {
 	                "  &lt;N xsi:nil = \"true\"/&gt;\r\n &lt;/ROW&gt;\r\n&lt;/ROWSET&gt;\r\n</RESULT>\r\n</G_1>\r\n</DATA_DS>\r\n")
 	          .rows[0]
 	          .at("A") == "&lt;");
+	// Two columns of one name, one of them NULL, in the layout and out of it.
+	CHECK(Throws([&]() {
+		ParseRows(MakeReportXML(escape("<ROWSET>\n <ROW>\n  <ID>1</ID>\n  <ID xsi:nil = \"true\"/>\n </ROW>\n</ROWSET>\n")));
+	}));
+	CHECK(Throws([&]() { ParseRows(MakeReportXML(escape("<ROWSET><ROW><ID>1</ID><ID/></ROW></ROWSET>"))); }));
 	// No rows is an answer.
 	CHECK(ParseRows(MakeReportXML(escape("<ROWSET>\n</ROWSET>\n"))).rows.empty());
 }

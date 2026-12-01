@@ -114,6 +114,8 @@ std::string ExecuteOrThrow(ofquack::FusionTransport &transport, const std::strin
 ofquack::ParsedReport ParseResponseOrThrow(const std::string &soap_xml, const std::string &sql) {
 	try {
 		return ofquack::ParseRows(ofquack::ExtractReportXML(soap_xml));
+	} catch (const ofquack::FusionError &error) {
+		ThrowFusionError(error, sql);
 	} catch (const std::runtime_error &parse_error) {
 		const auto reported = ofquack::DescribeFailure(soap_xml);
 		if (!reported.empty()) {

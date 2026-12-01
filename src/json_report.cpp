@@ -366,7 +366,7 @@ void ReadRawRow(Cursor &cursor, ParsedReport &report, ReportRow &row) {
 		// NULLs are left out, so which of two equal names a value is for cannot
 		// be told; keeping either would be a guess.
 		if (!row.emplace(name, std::move(value)).second) {
-			throw std::runtime_error("The result has two columns named " + name + "; give them aliases");
+			ThrowDuplicateColumn(name);
 		}
 		AddColumn(report, name);
 	}

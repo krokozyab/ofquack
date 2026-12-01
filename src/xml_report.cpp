@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "base64.h"
+#include "ofquack/errors.hpp"
 #include "ofquack/json_report.hpp"
 
 #include <stdexcept>
@@ -369,8 +370,10 @@ private:
 				value = text.substr(start, at - start);
 				at += close.size();
 			}
+			if (!row.emplace(name, std::move(value)).second) {
+				ThrowDuplicateColumn(name);
+			}
 			names.push_back(name);
-			row[name] = std::move(value);
 		}
 		return true;
 	}
@@ -478,6 +481,10 @@ std::string ExtractReportXML(const std::string &soap_xml) {
 	return base64_decode(std::string(report_bytes->GetText()));
 }
 
+void ThrowDuplicateColumn(const std::string &name) {
+	throw QueryRejectedError("The result has two columns named " + name + "; give them aliases");
+}
+
 ParsedReport ParseRows(const std::string &xml) {
 	if (IsJsonReport(xml)) {
 		return ParseJsonReport(xml);
@@ -581,7 +588,9 @@ ParsedReport ParseRows(const std::string &xml) {
 				if (seen_columns.insert(name).second) {
 					report.columns.push_back(name);
 				}
-				parsed[std::move(name)] = text ? text : "";
+				if (!parsed.emplace(name, text ? text : "").second) {
+					ThrowDuplicateColumn(name);
+				}
 			}
 			report.rows.push_back(std::move(parsed));
 		}

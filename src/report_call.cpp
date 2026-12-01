@@ -91,12 +91,14 @@ bool SameReport(const std::string &a, const std::string &b) {
 // shows up in practice.
 std::string ExecuteJsonReport(const std::string &json_report, const std::string &xmlgen_report,
                               const SendReport &send) {
-	std::string refusal;
 	try {
 		return send(ReportCall::ABS, json_report);
 	} catch (const QueryRejectedError &error) {
-		refusal = error.what();
-		if (refusal.find("ORA-00918") == std::string::npos && refusal.find("ORA-40654") == std::string::npos) {
+		const std::string refusal = error.what();
+		if (refusal.find("ORA-00918") != std::string::npos) {
+			throw QueryRejectedError(refusal + ". Give columns of the same name aliases");
+		}
+		if (refusal.find("ORA-40654") == std::string::npos) {
 			throw;
 		}
 	}
@@ -110,10 +112,6 @@ std::string ExecuteJsonReport(const std::string &json_report, const std::string 
 		} catch (const PermanentError &) {
 			// Not deployed, or the SQL is too long for it.
 		}
-	}
-	// The raw cursor leaves NULLs out, so of two columns of one name it loses one.
-	if (refusal.find("ORA-00918") != std::string::npos) {
-		throw QueryRejectedError(refusal + ". Give columns of the same name aliases");
 	}
 	return send(ReportCall::RAW, json_report);
 }

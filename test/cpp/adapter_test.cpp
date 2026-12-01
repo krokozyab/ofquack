@@ -331,6 +331,13 @@ void TestJsonModelRowsAreTyped() {
 	auto empty = RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT 1 FROM T'" + options);
 	CHECK(empty->RowCount() == 0);
 	CHECK(empty->names[0] == "ID");
+
+	// Duplicate names are the statement's fault, whichever model says so.
+	script.response = MakeSoapResponse(MakeReportXML(
+	    "&lt;ROWSET&gt;&lt;ROW&gt;&lt;ID&gt;1&lt;/ID&gt;&lt;ID&gt;2&lt;/ID&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+	auto doubled = connection.Query("SELECT * FROM oracle_fusion_query('SELECT 1 FROM T'" + options);
+	CHECK(doubled->HasError() && doubled->ErrorCode() == ofquack::error_code::QUERY_REJECTED);
+	CHECK(doubled->GetError().find("aliases") != std::string::npos);
 }
 
 //! The password must not be readable through duckdb_secrets(). Note this hides
