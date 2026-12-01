@@ -17,10 +17,6 @@ bool IsJsonReport(const std::string &payload);
 //! is read by JSON grammar, never by its closing tag.
 ParsedReport ParseJsonReport(const std::string &payload);
 
-//! A JSON string value as the text the rest of the extension types by:
-//! `2024-09-16T18:24:53` (a DATE) as `2024-09-16 18:24:53.000000`.
-std::string JsonValueText(const std::string &text);
-
 //! A JSON number as Oracle prints a NUMBER: plain digits, `.5` not `0.5`.
 std::string OracleNumberText(const std::string &token);
 

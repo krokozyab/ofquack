@@ -21,7 +21,7 @@ const std::vector<std::pair<std::string, std::string>> &SecuredViewMappings();
 //!
 //! Whole-word and case-insensitive, or exact when quoted. Names inside string
 //! literals are left alone: a table name is not the same thing as a value that
-//! happens to spell one.
+//! happens to spell one. So are output aliases.
 std::string ApplySecuredViews(const std::string &sql);
 
 } // namespace ofquack

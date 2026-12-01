@@ -108,7 +108,8 @@ waiting for a person.
 Deploying `RP_ARB2_V3.xdo` next to `RP_ARB.xdo` is enough to switch to it, after a restart of a process that already
 looked. A statement it cannot run (duplicate column names, `ROWID`, `LONG`, `XMLTYPE`) goes through `REPORT_PATH`
 instead, so keeping both deployed is best. `REPORT_PATH` may also be `RP_ARB2_V3.xdo` itself; such statements then
-come with BI Publisher's column names and timestamps to the millisecond.
+come with BI Publisher's column names and timestamps to the millisecond, except that duplicate column names are refused:
+give them aliases.
 
 `duckdb_secrets()` lists your secrets with `PASSWORD` and `TOKEN` redacted.
 

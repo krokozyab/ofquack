@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -29,9 +30,10 @@ std::vector<std::string> JsonSqlChunks(const std::string &sql);
 //! longer than the data model takes.
 std::string BuildReportCall(ReportCall call, const std::string &sql, const std::string &report_path);
 
-//! Whether a report is there for this user, as a SOAP body and its answer.
+//! Whether a report is there for this user, as a SOAP body and its answer;
+//! empty when the response, a fault say, does not answer.
 std::string BuildReportExists(const std::string &report_path);
-bool ReportExistsAnswer(const std::string &response);
+std::optional<bool> ReportExistsAnswer(const std::string &response);
 
 //! RP_ARB2_V3.xdo in the folder of `report_path`.
 std::string JsonReportNextTo(const std::string &report_path);
@@ -42,7 +44,7 @@ using SendReport = std::function<std::string(ReportCall, const std::string &repo
 
 //! Runs one statement through the JSON model, with its fallback: duplicate
 //! names (ORA-00918) and types JSON_OBJECT does not write (ORA-40654: ROWID, LONG, XMLTYPE) go
-//! through `xmlgen_report`, or as RAW when that one cannot run the statement.
+//! through `xmlgen_report`; the types also as RAW when that one cannot run it.
 std::string ExecuteJsonReport(const std::string &json_report, const std::string &xmlgen_report,
                               const SendReport &send);
 

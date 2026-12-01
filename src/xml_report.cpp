@@ -295,17 +295,18 @@ public:
 			return false;
 		}
 		const auto end = text.find('>', at);
-		if (end == std::string::npos || end + 1 >= text.size() || text[end + 1] != '\n') {
+		if (end == std::string::npos) {
 			return false;
 		}
-		at = end + 2;
-		return StartsWith(" <ROW>\n") || StartsWith("</ROWSET>");
+		at = end + 1;
+		eol = StartsWith("\r\n") ? "\r\n" : "\n";
+		return Accept(eol) && (StartsWith(" <ROW>" + eol) || StartsWith("</ROWSET>"));
 	}
 
 	//! Appends the rows. False when the text ends before the ROWSET does; rows
 	//! that arrived whole are kept. Throws when it is damaged rather than cut.
 	bool Read(ParsedReport &report, std::unordered_set<std::string> &seen_columns) {
-		while (Accept(" <ROW>\n")) {
+		while (Accept(" <ROW>" + eol)) {
 			ReportRow row;
 			std::vector<std::string> names;
 			if (!ReadRow(row, names)) {
@@ -338,22 +339,22 @@ private:
 	}
 
 	bool ReadRow(ReportRow &row, std::vector<std::string> &names) {
-		while (!Accept(" </ROW>\n")) {
+		while (!Accept(" </ROW>" + eol)) {
 			if (!Accept("  <")) {
 				return false;
 			}
-			const auto end = text.find_first_of(" />\n", at);
+			const auto end = text.find_first_of(" />\r\n", at);
 			if (end == std::string::npos || end == at) {
 				return false;
 			}
 			const auto name = text.substr(at, end - at);
 			at = end;
 			std::string value;
-			if (!Accept(" xsi:nil = \"true\"/>\n") && !Accept("/>\n")) {
+			if (!Accept(" xsi:nil = \"true\"/>" + eol) && !Accept("/>" + eol)) {
 				if (!Accept(">")) {
 					return false;
 				}
-				const auto close = "</" + name + ">\n";
+				const auto close = "</" + name + ">" + eol;
 				const auto start = at;
 				for (;; at++) {
 					at = text.find(close, at);
@@ -361,7 +362,7 @@ private:
 						at = text.size();
 						return false;
 					}
-					if (StartsWith("  <", close.size()) || StartsWith(" </ROW>\n", close.size())) {
+					if (StartsWith("  <", close.size()) || StartsWith(" </ROW>" + eol, close.size())) {
 						break;
 					}
 				}
@@ -387,6 +388,7 @@ private:
 	}
 
 	const std::string &text;
+	std::string eol;
 	size_t at = 0;
 };
 

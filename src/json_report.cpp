@@ -186,7 +186,7 @@ private:
 	std::string ReadValue() {
 		switch (Peek()) {
 		case '"':
-			return JsonValueText(ReadString());
+			return ReadString();
 		case '{':
 		case '[':
 			return ReadNested();
@@ -326,22 +326,6 @@ Cursor::Object ReadElement(Cursor &cursor, const std::string &element) {
 	return object;
 }
 
-//! A DATE or TIMESTAMP of the RAW cursor, …T01:02:03.123+00:00, in our form.
-std::string CursorValueText(std::string text) {
-	if (text.size() != 29 || text[10] != 'T' || text.compare(23, 6, "+00:00") != 0) {
-		return text;
-	}
-	static const std::string SHAPE = "dddd-dd-ddTdd:dd:dd.ddd";
-	for (size_t i = 0; i < SHAPE.size(); i++) {
-		if (SHAPE[i] == 'd' ? !IsDigit(text[i]) : text[i] != SHAPE[i]) {
-			return text;
-		}
-	}
-	text.resize(23);
-	text[10] = ' ';
-	return text;
-}
-
 //! Steps into data set `name`; false when it is empty or absent.
 bool EnterDataSet(Cursor &cursor, const std::string &name) {
 	cursor.SkipSpace();
@@ -377,10 +361,14 @@ void ReadRawRow(Cursor &cursor, ParsedReport &report, ReportRow &row) {
 		std::string value;
 		if (!cursor.Accept("/>")) {
 			cursor.Expect(">");
-			value = CursorValueText(UnescapeXml(cursor.Through("</" + name + ">")));
+			value = UnescapeXml(cursor.Through("</" + name + ">"));
+		}
+		// NULLs are left out, so which of two equal names a value is for cannot
+		// be told; keeping either would be a guess.
+		if (!row.emplace(name, std::move(value)).second) {
+			throw std::runtime_error("The result has two columns named " + name + "; give them aliases");
 		}
 		AddColumn(report, name);
-		row[name] = std::move(value);
 	}
 }
 
@@ -442,29 +430,6 @@ ParsedReport ParseJsonReport(const std::string &payload) {
 		report.truncated_at_bytes = payload.size();
 	}
 	return report;
-}
-
-std::string JsonValueText(const std::string &text) {
-	// JSON_OBJECT writes six fraction digits (nine for TIMESTAMP(9)) or none;
-	// any other fraction is text that only looks like a timestamp.
-	static const std::string SHAPE = "dddd-dd-ddTdd:dd:dd";
-	if (text.size() < SHAPE.size()) {
-		return text;
-	}
-	for (size_t i = 0; i < SHAPE.size(); i++) {
-		if (SHAPE[i] == 'd' ? !IsDigit(text[i]) : text[i] != SHAPE[i]) {
-			return text;
-		}
-	}
-	const bool utc = text.back() == 'Z';
-	auto fraction = text.substr(SHAPE.size(), text.size() - SHAPE.size() - (utc ? 1 : 0));
-	if (fraction.empty()) {
-		fraction = ".000000";
-	} else if (fraction[0] != '.' || (fraction.size() != 7 && fraction.size() != 10) ||
-	           !std::all_of(fraction.begin() + 1, fraction.end(), IsDigit)) {
-		return text;
-	}
-	return text.substr(0, 10) + " " + text.substr(11, 8) + fraction + (utc ? " +00:00" : "");
 }
 
 std::string OracleNumberText(const std::string &token) {

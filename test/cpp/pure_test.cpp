@@ -708,6 +708,10 @@ void TestKeyLiterals() {
 
 	CHECK(KeyLiteral(KeyKind::ROWID, "AAAR3sAAEAAAACXAAA") == "CHARTOROWID('AAAR3sAAEAAAACXAAA')");
 	CHECK(KeyLiteral(KeyKind::ROWID, "") == "");
+	// A zone cannot be written back, and RAW's fraction is cut: no seek.
+	CHECK(ofquack::KeyLiteral(ofquack::KeyKind::TIMESTAMP, "2026-01-01T01:02:03.123+00:00").empty());
+	CHECK(ofquack::KeyLiteral(ofquack::KeyKind::TIMESTAMP, "2026-01-01T01:02:03Z").empty());
+	CHECK(!ofquack::KeyLiteral(ofquack::KeyKind::TIMESTAMP, "2026-01-01T01:02:03.123456").empty());
 }
 
 //! "After this row" over a composite key, expanded the way Oracle needs it.
@@ -1624,20 +1628,18 @@ void TestJsonReportReadsRawCursor() {
 	const auto &row = report.rows[0];
 	CHECK(row.at("J") == "4" && row.at("Amount__USD_") == "1" && row.at("E").empty());
 	CHECK(row.at("C") == "a<b & c &");
-	CHECK(row.at("TS") == "2026-01-01 01:02:03.123");
+	CHECK(row.at("TS") == "2026-01-01T01:02:03.123+00:00");
+	CHECK(Throws([]() { ParseRows("<DATA_DS><DS_COLS/><DS_ROWS><ROW><ID>1</ID><ID>2</ID></ROW></DS_ROWS></DATA_DS>"); }));
 	// The first model is still read as before, also with its parameters echoed.
 	CHECK(!ofquack::IsJsonReport(MakeReportXML("&lt;ROWSET/&gt;")));
 }
 
 void TestJsonValuesReadAsOracleText() {
-	using ofquack::JsonValueText;
 	using ofquack::OracleNumberText;
-	CHECK(JsonValueText("2024-09-16T18:24:53") == "2024-09-16 18:24:53.000000");
-	CHECK(JsonValueText("2024-09-16T18:24:53.123456789") == "2024-09-16 18:24:53.123456789");
-	CHECK(JsonValueText("2026-11-21T10:30:00.123000Z") == "2026-11-21 10:30:00.123000 +00:00");
-	CHECK(JsonValueText("2026-11-21T10:30:00Z") == "2026-11-21 10:30:00.000000 +00:00");
-	for (const std::string text : {"", "2024-09-16", "2025-02-21T13:10:35.471Z", "2024-09-16T18:24:53+04:00", "xyz"}) {
-		CHECK(JsonValueText(text) == text);
+	// Text is text, also when it looks like what JSON_OBJECT writes for a DATE.
+	for (const std::string text : {"2024-09-16T18:24:53", "2024-09-16T18:24:53.123456", "2026-11-21T10:30:00Z"}) {
+		CHECK(ParseRows(MakeJsonReport("{\"A\":null}", {"{\"A\":\"" + text + "\"}"})).rows[0].at("A") == text);
+		CHECK(ofquack::InferColumnType({text}).type == ofquack::InferredType::TIMESTAMP);
 	}
 	const std::pair<const char *, std::string> NUMBERS[] = {
 	    {"0.5", ".5"},   {"-0.25", "-.25"},   {"0", "0"},       {"-0.0", "0"},           {"-7", "-7"},
@@ -1671,8 +1673,10 @@ void TestReportCallCarriesChunksAndMode() {
 	CHECK(Contains(body, "<pub:name>p_mode</pub:name><pub:values><pub:item>ABS</pub:item>"));
 	CHECK(Contains(body, "/Custom/A&amp;B/RP.xdo"));
 	CHECK(ofquack::JsonReportNextTo("/Custom/Financials/RP_ARB.xdo") == "/Custom/Financials/RP_ARB2_V3.xdo");
-	CHECK(ofquack::ReportExistsAnswer("<ns2:isReportExistReturn>true</ns2:isReportExistReturn>"));
-	CHECK(!ofquack::ReportExistsAnswer("<ns2:isReportExistReturn>false</ns2:isReportExistReturn>"));
+	CHECK(ofquack::ReportExistsAnswer("<ns2:isReportExistReturn>true</ns2:isReportExistReturn>") == true);
+	CHECK(ofquack::ReportExistsAnswer("<ns2:isReportExistReturn>false</ns2:isReportExistReturn>") == false);
+	CHECK(!ofquack::ReportExistsAnswer("<env:Fault><env:Reason/></env:Fault>").has_value());
+	CHECK(!ofquack::ReportExistsAnswer("<isReportExistReturn>").has_value());
 }
 
 void TestJsonReportFallbacks() {
@@ -1701,12 +1705,16 @@ void TestJsonReportFallbacks() {
 	CHECK(run("", "", "/x.xdo") == "ABS");
 	for (const std::string refusal : {"ORA-00918: ambiguous", "ORA-40654: type"}) {
 		CHECK(run(refusal, "", "/x.xdo") == "XMLGEN");
-		CHECK(run(refusal, "", "/J.xdo") == "RAW");
-		CHECK(run(refusal, "Report definition not found", "/x.xdo") == "RAW");
-		CHECK(calls == "ABS/j.xdo XMLGEN/x.xdo RAW/j.xdo ");
 		CHECK(Throws([&]() { run(refusal, "ORA-01722: number", "/x.xdo"); }));
 		CHECK(Throws([&]() { run(refusal, "401", "/x.xdo"); }));
 	}
+	CHECK(run("ORA-40654: type", "", "/J.xdo") == "RAW");
+	CHECK(run("ORA-40654: type", "Report definition not found", "/x.xdo") == "RAW");
+	CHECK(calls == "ABS/j.xdo XMLGEN/x.xdo RAW/j.xdo ");
+	// Never duplicate names: RAW would keep one of the two.
+	CHECK(Throws([&]() { run("ORA-00918: ambiguous", "", "/J.xdo"); }));
+	CHECK(Throws([&]() { run("ORA-00918: ambiguous", "Report definition not found", "/x.xdo"); }));
+	CHECK(calls == "ABS/j.xdo XMLGEN/x.xdo ");
 	CHECK(Throws([&]() { run("ORA-00904: invalid", "", "/x.xdo"); }));
 	CHECK(calls == "ABS/j.xdo ");
 }
@@ -1762,11 +1770,11 @@ void TestXmlgenLayoutKeepsValuesVerbatim() {
 	auto damaged = body;
 	damaged.replace(damaged.find("  <B>2"), 2, "");
 	CHECK(Throws([&]() { ParseRows(MakeReportXML(escape(damaged))); }));
-	// A document with CRLF line ends throughout still reads.
-	CHECK(ParseRows("<DATA_DS>\r\n<G_1>\r\n<RESULT>&lt;ROWSET&gt;\r\n &lt;ROW&gt;\r\n  &lt;A&gt;1&lt;/A&gt;\r\n"
-	                " &lt;/ROW&gt;\r\n&lt;/ROWSET&gt;\r\n</RESULT>\r\n</G_1>\r\n</DATA_DS>\r\n")
+	// Line ends of the report do not change what its values say.
+	CHECK(ParseRows("<DATA_DS>\r\n<G_1>\r\n<RESULT>&lt;ROWSET&gt;\r\n &lt;ROW&gt;\r\n  &lt;A&gt;&amp;lt;&lt;/A&gt;\r\n"
+	                "  &lt;N xsi:nil = \"true\"/&gt;\r\n &lt;/ROW&gt;\r\n&lt;/ROWSET&gt;\r\n</RESULT>\r\n</G_1>\r\n</DATA_DS>\r\n")
 	          .rows[0]
-	          .at("A") == "1");
+	          .at("A") == "&lt;");
 	// No rows is an answer.
 	CHECK(ParseRows(MakeReportXML(escape("<ROWSET>\n</ROWSET>\n"))).rows.empty());
 }
@@ -1799,6 +1807,18 @@ void TestNestedClausesAreNotTheStatements() {
 	CHECK(verdict("SELECT * FROM (SELECT a FROM t ORDER BY a FETCH FIRST 5 ROWS ONLY) x") == PaginationVerdict::YES);
 	CHECK(verdict("SELECT * FROM (SELECT * FROM (SELECT a FROM t ORDER BY a) WHERE ROWNUM < 5) x") ==
 	      PaginationVerdict::YES);
+	CHECK(verdict("SELECT * FROM (SELECT x.*, ROWNUM rn FROM (SELECT a FROM t ORDER BY a) x) WHERE rn > 5") ==
+	      PaginationVerdict::YES);
+	// An ORDER BY of other rows orders none of those ROWNUM counts.
+	for (const std::string query :
+	     {"SELECT id, (SELECT y FROM e ORDER BY y) z FROM emp WHERE ROWNUM <= 100",
+	      "SELECT id FROM emp WHERE ROWNUM <= 100 AND d IN (SELECT y FROM e ORDER BY y)",
+	      "SELECT * FROM (SELECT id FROM emp) x WHERE ROWNUM <= 100",
+	      "SELECT * FROM (SELECT y FROM e ORDER BY y) a, emp WHERE ROWNUM <= 100",
+	      "SELECT * FROM (SELECT y FROM e ORDER BY y) a JOIN emp ON 1 = 1 WHERE ROWNUM <= 100",
+	      "SELECT * FROM (SELECT y FROM e ORDER BY y) WHERE ROWNUM < 5 UNION ALL SELECT id FROM emp WHERE ROWNUM < 5"}) {
+		CHECK(verdict("SELECT * FROM (" + query + ") ORDER BY 1") == PaginationVerdict::ALREADY_LIMITED);
+	}
 	// An unordered one need not.
 	CHECK(verdict("SELECT * FROM (SELECT a FROM t FETCH FIRST 5 ROWS ONLY) x") == PaginationVerdict::ALREADY_LIMITED);
 	CHECK(verdict("SELECT * FROM (SELECT a FROM t WHERE ROWNUM < 5) x") == PaginationVerdict::ALREADY_LIMITED);
@@ -1812,6 +1832,29 @@ void TestSecuredViewsQuotedNames() {
 	using ofquack::ApplySecuredViews;
 	CHECK(ApplySecuredViews("SELECT * FROM \"PER_JOBS_F\" a, PER_JOBS_F b, \"PER_JOBS_F\"") ==
 	      "SELECT * FROM \"PER_JOB_SECURED_LIST_V\" a, PER_JOB_SECURED_LIST_V b, \"PER_JOB_SECURED_LIST_V\"");
+	// Everywhere a table can be named, and as a qualifier.
+	for (const std::string form : {"SELECT * FROM a, @", "SELECT * FROM a JOIN @ ON 1 = 1", "SELECT * FROM fusion.@",
+	                               "SELECT * FROM (@)", "SELECT @.x FROM @", "SELECT * FROM a CROSS APPLY @",
+	                               "SELECT * FROM /*+ h */ @", "SELECT * FROM a WHERE @ . x = 1",
+	                               "WITH @ AS (SELECT 1 FROM b) SELECT * FROM @"}) {
+		for (const std::string quote : {"", "\""}) {
+			auto before = form;
+			auto after = form;
+			for (size_t at; (at = before.find('@')) != std::string::npos;) {
+				before.replace(at, 1, quote + "PER_JOBS_F" + quote);
+			}
+			for (size_t at; (at = after.find('@')) != std::string::npos;) {
+				after.replace(at, 1, quote + "PER_JOB_SECURED_LIST_V" + quote);
+			}
+			CHECK(ApplySecuredViews(before) == after);
+		}
+	}
+	// An alias is the caller's name for a column.
+	for (const std::string kept : {"SELECT 1 AS \"PER_PERSONS\" FROM DUAL", "SELECT 1 \"PER_PERSONS\" FROM DUAL",
+	                               "SELECT a PER_PERSONS FROM DUAL ORDER BY PER_PERSONS", "SELECT f(x) AS per_persons FROM t",
+	                               "SELECT * FROM t PER_PERSONS WHERE 1 = 1"}) {
+		CHECK(ApplySecuredViews(kept) == kept);
+	}
 	// Another object, and a value.
 	CHECK(ApplySecuredViews("SELECT * FROM \"per_jobs_f\"") == "SELECT * FROM \"per_jobs_f\"");
 	CHECK(ApplySecuredViews("SELECT '\"PER_JOBS_F\"' FROM t") == "SELECT '\"PER_JOBS_F\"' FROM t");

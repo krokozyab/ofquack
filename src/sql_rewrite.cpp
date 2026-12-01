@@ -10,6 +10,36 @@ namespace ofquack {
 
 namespace {
 
+//! Whether ROWNUM here numbers the rows of one ordered subquery: the FROM is
+//! that subquery and nothing else. An ORDER BY anywhere else orders other rows.
+bool NumbersOrderedRows(const std::string &query) {
+	const auto text = TopLevelText(query);
+	for (const auto *keyword : {"UNION", "INTERSECT", "MINUS", "EXCEPT"}) {
+		if (FindKeyword(text, keyword) != std::string::npos) {
+			return false;
+		}
+	}
+	const auto from = FindKeyword(text, "FROM");
+	const auto open = from == std::string::npos ? from : text.find_first_not_of(" \t\r\n", from + 4);
+	if (open == std::string::npos || text[open] != '(') {
+		return false;
+	}
+	const auto close = text.find(')', open);
+	if (close == std::string::npos) {
+		return false;
+	}
+	// At most an alias may follow before the WHERE.
+	const auto where = FindKeyword(text, "WHERE", close);
+	auto alias = text.substr(close + 1, where == std::string::npos ? where : where - close - 1);
+	alias.erase(0, std::min(alias.find_first_not_of(" \t\r\n"), alias.size()));
+	alias.erase(alias.find_last_not_of(" \t\r\n") + 1);
+	if (alias.find_first_of(" \t\r\n,(") != std::string::npos) {
+		return false;
+	}
+	const auto source = query.substr(open + 1, close - open - 1);
+	return IsSelectStatement(source) && HasOrderBy(source);
+}
+
 //! Each page executes the statement again, so a limit in a subquery picks the
 //! same rows every time only when the rows it cuts are ordered.
 bool NestedLimitsAreOrdered(const std::string &sql) {
@@ -19,12 +49,8 @@ bool NestedLimitsAreOrdered(const std::string &sql) {
 		    !HasOrderBy(group)) {
 			return false;
 		}
-		if (FindKeyword(text, "ROWNUM") != std::string::npos) {
-			const auto inner = ParenthesizedGroups(group);
-			if (std::none_of(inner.begin(), inner.end(),
-			                 [](const std::string &query) { return IsSelectStatement(query) && HasOrderBy(query); })) {
-				return false;
-			}
+		if (FindKeyword(text, "ROWNUM") != std::string::npos && !NumbersOrderedRows(group)) {
+			return false;
 		}
 		if (!NestedLimitsAreOrdered(group)) {
 			return false;
@@ -198,6 +224,11 @@ std::string KeyLiteral(KeyKind kind, const std::string &text) {
 		if (text.size() >= 19) {
 			const auto spaced = IsoWithSpace(text);
 			const bool fraction = spaced.find('.', 19) != std::string::npos;
+			// An offset is a zone this literal cannot carry, and RAW, which writes
+			// one, cuts the fraction: seeking past either would repeat rows.
+			if (spaced.find_first_not_of("0123456789", fraction ? 20 : 19) != std::string::npos) {
+				return {};
+			}
 			return "TO_TIMESTAMP(" + Quoted(spaced) +
 			       (fraction ? ", 'YYYY-MM-DD HH24:MI:SS.FF')" : ", 'YYYY-MM-DD HH24:MI:SS')");
 		}

@@ -62,14 +62,18 @@ std::string BuildReportExists(const std::string &report_path) {
 	       "</pub:reportAbsolutePath></pub:isReportExist></soap:Body></soap:Envelope>";
 }
 
-bool ReportExistsAnswer(const std::string &response) {
+std::optional<bool> ReportExistsAnswer(const std::string &response) {
 	static const std::string TAG = "isReportExistReturn>";
 	const auto found = response.find(TAG);
-	if (found == std::string::npos) {
+	const auto value =
+	    found == std::string::npos ? found : response.find_first_not_of(" \t\r\n", found + TAG.size());
+	if (value != std::string::npos && response.compare(value, 4, "true") == 0) {
+		return true;
+	}
+	if (value != std::string::npos && response.compare(value, 5, "false") == 0) {
 		return false;
 	}
-	const auto value = response.find_first_not_of(" \t\r\n", found + TAG.size());
-	return value != std::string::npos && response.compare(value, 4, "true") == 0;
+	return std::nullopt;
 }
 
 std::string JsonReportNextTo(const std::string &report_path) {
@@ -87,10 +91,11 @@ bool SameReport(const std::string &a, const std::string &b) {
 // shows up in practice.
 std::string ExecuteJsonReport(const std::string &json_report, const std::string &xmlgen_report,
                               const SendReport &send) {
+	std::string refusal;
 	try {
 		return send(ReportCall::ABS, json_report);
 	} catch (const QueryRejectedError &error) {
-		const std::string refusal = error.what();
+		refusal = error.what();
 		if (refusal.find("ORA-00918") == std::string::npos && refusal.find("ORA-40654") == std::string::npos) {
 			throw;
 		}
@@ -105,6 +110,10 @@ std::string ExecuteJsonReport(const std::string &json_report, const std::string 
 		} catch (const PermanentError &) {
 			// Not deployed, or the SQL is too long for it.
 		}
+	}
+	// The raw cursor leaves NULLs out, so of two columns of one name it loses one.
+	if (refusal.find("ORA-00918") != std::string::npos) {
+		throw QueryRejectedError(refusal + ". Give columns of the same name aliases");
 	}
 	return send(ReportCall::RAW, json_report);
 }

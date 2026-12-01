@@ -2,6 +2,9 @@
 
 #include "ofquack/sql_text.hpp"
 
+#include <algorithm>
+#include <cctype>
+
 namespace ofquack {
 
 const std::vector<std::pair<std::string, std::string>> &SecuredViewMappings() {
@@ -24,17 +27,58 @@ const std::vector<std::pair<std::string, std::string>> &SecuredViewMappings() {
 	return MAPPINGS;
 }
 
+namespace {
+
+//! Whether the identifier at [at, end) can name a table or qualify a column.
+//! Every place a table is named follows one of these, so only an alias, an
+//! output name the caller reads by, is told apart and kept.
+bool NamesTable(const std::string &sql, size_t at, size_t end) {
+	const char *const SPACE = " \t\r\n";
+	auto before = sql.find_last_not_of(SPACE, at == 0 ? 0 : at - 1);
+	// A hint may stand between.
+	while (at > 0 && before != std::string::npos && before > 0 && sql.compare(before - 1, 2, "*/") == 0) {
+		const auto open = sql.rfind("/*", before - 2);
+		before = open == std::string::npos || open == 0 ? std::string::npos : sql.find_last_not_of(SPACE, open - 1);
+	}
+	if (at == 0 || before == std::string::npos) {
+		return true;
+	}
+	if (std::string(".,(").find(sql[before]) != std::string::npos) {
+		return true;
+	}
+	auto start = before + 1;
+	while (start > 0 && (std::isalnum(static_cast<unsigned char>(sql[start - 1])) || sql[start - 1] == '_')) {
+		start--;
+	}
+	auto word = sql.substr(start, before + 1 - start);
+	std::transform(word.begin(), word.end(), word.begin(),
+	               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+	// WITH: a query named like the table is renamed along with its references.
+	if (word == "FROM" || word == "JOIN" || word == "APPLY" || word == "WITH") {
+		return true;
+	}
+	const auto after = sql.find_first_not_of(SPACE, end);
+	return word != "AS" && after != std::string::npos && sql[after] == '.';
+}
+
+} // namespace
+
 std::string ApplySecuredViews(const std::string &sql) {
 	auto rewritten = sql;
 	for (const auto &mapping : SecuredViewMappings()) {
-		// Always searching past what has already been replaced.
-		for (size_t from = 0; (from = FindKeyword(rewritten, mapping.first, from)) != std::string::npos;) {
-			rewritten.replace(from, mapping.first.size(), mapping.second);
-			from += mapping.second.size();
-		}
-		for (size_t from = 0; (from = FindQuotedIdentifier(rewritten, mapping.first, from)) != std::string::npos;) {
-			rewritten.replace(from + 1, mapping.first.size(), mapping.second);
-			from += mapping.second.size() + 2;
+		for (size_t from = 0;;) {
+			const auto plain = FindKeyword(rewritten, mapping.first, from);
+			const auto quoted = FindQuotedIdentifier(rewritten, mapping.first, from);
+			const auto at = std::min(plain, quoted);
+			if (at == std::string::npos) {
+				break;
+			}
+			const size_t quotes = at == quoted ? 1 : 0;
+			from = at + mapping.first.size() + 2 * quotes;
+			if (NamesTable(rewritten, at, from)) {
+				rewritten.replace(at + quotes, mapping.first.size(), mapping.second);
+				from += mapping.second.size() - mapping.first.size();
+			}
 		}
 	}
 	return rewritten;

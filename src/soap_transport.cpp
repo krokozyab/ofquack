@@ -246,7 +246,8 @@ private:
 		}
 		static std::mutex known_lock;
 		static std::map<std::string, bool> known;
-		const auto key = config.endpoint + "\n" + path + "\n" + config.username;
+		// By credential: a browser sign-in has no username, and the next person may see other reports.
+		const auto key = config.endpoint + "\n" + path + "\n" + std::to_string(std::hash<std::string>()(AuthorizationHeader()));
 		{
 			std::lock_guard<std::mutex> guard(known_lock);
 			const auto found = known.find(key);
@@ -257,7 +258,11 @@ private:
 		bool exists = false;
 		try {
 			ThrowIfCancelled(context);
-			exists = ReportExistsAnswer(Attempt(BuildReportExists(path), context));
+			const auto answer = ReportExistsAnswer(Attempt(BuildReportExists(path), context));
+			if (!answer) {
+				return {};
+			}
+			exists = *answer;
 		} catch (const AuthenticationError &) {
 			throw;
 		} catch (const PermanentError &) {
