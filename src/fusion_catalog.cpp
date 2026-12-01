@@ -506,7 +506,7 @@ unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &contex
 					}
 					if (!projected) {
 						select_list +=
-						    ", " + (part.kind == ofquack::KeyKind::ROWID ? string("ROWID AS \"OFQUACK_ROWID\"")
+						    ", " + (part.kind == ofquack::KeyKind::ROWID ? string("ROWIDTOCHAR(ROWID) AS \"OFQUACK_ROWID\"")
 						                                                 : part.expression);
 					}
 					state->order_clause += (state->order_clause.empty() ? "" : ", ") + part.expression;

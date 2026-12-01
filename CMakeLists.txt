@@ -47,6 +47,8 @@ set(EXTENSION_SOURCES
         src/browser_auth.cpp
         src/sso_functions.cpp
         src/soap_envelope.cpp
+        src/report_call.cpp
+        src/json_report.cpp
         src/xml_report.cpp
         src/error_decoder.cpp
         src/sql_text.cpp
@@ -111,6 +113,8 @@ if(FUSION_SCANNER_BUILD_TESTS)
   add_executable(fusion_scanner_pure_test
                  test/cpp/pure_test.cpp
                  src/soap_envelope.cpp
+                 src/report_call.cpp
+                 src/json_report.cpp
                  src/xml_report.cpp
                  src/error_decoder.cpp
                  src/sql_text.cpp

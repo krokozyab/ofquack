@@ -78,6 +78,7 @@ waiting for a person.
 |---|---|---|
 | `ENDPOINT` | both | Your instance, e.g. `https://fa-xxxx-dev1.fa.ocs.oraclecloud.com`. The BI Publisher service path is appended for you; give the full `…/xmlpserver/services/ExternalReportWSSService?WSDL` URL only if yours is non-standard. |
 | `REPORT_PATH` | both | Absolute path of the deployed report, e.g. `/Custom/Financials/RP_ARB.xdo`. |
+| `JSON_REPORT` | both | Report of the JSON data model (`DM_ARB2_V3`). Left out, `RP_ARB2_V3.xdo` in the folder of `REPORT_PATH` is used when it is there, which is asked once per process; `false` always uses `REPORT_PATH`. See [the two data models](#the-two-data-models). |
 | `ON_CAST_ERROR` | both | `null` (default) or `error`: what a value that does not fit its column does. See `on_cast_error` below. |
 | `NUMBER_MODE` | both | `double` (default), `decimal` or `text`: what an unconstrained `NUMBER` becomes. See `number_mode` below. |
 | `SCHEMA` | both | Owner the dictionary queries filter on, and the schema reported for dictionary objects. Defaults to `FUSION`, which is what every instance seen so far uses. Upper-cased before it is compared. Part of the metadata cache key, so two secrets differing only here keep separate caches. |
@@ -93,6 +94,20 @@ waiting for a person.
 | `CHROME_PROFILE_DIR` | browser | Where the browser profile lives. Default `~/.fusion_scanner/chrome-profile`; it is what remembers you between sessions. |
 | `USE_TEMP_PROFILE` | browser | `true` forces a throwaway profile, so every sign-in starts clean. |
 | `SSO_TIMEOUT_SECONDS` | browser | How long to wait for the person at the keyboard. Default 300. |
+
+##### The two data models
+
+| | `DM_ARB` / `RP_ARB.xdo` | `DM_ARB2_V3` / `RP_ARB2_V3.xdo` |
+|---|---|---|
+| SQL length | 32,767 bytes | 383,952 bytes |
+| Oracle `DATE` | as the session prints it, usually without the time, read as `DATE` | with its time of day, read as `TIMESTAMP` |
+| Column names | XML names | as Oracle has them |
+| Empty result | no columns | columns, all VARCHAR |
+
+Deploying `RP_ARB2_V3.xdo` next to `RP_ARB.xdo` is enough to switch to it, after a restart of a process that already
+looked. A statement it cannot run (duplicate column names, `ROWID`, `LONG`, `XMLTYPE`) goes through `REPORT_PATH`
+instead, so keeping both deployed is best. `REPORT_PATH` may also be `RP_ARB2_V3.xdo` itself; such statements then
+come with BI Publisher's column names and timestamps to the millisecond.
 
 `duckdb_secrets()` lists your secrets with `PASSWORD` and `TOKEN` redacted.
 
@@ -199,13 +214,13 @@ select list and types inferred from the first page.
 | Parameter | Meaning |
 |---|---|
 | `secret` | Which secret to use, when you have more than one. |
-| `endpoint`, `report_path` | Override the secret's. |
+| `endpoint`, `report_path`, `json_report` | Override the secret's. |
 | `username`, `password` | Override the secret's. Puts the password into the SQL text — prefer a secret. |
 | `fetch_size` | Rows per request, 1–10000. `0` means one request for everything. |
 | `all_varchar` | `true` returns every column as text, skipping type inference: each value as Oracle wrote it, a NULL as NULL. |
 | `on_cast_error` | What a value that does not fit its column does: `null` (default) reads it as NULL, `error` fails the query and names the value. Applies to attached tables too. |
 | `number_mode` | What an Oracle `NUMBER` with no declared precision becomes: `double` (default), `decimal` for `DECIMAL(38,6)`, or `text`. Only reaches types that come from the dictionary — attached tables and `oracle_fusion_columns` — because `oracle_fusion_query` infers from the data instead. |
-| `columns` | `oracle_fusion_query` only. A declared schema, `{'ID': 'BIGINT', 'NAME': 'VARCHAR'}`, in the shape `read_csv` uses. Overrides inference **always**, and is the only way to read a result that came back empty, which carries no column names to infer from. A name the report did not return is refused rather than served as a column of NULLs. |
+| `columns` | `oracle_fusion_query` only. A declared schema, `{'ID': 'BIGINT', 'NAME': 'VARCHAR'}`, in the shape `read_csv` uses. Overrides inference **always**, and is the only way to read a result that came back empty through `DM_ARB`, which carries no column names to infer from. (`DM_ARB2_V3` names them; without this they are all VARCHAR.) A name the report did not return is refused rather than served as a column of NULLs. |
 | `secured_views` | `true` rewrites HR tables to their secured views. |
 | `stable_paging` | `false` stops the extension adding an `ORDER BY` for paging. Faster, and pages may then repeat and skip rows. |
 

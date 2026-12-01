@@ -51,6 +51,7 @@ CREATE TABLE shared_parameter AS SELECT * FROM (VALUES
     ('secret', 'VARCHAR'),
     ('endpoint', 'VARCHAR'),
     ('report_path', 'VARCHAR'),
+    ('json_report', 'VARCHAR'),
     ('username', 'VARCHAR'),
     ('password', 'VARCHAR'),
     ('fetch_size', 'UBIGINT'),

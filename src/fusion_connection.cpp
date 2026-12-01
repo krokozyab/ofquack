@@ -139,6 +139,7 @@ void AddFusionNamedParameters(TableFunction &function) {
 	AddNamedParameter(function, "secret", LogicalType::VARCHAR);
 	AddNamedParameter(function, "endpoint", LogicalType::VARCHAR);
 	AddNamedParameter(function, "report_path", LogicalType::VARCHAR);
+	AddNamedParameter(function, "json_report", LogicalType::VARCHAR);
 	AddNamedParameter(function, "username", LogicalType::VARCHAR);
 	AddNamedParameter(function, "password", LogicalType::VARCHAR);
 	AddNamedParameter(function, "fetch_size", LogicalType::UBIGINT);
@@ -256,6 +257,7 @@ ofquack::FusionConfig ResolveFusionConfig(ClientContext &context, const named_ar
 		const auto &secret = AsFusionSecret(*entry, entry->secret->GetName().GetIdentifierName());
 		config.endpoint = SecretString(secret, "endpoint");
 		config.report_path = SecretString(secret, "report_path");
+		config.json_report = SecretString(secret, "json_report");
 		config.username = SecretString(secret, "username");
 		config.password = SecretString(secret, "password");
 
@@ -325,6 +327,10 @@ ofquack::FusionConfig ResolveFusionConfig(ClientContext &context, const named_ar
 	const auto report_path_override = NamedString(named_parameters, "report_path");
 	if (!report_path_override.empty()) {
 		config.report_path = report_path_override;
+	}
+	const auto json_report_override = NamedString(named_parameters, "json_report");
+	if (!json_report_override.empty()) {
+		config.json_report = json_report_override;
 	}
 	const auto username_override = NamedString(named_parameters, "username");
 	if (!username_override.empty()) {

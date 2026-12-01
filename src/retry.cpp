@@ -93,7 +93,8 @@ bool DescribesPermanentFailure(const std::string &response_text) {
 		return true;
 	}
 	for (const auto *phrase : {"Oracle SQL error", "authentication failed", "invalid username or password",
-	                           "Invalid credentials"}) {
+	                           "Invalid credentials", "Report definition not found",
+	                           "is not pointing to a report"}) {
 		if (ContainsIgnoringCase(response_text, phrase)) {
 			return true;
 		}

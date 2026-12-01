@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "base64.h"
+#include "ofquack/json_report.hpp"
 
 #include <stdexcept>
 #include <tinyxml2.h>
@@ -340,6 +341,9 @@ std::string ExtractReportXML(const std::string &soap_xml) {
 }
 
 ParsedReport ParseRows(const std::string &xml) {
+	if (IsJsonReport(xml)) {
+		return ParseJsonReport(xml);
+	}
 	tx2::XMLDocument doc;
 	if (doc.Parse(xml.c_str()) != tx2::XML_SUCCESS) {
 		throw std::runtime_error("Bad report XML");

@@ -6,15 +6,17 @@
 #include "ofquack/errors.hpp"
 #include "ofquack/host_throttle.hpp"
 #include "ofquack/http_curl.hpp"
+#include "ofquack/report_call.hpp"
 #include "ofquack/retry.hpp"
-#include "ofquack/soap_envelope.hpp"
 #include "ofquack/token_cache.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <thread>
 
@@ -181,22 +183,93 @@ public:
 	}
 
 	std::string Execute(const std::string &sql, const RequestContext &context) override {
+		const auto json_report = JsonReport(context);
+		if (!json_report.empty()) {
+			return ExecuteJsonReport(json_report, config.report_path, [&](ReportCall call, const std::string &path) {
+				return Send(call, sql, path, context);
+			});
+		}
+		try {
+			return Send(ReportCall::XMLGEN, sql, config.report_path, context);
+		} catch (const PermanentError &error) {
+			const std::string message = error.what();
+			if (!config.json_report.empty() || (message.find("Report definition not found") == std::string::npos &&
+			                                    message.find("is not pointing to a report") == std::string::npos)) {
+				throw;
+			}
+			throw PermanentError(message + ".\nNeither " + config.report_path + " nor " +
+			                     JsonReportNextTo(config.report_path) +
+			                     " is there for this user. Deploy DM_ARB2_V3 and RP_ARB2_V3 into that folder");
+		}
+	}
+
+private:
+	std::string Send(ReportCall call, const std::string &sql, const std::string &path, const RequestContext &context) {
+		const auto body = BuildReportCall(call, sql, path);
 		const RetryPolicy policy {config.max_attempts, config.retry_base_ms, config.retry_max_ms, 2.0, 0.2};
 
-		return ExecuteWithRetry(
+		auto response = ExecuteWithRetry(
 		    policy,
 		    [&]() {
 			    ThrowIfCancelled(context);
-			    return Attempt(sql, context);
+			    return Attempt(body, context);
 		    },
 		    [&](uint64_t delay_ms) { SleepRespectingCancellation(delay_ms, context); },
 		    [this]() {
 			    std::uniform_real_distribution<double> distribution(0.0, 1.0);
 			    return distribution(random_engine);
 		    });
+		// A refusal can also arrive as a fault inside a successful response,
+		// and the fallbacks have to see that one too.
+		if (call != ReportCall::XMLGEN && response.find("reportBytes") == std::string::npos &&
+		    !ExtractOracleErrors(response).empty()) {
+			throw QueryRejectedError("Oracle Fusion rejected the request: " + DescribeFailure(response));
+		}
+		return response;
 	}
 
-private:
+	//! The report of the JSON model to read through, or empty for report_path's
+	//! own dbms_xmlgen model. Asked of BI Publisher once per process for each
+	//! report and user: a transport lives for one query, and the question costs
+	//! a request.
+	std::string JsonReport(const RequestContext &context) {
+		if (SameReport(config.json_report, "false")) {
+			return {};
+		}
+		if (!config.json_report.empty()) {
+			return config.json_report;
+		}
+		const auto path = JsonReportNextTo(config.report_path);
+		if (SameReport(path, config.report_path)) {
+			return path;
+		}
+		static std::mutex known_lock;
+		static std::map<std::string, bool> known;
+		const auto key = config.endpoint + "\n" + path + "\n" + config.username;
+		{
+			std::lock_guard<std::mutex> guard(known_lock);
+			const auto found = known.find(key);
+			if (found != known.end()) {
+				return found->second ? path : std::string();
+			}
+		}
+		bool exists = false;
+		try {
+			ThrowIfCancelled(context);
+			exists = ReportExistsAnswer(Attempt(BuildReportExists(path), context));
+		} catch (const AuthenticationError &) {
+			throw;
+		} catch (const PermanentError &) {
+			// The instance does not answer the question: not there.
+		} catch (const RetryableError &) {
+			// No answer this time; the old report serves and the next query asks.
+			return {};
+		}
+		std::lock_guard<std::mutex> guard(known_lock);
+		known[key] = exists;
+		return exists ? path : std::string();
+	}
+
 	//! Builds the Authorization header for this attempt.
 	//!
 	//! For bearer auth the live token is read fresh each time rather than being
@@ -218,7 +291,7 @@ private:
 		       base64_encode(reinterpret_cast<const unsigned char *>(credentials.c_str()), credentials.size());
 	}
 
-	std::string Attempt(const std::string &sql, const RequestContext &context) {
+	std::string Attempt(const std::string &body, const RequestContext &context) {
 		// Held for the whole request: the point is to bound how many BI
 		// Publisher sessions exist at once, not how many we start per second.
 		HostThrottle::Slot slot(*throttle);
@@ -229,7 +302,7 @@ private:
 
 		HttpRequest request;
 		request.url = config.endpoint;
-		request.body = BuildEnvelope(sql, config.report_path);
+		request.body = body;
 		request.connect_timeout_seconds = config.connect_timeout_seconds;
 		request.read_timeout_seconds = config.read_timeout_seconds;
 		request.is_cancelled = context.is_cancelled;

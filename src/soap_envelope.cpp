@@ -24,7 +24,30 @@ std::string EscapeCdata(const std::string &text) {
 	}
 }
 
-std::string BuildEnvelope(const std::string &sql, const std::string &report_path) {
+std::string EscapeXmlText(const std::string &text) {
+	std::string escaped;
+	for (const char c : text) {
+		switch (c) {
+		case '&':
+			escaped += "&amp;";
+			break;
+		case '<':
+			escaped += "&lt;";
+			break;
+		case '>':
+			escaped += "&gt;";
+			break;
+		default:
+			escaped.push_back(c);
+		}
+	}
+	return escaped;
+}
+
+namespace {
+
+//! The runReport body around ready-made parameter items.
+std::string RunReport(const std::string &report_path, const std::string &items) {
 	std::ostringstream oss;
 	oss << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
 	    << "<soap:Envelope xmlns:soap=\"http://www.w3.org/2003/05/soap-envelope\""
@@ -32,14 +55,31 @@ std::string BuildEnvelope(const std::string &sql, const std::string &report_path
 	    << "<soap:Body><pub:runReport><pub:reportRequest>"
 	    << "<pub:attributeFormat>xml</pub:attributeFormat>"
 	    << "<pub:byPassCache>true</pub:byPassCache>"
-	    << "<pub:reportAbsolutePath>" << report_path << "</pub:reportAbsolutePath>"
+	    << "<pub:reportAbsolutePath>" << EscapeXmlText(report_path) << "</pub:reportAbsolutePath>"
 	    << "<pub:sizeOfDataChunkDownload>-1</pub:sizeOfDataChunkDownload>"
-	    << "<pub:parameterNameValues><pub:item>"
-	    << "<pub:name>p_sql</pub:name><pub:values>"
-	    << "<pub:item><![CDATA[" << EscapeCdata(sql) << "]]></pub:item>"
-	    << "</pub:values></pub:item></pub:parameterNameValues>"
+	    << "<pub:parameterNameValues>" << items << "</pub:parameterNameValues>"
 	    << "</pub:reportRequest></pub:runReport></soap:Body></soap:Envelope>";
 	return oss.str();
+}
+
+std::string Item(const std::string &name, const std::string &value_xml) {
+	return "<pub:item><pub:name>" + name + "</pub:name><pub:values><pub:item>" + value_xml +
+	       "</pub:item></pub:values></pub:item>";
+}
+
+} // namespace
+
+std::string BuildRunReport(const std::string &report_path,
+                           const std::vector<std::pair<std::string, std::string>> &parameters) {
+	std::string items;
+	for (const auto &parameter : parameters) {
+		items += Item(EscapeXmlText(parameter.first), EscapeXmlText(parameter.second));
+	}
+	return RunReport(report_path, items);
+}
+
+std::string BuildEnvelope(const std::string &sql, const std::string &report_path) {
+	return RunReport(report_path, Item("p_sql", "<![CDATA[" + EscapeCdata(sql) + "]]>"));
 }
 
 } // namespace ofquack

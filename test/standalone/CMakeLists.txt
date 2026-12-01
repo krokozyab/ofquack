@@ -22,6 +22,8 @@ find_package(tinyxml2 QUIET)
 add_executable(fusion_scanner_pure_test
         ${OFQUACK_ROOT}/test/cpp/pure_test.cpp
         ${OFQUACK_ROOT}/src/soap_envelope.cpp
+        ${OFQUACK_ROOT}/src/report_call.cpp
+        ${OFQUACK_ROOT}/src/json_report.cpp
         ${OFQUACK_ROOT}/src/xml_report.cpp
         ${OFQUACK_ROOT}/src/error_decoder.cpp
         ${OFQUACK_ROOT}/src/sql_text.cpp

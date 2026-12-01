@@ -1,0 +1,45 @@
+#pragma once
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace ofquack {
+
+//! How a statement reaches a report. XMLGEN is DM_ARB (p_sql, one RESULT); the
+//! others are DM_ARB2_V3 with that p_mode: ABSV writes each row as a JSON
+//! VARCHAR2, ABS as a JSON CLOB, RAW is the statement's own cursor as XML.
+enum class ReportCall { XMLGEN, ABSV, ABS, RAW };
+
+//! The longest SQL, in bytes of UTF-8, each data model takes.
+constexpr size_t XMLGEN_MAX_SQL_BYTES = 32767;
+constexpr size_t JSON_CHUNK_BYTES = 24000;
+constexpr size_t JSON_CHUNKS = 16;
+
+//! The SQL as base64 parameters q1..q16, cut between characters. Throws
+//! PermanentError when it does not fit.
+std::vector<std::string> JsonSqlChunks(const std::string &sql);
+
+//! The runReport body for one call. Throws PermanentError when the SQL is
+//! longer than the data model takes.
+std::string BuildReportCall(ReportCall call, const std::string &sql, const std::string &report_path);
+
+//! Whether a report is there for this user, as a SOAP body and its answer.
+std::string BuildReportExists(const std::string &report_path);
+bool ReportExistsAnswer(const std::string &response);
+
+//! RP_ARB2_V3.xdo in the folder of `report_path`.
+std::string JsonReportNextTo(const std::string &report_path);
+
+bool SameReport(const std::string &a, const std::string &b);
+
+using SendReport = std::function<std::string(ReportCall, const std::string &report_path)>;
+
+//! Runs one statement through the JSON model with its fallbacks: a row over
+//! 32767 bytes (ORA-40478) is read again as CLOB; duplicate names (ORA-00918)
+//! and types JSON_OBJECT does not write (ORA-40654: ROWID, LONG, XMLTYPE) go
+//! through `xmlgen_report`, or as RAW when that one cannot run the statement.
+std::string ExecuteJsonReport(const std::string &json_report, const std::string &xmlgen_report,
+                              const SendReport &send);
+
+} // namespace ofquack

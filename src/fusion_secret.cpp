@@ -12,7 +12,7 @@ namespace {
 const char *const SECRET_KEYS[] = {
     "endpoint",    "report_path", "auth",         "username",     "password",
     "token",       "schema",      "fetch_size",   "secured_views", "connect_timeout",
-    "read_timeout", "on_cast_error", "number_mode",
+    "read_timeout", "on_cast_error", "number_mode", "json_report",
 };
 
 unique_ptr<BaseSecret> CreateFusionSecretFromConfig(ClientContext &, CreateSecretInput &input) {
@@ -47,6 +47,7 @@ unique_ptr<BaseSecret> CreateFusionSecretFromBrowser(ClientContext &, CreateSecr
 void AddCommonParameters(CreateSecretFunction &function) {
 	function.named_parameters["endpoint"] = LogicalType::VARCHAR;
 	function.named_parameters["report_path"] = LogicalType::VARCHAR;
+	function.named_parameters["json_report"] = LogicalType::VARCHAR;
 	function.named_parameters["schema"] = LogicalType::VARCHAR;
 	function.named_parameters["fetch_size"] = LogicalType::UBIGINT;
 	function.named_parameters["secured_views"] = LogicalType::BOOLEAN;

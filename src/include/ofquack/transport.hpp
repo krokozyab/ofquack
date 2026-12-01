@@ -22,6 +22,10 @@ struct FusionConfig {
 	std::string password;
 	std::string report_path; //!< absolute path of the .xdo report, e.g. /Custom/Financials/RP_ARB.xdo
 
+	//! Report of the JSON data model. Empty looks for RP_ARB2_V3.xdo next to
+	//! report_path; "false" turns the JSON model off.
+	std::string json_report;
+
 	AuthMode auth = AuthMode::BASIC;
 	//! Seed token for AuthMode::BEARER. The token cache takes over once it
 	//! holds anything fresher, so this is a starting point, not the truth.

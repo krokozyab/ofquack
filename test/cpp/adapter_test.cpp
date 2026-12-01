@@ -304,6 +304,35 @@ void TestSecretSuppliesTheConnection() {
 	                                "OFFSET 0 ROWS FETCH NEXT 500 ROWS ONLY");
 }
 
+//! A response of the JSON data model types like any other, and names its
+//! columns even when it has no rows.
+void TestJsonModelRowsAreTyped() {
+	Script script;
+	script.response = MakeSoapResponse(
+	    "<DATA_DS><DS_COLS><ROW><C>{\"ID\":null,\"AT\":null,\"TZ\":null,\"NOTE\":null}</C></ROW></DS_COLS><DS_ROWS>"
+	    "<ROW><J>{&quot;ID&quot;:7,&quot;AT&quot;:&quot;2024-09-16T18:24:53&quot;,"
+	    "&quot;TZ&quot;:&quot;2026-11-21T10:30:00.123000Z&quot;}</J></ROW></DS_ROWS></DATA_DS>");
+	auto installed = InstallFake(script);
+
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	const auto options = std::string(", json_report := '/Custom/RP_ARB2_V3.xdo', fetch_size := 0)");
+	auto result = RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT 1 FROM T'" + options);
+	CHECK(script.configs[0].json_report == "/Custom/RP_ARB2_V3.xdo");
+	CHECK(result->GetValue(0, 0).ToString() == "7");
+	CHECK(result->types[1] == duckdb::LogicalType::TIMESTAMP);
+	CHECK(result->GetValue(1, 0).ToString() == "2024-09-16 18:24:53");
+	CHECK(result->GetValue(2, 0).ToString() == "2026-11-21 10:30:00.123");
+	CHECK(result->GetValue(3, 0).IsNull());
+
+	script.response =
+	    MakeSoapResponse("<DATA_DS><DS_COLS><ROW><C>{\"ID\":null}</C></ROW></DS_COLS><DS_ROWS/></DATA_DS>");
+	auto empty = RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT 1 FROM T'" + options);
+	CHECK(empty->RowCount() == 0);
+	CHECK(empty->names[0] == "ID");
+}
+
 //! The password must not be readable through duckdb_secrets(). Note this hides
 //! it from the view only: a PERSISTENT secret is still written to disk in the
 //! clear, which is a documentation matter rather than something to assert here.
@@ -3148,6 +3177,7 @@ struct TestCase {
 const TestCase TESTS[] = {
     {"scan returns rows in select order", TestScanReturnsRowsInSelectOrder},
     {"secret supplies the connection", TestSecretSuppliesTheConnection},
+    {"json model rows are typed", TestJsonModelRowsAreTyped},
     {"secret redacts credentials", TestSecretRedactsCredentials},
     {"named parameters override the secret", TestNamedParametersOverrideTheSecret},
     {"soap fault becomes an error", TestSoapFaultBecomesAnError},

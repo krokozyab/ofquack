@@ -93,6 +93,10 @@ Otherwise, deploy it once. From
 Here, "the report path" is the `REPORT_PATH` on your secret — for the folder
 above, `/Custom/Financials/RP_ARB.xdo`.
 
+The newer data model, `DM_ARB2_V3.xdmz` and `RP_ARB2_V3.xdoz` from the same folder, is faster, takes longer SQL and
+keeps the time of day of a `DATE`. Deployed into the same Fusion folder it is picked up by itself; see
+[the two data models](docs/REFERENCE.md#the-two-data-models).
+
 Deploying a data model needs BI Publisher privileges in Fusion; the account you
 then connect with needs **Access SOAP** and permission to run the report. If it
 lacks either, the error says so by name.
