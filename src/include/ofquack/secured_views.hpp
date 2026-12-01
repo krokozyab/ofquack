@@ -18,7 +18,8 @@ namespace ofquack {
 const std::vector<std::pair<std::string, std::string>> &SecuredViewMappings();
 
 //! Replaces every secured table read by `sql` with its view, the table's name
-//! staying as the alias. Unquoted names in any case, quoted ones exactly.
+//! staying as the alias where that can be written. Unquoted names in any case,
+//! quoted ones exactly. Throws when a WITH query has the name of either.
 std::string ApplySecuredViews(const std::string &sql);
 
 } // namespace ofquack

@@ -10,8 +10,7 @@ namespace ofquack {
 bool IsJsonReport(const std::string &payload);
 
 //! Rows of the JSON data model. DS_COLS names the columns in order, also for an
-//! empty result; DS_ROWS has one JSON object per row without its NULLs, or, in
-//! RAW mode (DS_COLS empty), the statement's own cursor as elements.
+//! empty result; DS_ROWS has one JSON object per row without its NULLs.
 //!
 //! BI Publisher writes the objects, CLOBs, as they are, so this is not XML and
 //! is read by JSON grammar, never by its closing tag.

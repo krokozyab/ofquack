@@ -226,11 +226,12 @@ private:
 			    std::uniform_real_distribution<double> distribution(0.0, 1.0);
 			    return distribution(random_engine);
 		    });
-		// A refusal can also arrive as a fault inside a successful response,
-		// and the fallbacks have to see that one too.
-		if (call != ReportCall::XMLGEN && response.find("reportBytes") == std::string::npos &&
-		    !ExtractOracleErrors(response).empty()) {
-			throw QueryRejectedError("Oracle Fusion rejected the request: " + DescribeFailure(response));
+		// A fault says the same with whatever status it arrives.
+		if (IsSoapFault(response)) {
+			HttpResponse fault;
+			fault.status_code = 500;
+			fault.body = std::move(response);
+			ThrowForStatus(fault, config.endpoint);
 		}
 		return response;
 	}
@@ -248,15 +249,15 @@ private:
 		if (SameReport(path, config.report_path)) {
 			return path;
 		}
-		// Decided once for a transport, whatever the answer: the models name
-		// columns differently, so a scan must not change over between pages.
-		const auto who = Principal();
-		std::lock_guard<std::mutex> guard(chosen_lock);
-		if (!chosen || chosen_for != who) {
-			chosen = ReportExists(path, who, context);
-			chosen_for = who;
+		const auto &session = context.session;
+		if (session && session->json) {
+			return *session->json ? path : std::string();
 		}
-		return *chosen ? path : std::string();
+		const bool exists = ReportExists(path, Principal(), context);
+		if (session) {
+			session->json = exists;
+		}
+		return exists ? path : std::string();
 	}
 
 	//! Whose reports these are. A browser sign-in has no username, and the next
@@ -274,7 +275,7 @@ private:
 
 	//! Asked of BI Publisher once per process for each report and person, since a
 	//! transport lives for one query and the question costs a request. Only an
-	//! answer is remembered: without one the old report serves this transport.
+	//! answer is remembered: without one the old report serves this scan.
 	bool ReportExists(const std::string &path, const std::string &who, const RequestContext &context) {
 		static std::mutex known_lock;
 		static std::map<std::string, bool> known;
@@ -405,9 +406,6 @@ private:
 	std::shared_ptr<CircuitBreaker> breaker;
 	std::unique_ptr<HttpClient> client = std::make_unique<HttpClient>();
 	std::mt19937 random_engine;
-	std::mutex chosen_lock;
-	std::optional<bool> chosen;
-	std::string chosen_for;
 };
 
 } // namespace

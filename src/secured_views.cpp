@@ -1,5 +1,6 @@
 #include "ofquack/secured_views.hpp"
 
+#include "ofquack/errors.hpp"
 #include "ofquack/sql_text.hpp"
 
 #include <algorithm>
@@ -50,12 +51,39 @@ const std::string *ViewFor(const SqlToken &token) {
 	return nullptr;
 }
 
+//! Refuses WITH PER_JOBS_F AS (…) and the same for a view's name: the replacement
+//! would read that query, or be read by it, in place of the view.
+void RefuseQueryName(const std::vector<SqlToken> &tokens, size_t at) {
+	const auto &token = tokens[at];
+	bool named = ViewFor(token) != nullptr;
+	for (const auto &mapping : SecuredViewMappings()) {
+		named = named || (token.kind == SqlToken::Kind::WORD ? Upper(token.text) == mapping.second
+		                                                     : token.text == "\"" + mapping.second + "\"");
+	}
+	auto next = at + 1;
+	if (named && next < tokens.size() && tokens[next].text == "(") {
+		// Its column list.
+		for (size_t depth = 0; next < tokens.size(); next++) {
+			if (tokens[next].text == "(") {
+				depth++;
+			} else if (tokens[next].text == ")" && --depth == 0) {
+				next++;
+				break;
+			}
+		}
+	}
+	if (named && next + 1 < tokens.size() && Upper(tokens[next].text) == "AS" &&
+	    (tokens[next + 1].text == "(" || Upper(tokens[next + 1].text) == "ANALYTIC")) {
+		throw QueryRejectedError("With SECURED_VIEWS a WITH query cannot be named " + token.text +
+		                         ", like a secured table or its view; give it another name");
+	}
+}
+
 //! What one pair of parentheses holds, as far as naming tables goes.
 struct Scope {
-	bool in_from = false;      //!< a comma starts another table
+	bool has_select = false; //!< without one a FROM is a function's: TRIM(x FROM y)
+	bool in_from = false;    //!< a comma starts another table
 	bool expects_table = false;
-	bool in_with = false;      //!< a comma starts another named query
-	bool expects_query_name = false;
 };
 
 } // namespace
@@ -65,14 +93,15 @@ struct Scope {
 // Where the reading is uncertain it errs towards replacing: the statement then
 // fails rather than reading the table.
 std::string ApplySecuredViews(const std::string &sql) {
-	// Reserved words that end a FROM. A word that can be an alias must not.
-	static const std::vector<std::string> ENDS_FROM = {"WHERE", "GROUP",     "ORDER", "HAVING", "CONNECT", "START",
-	                                                   "UNION", "INTERSECT", "MINUS", "FOR",    "SELECT"};
-	// Words after a table that are not its alias.
-	static const std::vector<std::string> NOT_ALIAS = {
-	    "JOIN",  "INNER",  "LEFT", "RIGHT", "FULL",   "CROSS",    "NATURAL", "OUTER",           "ON",     "USING",
-	    "FETCH", "OFFSET", "AS",   "MODEL", "SAMPLE", "VERSIONS", "PIVOT",   "UNPIVOT",         "WINDOW", "QUALIFY",
-	    "WITH",  "EXCEPT", "PARTITION",     "SUBPARTITION",       "MATCH_RECOGNIZE"};
+	// Reserved words that end a FROM. A word that can be an alias must not, nor
+	// one that can follow a table: PARTITION FOR (x), another.
+	static const std::vector<std::string> ENDS_FROM = {"WHERE", "GROUP",     "ORDER", "HAVING",
+	                                                   "CONNECT", "START", "UNION", "INTERSECT", "MINUS"};
+	// Words after a table that are not its alias. Any other is one, or what stands
+	// between (AS OF, SAMPLE, PIVOT): the caller's alias comes after that.
+	static const std::vector<std::string> NOT_ALIAS = {"JOIN",  "INNER", "LEFT",   "RIGHT", "FULL",   "CROSS",   "NATURAL",
+	                                                   "OUTER", "ON",    "USING",  "FETCH", "OFFSET", "MODEL",   "WINDOW",
+	                                                   "FOR",   "WITH",  "EXCEPT", "QUALIFY"};
 
 	const auto tokens = Tokenize(sql);
 	const auto text_at = [&](size_t i) { return i < tokens.size() ? tokens[i].text : std::string(); };
@@ -83,6 +112,10 @@ std::string ApplySecuredViews(const std::string &sql) {
 		rewritten += with;
 		copied = token.begin + token.text.size();
 	};
+
+	for (size_t i = 0; i < tokens.size(); i++) {
+		RefuseQueryName(tokens, i);
+	}
 
 	std::vector<Scope> scopes(1);
 	for (size_t i = 0; i < tokens.size(); i++) {
@@ -101,26 +134,25 @@ std::string ApplySecuredViews(const std::string &sql) {
 				}
 			} else if (token.text == ",") {
 				scope.expects_table = scope.in_from;
-				scope.expects_query_name = scope.in_with;
 			}
 			continue;
 		}
 		const auto word = token.kind == SqlToken::Kind::WORD ? Upper(token.text) : std::string();
+		if (word == "SELECT") {
+			scope = Scope();
+			scope.has_select = true;
+			continue;
+		}
 		if (word == "FROM") {
-			scope.in_from = scope.expects_table = true;
+			scope.in_from = scope.expects_table = scope.has_select;
 			continue;
 		}
 		if (word == "JOIN" || word == "APPLY") {
 			scope.expects_table = true;
 			continue;
 		}
-		if (word == "WITH") {
-			scope = Scope();
-			scope.in_with = scope.expects_query_name = true;
-			continue;
-		}
 		if (IsOneOf(word, ENDS_FROM)) {
-			scope = Scope();
+			scope.in_from = scope.expects_table = false;
 			continue;
 		}
 		if (text_at(i + 1) == ".") {
@@ -130,23 +162,20 @@ std::string ApplySecuredViews(const std::string &sql) {
 			continue; // ONLY(…), CONTAINERS(…)
 		}
 		const bool names_table = scope.expects_table;
-		const bool names_query = scope.expects_query_name;
-		scope.expects_table = scope.expects_query_name = false;
-		const auto *view = names_table || names_query ? ViewFor(token) : nullptr;
+		scope.expects_table = false;
+		const auto *view = names_table ? ViewFor(token) : nullptr;
 		if (!view) {
 			continue;
 		}
 		const bool quoted = token.kind == SqlToken::Kind::QUOTED;
 		auto name = quoted ? "\"" + *view + "\"" : *view;
-		if (names_table) {
-			const auto next = i + 1 < tokens.size() ? tokens[i + 1].kind : SqlToken::Kind::OTHER;
-			const auto next_word = Upper(text_at(i + 1));
-			const bool has_alias =
-			    next == SqlToken::Kind::QUOTED || (next == SqlToken::Kind::WORD && !IsOneOf(next_word, ENDS_FROM) &&
-			                                       !IsOneOf(next_word, NOT_ALIAS));
-			if (!has_alias && text_at(i + 1) != "@") {
-				name += " " + token.text;
-			}
+		const auto next = i + 1 < tokens.size() ? tokens[i + 1].kind : SqlToken::Kind::OTHER;
+		const auto next_word = Upper(text_at(i + 1));
+		const bool has_alias = next == SqlToken::Kind::QUOTED ||
+		                       (next == SqlToken::Kind::WORD && !IsOneOf(next_word, ENDS_FROM) &&
+		                        !IsOneOf(next_word, NOT_ALIAS));
+		if (!has_alias && text_at(i + 1) != "@") {
+			name += " " + token.text;
 		}
 		replace(token, name);
 	}

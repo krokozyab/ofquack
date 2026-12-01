@@ -5,7 +5,7 @@
 namespace ofquack {
 
 const RequestContext &RequestContext::None() {
-	static const RequestContext none;
+	static const RequestContext none {nullptr, 0, nullptr};
 	return none;
 }
 

@@ -312,6 +312,7 @@ struct FusionCatalogScanState : public GlobalTableFunctionState {
 
 	//! The statement for OFFSET and NONE, order included.
 	string base_sql;
+	std::shared_ptr<ofquack::ScanSession> session = std::make_shared<ofquack::ScanSession>();
 	ofquack::ParsedReport page;
 	idx_t offset_in_page = 0;
 	idx_t rows_emitted = 0;
@@ -411,6 +412,7 @@ ofquack::ParsedReport FetchCatalogPage(FusionCatalogScanBindData &bind_data, Fus
                                        ClientContext &context, idx_t offset) {
 	const auto statement = NextPageStatement(bind_data, state, offset);
 	ofquack::RequestContext request_context;
+	request_context.session = state.session;
 	request_context.is_cancelled = [&context]() {
 		return context.IsInterrupted();
 	};

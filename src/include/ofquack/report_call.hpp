@@ -7,15 +7,15 @@
 
 namespace ofquack {
 
-//! How a statement reaches a report. XMLGEN is DM_ARB (p_sql, one RESULT); the
-//! others are DM_ARB2_V3 with that p_mode: ABS writes each row as a JSON CLOB,
-//! RAW is the statement's own cursor as XML.
+//! How a statement reaches a report. XMLGEN is DM_ARB (p_sql, one RESULT); ABS is
+//! DM_ARB2_V3 with that p_mode, each row a JSON CLOB.
 //!
 //! The model's default, ABSV (VARCHAR2), is not used: BI Publisher leaves an
 //! "&lt;" already in a value as it is while escaping "<" to the same text, so
 //! the two cannot be told apart, and an "&quot;" breaks the JSON. It writes a
-//! CLOB untouched.
-enum class ReportCall { XMLGEN, ABS, RAW };
+//! CLOB untouched. Nor is RAW, the statement's own cursor: that mixes both, so
+//! neither what a value says nor where it ends can be told.
+enum class ReportCall { XMLGEN, ABS };
 
 //! The longest SQL, in bytes of UTF-8, each data model takes.
 constexpr size_t XMLGEN_MAX_SQL_BYTES = 32767;
@@ -43,8 +43,7 @@ bool SameReport(const std::string &a, const std::string &b);
 using SendReport = std::function<std::string(ReportCall, const std::string &report_path)>;
 
 //! Runs one statement through the JSON model. Types JSON_OBJECT does not write
-//! (ORA-40654: ROWID, LONG, XMLTYPE) go through `xmlgen_report`, or as RAW when
-//! that one cannot run the statement.
+//! (ORA-40654: ROWID, LONG, XMLTYPE) go through `xmlgen_report`, if that is one.
 std::string ExecuteJsonReport(const std::string &json_report, const std::string &xmlgen_report,
                               const SendReport &send);
 

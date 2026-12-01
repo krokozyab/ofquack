@@ -2345,6 +2345,43 @@ void TestAttachOptionsReachTheScan() {
 	CHECK(paged_as_asked);
 }
 
+//! Every page of a scan shares what was decided about the report, and the next
+//! scan decides anew: one failed question must not last as long as an ATTACH.
+void TestScansKeepTheirOwnSession() {
+	ResetCache();
+	struct SessionTransport : CatalogTransport {
+		std::vector<std::shared_ptr<ofquack::ScanSession>> sessions;
+		explicit SessionTransport(Script &script) : CatalogTransport(script) {
+		}
+		std::string Execute(const std::string &sql, const RequestContext &context) override {
+			if (sql.find("GL_JE_HEADERS\"") != std::string::npos || sql.find("FROM T") != std::string::npos) {
+				sessions.push_back(context.session);
+			}
+			return CatalogTransport::Execute(sql, context);
+		}
+	};
+	Script script;
+	auto transport = std::make_shared<SessionTransport>(script);
+	ScopedTransportFactory installed([transport](const FusionConfig &) { return transport; });
+
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	Attach(connection);
+	for (const std::string sql :
+	     {"SELECT NAME FROM fus.main.GL_JE_HEADERS", "SELECT * FROM oracle_fusion_query('SELECT NAME FROM T')"}) {
+		transport->sessions.clear();
+		RunQuery(connection, sql);
+		const auto first = transport->sessions;
+		CHECK(first.size() >= 2 && first[0]);
+		for (const auto &session : first) {
+			CHECK(session == first[0]);
+		}
+		RunQuery(connection, sql);
+		CHECK(transport->sessions.size() > first.size() && transport->sessions.back() != first[0]);
+	}
+}
+
 //! With secured views on, an attached table is its view: columns and rows. The
 //! base table is not read even for metadata.
 void TestAttachReadsTheSecuredView() {
@@ -3314,6 +3351,7 @@ const TestCase TESTS[] = {
     {"secured views rewrite is applied", TestSecuredViewsRewriteIsApplied},
     {"secured views is off by default", TestSecuredViewsIsOffByDefault},
     {"attach options reach the scan", TestAttachOptionsReachTheScan},
+    {"scans keep their own session", TestScansKeepTheirOwnSession},
     {"attach reads the secured view", TestAttachReadsTheSecuredView},
     {"attach costs no requests", TestAttachCostsNoRequests},
     {"attached catalog honours metadata page size", TestAttachedCatalogHonoursMetadataPageSize},

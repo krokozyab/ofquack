@@ -106,9 +106,9 @@ waiting for a person.
 | `&quot;` in a value | arrives as `"` | kept |
 
 Deploying `RP_ARB2_V3.xdo` next to `RP_ARB.xdo` is enough to switch to it, after a restart of a process that already
-looked. A statement it cannot run (`ROWID`, `LONG`, `XMLTYPE`) goes through `REPORT_PATH` instead, so keeping both
-deployed is best. `REPORT_PATH` may also be `RP_ARB2_V3.xdo` itself; such statements then come with BI Publisher's
-column names and timestamps to the millisecond. Either way two result columns of one name are refused: give them aliases.
+looked. Columns it cannot take (`ROWID`, `LONG`, `XMLTYPE`) go through `REPORT_PATH` instead, so keeping both deployed
+is best. `REPORT_PATH` may also be `RP_ARB2_V3.xdo` itself; such columns are then refused, and need `ROWIDTOCHAR` or
+`XMLSERIALIZE` (a `LONG` needs `RP_ARB.xdo`). Either way two result columns of one name are refused: give them aliases.
 
 `duckdb_secrets()` lists your secrets with `PASSWORD` and `TOKEN` redacted.
 

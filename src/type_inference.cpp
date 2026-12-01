@@ -119,7 +119,9 @@ InferredColumn InferColumnType(const std::vector<std::string> &samples) {
 		if (numeric.is_decimal) {
 			max_scale = std::max(max_scale, numeric.scale);
 		}
-		max_integer_digits = std::max(max_integer_digits, numeric.integer_digits);
+		// A lone 0 before the point takes no room of its own.
+		const bool zero = value[value[0] == '-' || value[0] == '+' ? 1 : 0] == '0';
+		max_integer_digits = std::max(max_integer_digits, zero ? 0 : numeric.integer_digits);
 
 		all_date = all_date && LooksLikeDate(value);
 		all_timestamp = all_timestamp && LooksLikeTimestamp(value);

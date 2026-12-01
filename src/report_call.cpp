@@ -49,7 +49,7 @@ std::string BuildReportCall(ReportCall call, const std::string &sql, const std::
 	for (size_t i = 0; i < chunks.size(); i++) {
 		parameters.emplace_back("q" + std::to_string(i + 1), chunks[i]);
 	}
-	parameters.emplace_back("p_mode", call == ReportCall::RAW ? "RAW" : "ABS");
+	parameters.emplace_back("p_mode", "ABS");
 	return BuildRunReport(report_path, parameters);
 }
 
@@ -91,10 +91,11 @@ bool SameReport(const std::string &a, const std::string &b) {
 // shows up in practice.
 std::string ExecuteJsonReport(const std::string &json_report, const std::string &xmlgen_report,
                               const SendReport &send) {
+	std::string refusal;
 	try {
 		return send(ReportCall::ABS, json_report);
 	} catch (const QueryRejectedError &error) {
-		const std::string refusal = error.what();
+		refusal = error.what();
 		if (refusal.find("ORA-00918") != std::string::npos) {
 			throw QueryRejectedError(refusal + ". Give columns of the same name aliases");
 		}
@@ -102,15 +103,17 @@ std::string ExecuteJsonReport(const std::string &json_report, const std::string 
 			throw;
 		}
 	}
-	if (!SameReport(json_report, xmlgen_report)) {
-		try {
-			return send(ReportCall::XMLGEN, xmlgen_report);
-		} catch (const ReportUnusableError &) {
-			// Only what stays so: a passing fault would read one page as RAW, whose
-			// columns are named differently, and the rest of them as before.
-		}
+	const std::string hint = "\nThe JSON data model does not take ROWID, LONG or XMLTYPE columns: select "
+	                         "ROWIDTOCHAR(…) or XMLSERIALIZE(CONTENT … AS CLOB), or deploy RP_ARB.xdo and set it as "
+	                         "REPORT_PATH";
+	if (SameReport(json_report, xmlgen_report)) {
+		throw QueryRejectedError(refusal + hint);
 	}
-	return send(ReportCall::RAW, json_report);
+	try {
+		return send(ReportCall::XMLGEN, xmlgen_report);
+	} catch (const ReportUnusableError &error) {
+		throw QueryRejectedError(refusal + ". " + error.what() + hint);
+	}
 }
 
 } // namespace ofquack

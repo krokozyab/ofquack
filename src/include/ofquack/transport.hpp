@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace ofquack {
@@ -44,9 +45,19 @@ struct FusionConfig {
 };
 
 //! Per-request cancellation and deadline. Both are optional.
+//! What the requests of one scan share.
+struct ScanSession {
+	//! Whether the JSON model is read, once that was decided. The models name
+	//! columns differently, so a scan must not change over between pages.
+	std::optional<bool> json;
+};
+
 struct RequestContext {
 	std::function<bool()> is_cancelled; //!< empty means "never cancelled"
 	int64_t deadline_epoch_ms = 0;      //!< 0 means "no deadline"
+
+	//! Copies share it; null decides again for every request.
+	std::shared_ptr<ScanSession> session = std::make_shared<ScanSession>();
 
 	//! Shared no-op context, for call sites with nothing to cancel.
 	static const RequestContext &None();

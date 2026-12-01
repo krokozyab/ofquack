@@ -43,51 +43,6 @@ void AppendUtf8(std::string &out, uint32_t code) {
 	}
 }
 
-//! Appends the entity `name` stands for; false when it is none of XML's.
-bool AppendEntity(std::string &out, const std::string &name) {
-	static const std::pair<const char *, char> NAMED[] = {
-	    {"quot", '"'}, {"amp", '&'}, {"lt", '<'}, {"gt", '>'}, {"apos", '\''}};
-	for (const auto &entity : NAMED) {
-		if (name == entity.first) {
-			out.push_back(entity.second);
-			return true;
-		}
-	}
-	if (name.size() < 2 || name[0] != '#') {
-		return false;
-	}
-	const bool hex = name[1] == 'x' || name[1] == 'X';
-	const auto digits = name.substr(hex ? 2 : 1);
-	const auto valid = [hex](char c) {
-		return hex ? std::isxdigit(static_cast<unsigned char>(c)) != 0 : IsDigit(c);
-	};
-	if (digits.empty() || !std::all_of(digits.begin(), digits.end(), valid)) {
-		return false;
-	}
-	AppendUtf8(out, static_cast<uint32_t>(std::min(0x110000UL, std::strtoul(digits.c_str(), nullptr, hex ? 16 : 10))));
-	return true;
-}
-
-//! Decodes entities, keeping an '&' that starts none, as a raw CLOB has.
-std::string UnescapeXml(const std::string &text) {
-	std::string out;
-	out.reserve(text.size());
-	for (size_t i = 0; i < text.size(); i++) {
-		if (text[i] != '&') {
-			out.push_back(text[i]);
-			continue;
-		}
-		const auto window = text.substr(i + 1, 11);
-		const auto end = window.find(';');
-		if (end != std::string::npos && AppendEntity(out, window.substr(0, end))) {
-			i += end + 1;
-			continue;
-		}
-		out.push_back('&');
-	}
-	return out;
-}
-
 class Cursor {
 public:
 	explicit Cursor(const std::string &text_p, size_t at_p = 0) : text(text_p), at(at_p) {
@@ -132,27 +87,6 @@ public:
 			at++;
 		}
 	}
-	//! The text up to the next of `stops`, which is left unread.
-	std::string Until(const char *stops) {
-		const auto end = text.find_first_of(stops, at);
-		if (end == std::string::npos) {
-			throw UnexpectedEnd();
-		}
-		auto taken = text.substr(at, end - at);
-		at = end;
-		return taken;
-	}
-	//! The text up to `token`, which is consumed.
-	std::string Through(const std::string &token) {
-		const auto end = text.find(token, at);
-		if (end == std::string::npos) {
-			throw UnexpectedEnd();
-		}
-		auto taken = text.substr(at, end - at);
-		at = end + token.size();
-		return taken;
-	}
-
 	using Object = std::vector<std::pair<std::string, std::string>>;
 
 	//! One JSON object as column and text, NULLs included as empty text.
@@ -349,32 +283,6 @@ bool EnterRow(Cursor &cursor, const std::string &name) {
 	return true;
 }
 
-void ReadRawRow(Cursor &cursor, ParsedReport &report, ReportRow &row) {
-	for (;;) {
-		cursor.SkipSpace();
-		if (cursor.StartsWith("</")) {
-			cursor.Expect("</ROW>");
-			return;
-		}
-		cursor.Expect("<");
-		const auto name = cursor.Until("/>");
-		if (name.empty()) {
-			cursor.Fail("</ROW>");
-		}
-		std::string value;
-		if (!cursor.Accept("/>")) {
-			cursor.Expect(">");
-			value = UnescapeXml(cursor.Through("</" + name + ">"));
-		}
-		// NULLs are left out, so which of two equal names a value is for cannot
-		// be told; keeping either would be a guess.
-		if (!row.emplace(name, std::move(value)).second) {
-			ThrowDuplicateColumn(name);
-		}
-		AddColumn(report, name);
-	}
-}
-
 size_t AfterRootTag(const std::string &payload) {
 	const auto root = payload.find("<DATA_DS");
 	const auto end = root == std::string::npos ? root : payload.find('>', root);
@@ -393,11 +301,8 @@ ParsedReport ParseJsonReport(const std::string &payload) {
 	ParsedReport report;
 	Cursor cursor(payload, AfterRootTag(payload));
 	try {
-		// RAW answers without names, which is what tells its rows apart.
-		bool raw = true;
 		if (EnterDataSet(cursor, "DS_COLS")) {
 			while (EnterRow(cursor, "DS_COLS")) {
-				raw = false;
 				for (const auto &column : ReadElement(cursor, "C")) {
 					if (!AddColumn(report, column.first)) {
 						ThrowDuplicateColumn(column.first);
@@ -410,18 +315,14 @@ ParsedReport ParseJsonReport(const std::string &payload) {
 		if (EnterDataSet(cursor, "DS_ROWS")) {
 			while (EnterRow(cursor, "DS_ROWS")) {
 				ReportRow row;
-				if (raw) {
-					ReadRawRow(cursor, report, row);
-				} else {
-					for (auto &value : ReadElement(cursor, "J")) {
-						AddColumn(report, value.first);
-						if (!row.emplace(value.first, std::move(value.second)).second) {
-							ThrowDuplicateColumn(value.first);
-						}
+				for (auto &value : ReadElement(cursor, "J")) {
+					AddColumn(report, value.first);
+					if (!row.emplace(value.first, std::move(value.second)).second) {
+						ThrowDuplicateColumn(value.first);
 					}
-					cursor.SkipSpace();
-					cursor.Expect("</ROW>");
 				}
+				cursor.SkipSpace();
+				cursor.Expect("</ROW>");
 				report.rows.push_back(std::move(row));
 			}
 		}

@@ -50,6 +50,7 @@ struct FusionQueryBindData : public TableFunctionData {
 	//! std:: is explicit: inside namespace duckdb an unqualified shared_ptr is
 	//! duckdb's own, which does not accept a std::shared_ptr.
 	std::shared_ptr<ofquack::FusionTransport> transport;
+	std::shared_ptr<ofquack::ScanSession> session = std::make_shared<ofquack::ScanSession>();
 };
 
 //! Guards against a report that ignores the row-limiting clause.
@@ -88,7 +89,7 @@ struct FusionQueryGlobalState : public GlobalTableFunctionState {
 	}
 };
 
-std::string ExecuteOrThrow(ofquack::FusionTransport &transport, const std::string &sql, ClientContext &context);
+std::string ExecuteOrThrow(const FusionQueryBindData &bind_data, const std::string &sql, ClientContext &context);
 ofquack::ParsedReport ParseResponseOrThrow(const std::string &soap_xml, const std::string &sql);
 
 //! Runs one statement, translating the transport's exceptions into DuckDB's.
@@ -97,12 +98,13 @@ ofquack::ParsedReport ParseResponseOrThrow(const std::string &soap_xml, const st
 //! the user nothing about whether to fix their query, their credentials or
 //! their network. Cancellation is wired to the same flag Ctrl-C sets, so a
 //! query stuck on a slow report can be interrupted.
-std::string ExecuteOrThrow(ofquack::FusionTransport &transport, const std::string &sql, ClientContext &context) {
+std::string ExecuteOrThrow(const FusionQueryBindData &bind_data, const std::string &sql, ClientContext &context) {
 	ofquack::RequestContext request_context;
 	request_context.is_cancelled = [&context]() { return context.IsInterrupted(); };
+	request_context.session = bind_data.session;
 
 	try {
-		return transport.Execute(sql, request_context);
+		return bind_data.transport->Execute(sql, request_context);
 	} catch (const ofquack::FusionError &error) {
 		ThrowFusionError(error, sql);
 	}
@@ -128,11 +130,11 @@ ofquack::ParsedReport ParseResponseOrThrow(const std::string &soap_xml, const st
 }
 
 //! Fetches one page of `base_sql`. `offset` is ignored when it cannot be paged.
-ofquack::ParsedReport FetchPageOf(ofquack::FusionTransport &transport, const FusionQueryBindData &bind_data,
+ofquack::ParsedReport FetchPageOf(const FusionQueryBindData &bind_data,
                                   const string &base_sql, ClientContext &context, idx_t offset) {
 	const auto statement =
 	    bind_data.paginate ? ofquack::ApplyPagination(base_sql, offset, bind_data.options.fetch_size) : base_sql;
-	return ParseResponseOrThrow(ExecuteOrThrow(transport, statement, context), statement);
+	return ParseResponseOrThrow(ExecuteOrThrow(bind_data, statement, context), statement);
 }
 
 //! True when Oracle refused a statement because of what it was asked to order
@@ -151,7 +153,7 @@ bool OracleRefusesToOrderBy(const FusionQueryBindData &bind_data, ClientContext 
 	try {
 		// Parsed as well as executed: a refusal can arrive as an HTTP error or
 		// as a fault inside a successful response, and both have to count.
-		ParseResponseOrThrow(ExecuteOrThrow(*bind_data.transport, probe, context), probe);
+		ParseResponseOrThrow(ExecuteOrThrow(bind_data, probe, context), probe);
 		return false;
 	} catch (const IOException &error) {
 		if (RefusedTheOrder(error)) {
@@ -314,7 +316,11 @@ unique_ptr<FunctionData> FusionQueryBind(ClientContext &context, TableFunctionBi
 	RequireUsableCredentials(bind_data->config);
 	if (bind_data->options.secured_views) {
 		// Applied before paging, so the rewritten name is what gets limited.
-		bind_data->sql = ofquack::ApplySecuredViews(bind_data->sql);
+		try {
+			bind_data->sql = ofquack::ApplySecuredViews(bind_data->sql);
+		} catch (const ofquack::FusionError &error) {
+			ThrowFusionError(error, bind_data->sql);
+		}
 	}
 	bind_data->paginate =
 	    ofquack::ClassifyForPagination(bind_data->sql, bind_data->options.fetch_size) == ofquack::PaginationVerdict::YES;
@@ -323,7 +329,7 @@ unique_ptr<FunctionData> FusionQueryBind(ClientContext &context, TableFunctionBi
 	// for the scan rather than being requested twice.
 	bind_data->transport = ofquack::CreateTransport(bind_data->config);
 	bind_data->paged_sql = bind_data->sql;
-	bind_data->first_page = FetchPageOf(*bind_data->transport, *bind_data, bind_data->sql, context, 0);
+	bind_data->first_page = FetchPageOf(*bind_data, bind_data->sql, context, 0);
 	if (bind_data->first_page.truncated && !bind_data->paginate) {
 		// A paged scan carries on from the rows it received, so a cut costs it
 		// nothing but a request. With paging off there is no carrying on: the
@@ -409,7 +415,7 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 		// ordering is not needed and the first page can be kept as fetched.
 		// Asked unordered on purpose: the answer wanted here is only whether
 		// anything at all lies past what has been read.
-		const auto probe = FetchPageOf(*bind_data.transport, bind_data, bind_data.sql, context,
+		const auto probe = FetchPageOf(bind_data, bind_data.sql, context,
 		                               state->page.rows.size());
 		if (probe.rows.empty()) {
 			state->more_pages = false;
@@ -424,7 +430,7 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 		// before the ordering was known. Nothing has been emitted yet, so
 		// replacing it is free apart from the request.
 		try {
-			state->page = FetchPageOf(*bind_data.transport, bind_data, state->paged_sql, context, 0);
+			state->page = FetchPageOf(bind_data, state->paged_sql, context, 0);
 		} catch (const IOException &error) {
 			if (!RefusedTheOrder(error)) {
 				throw;
@@ -432,7 +438,7 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 			// A CLOB or LONG among the columns: Oracle will not order by it.
 			// Find out which and order by the rest.
 			state->paged_sql = WrapperWithoutUnsortableColumns(bind_data, context);
-			state->page = FetchPageOf(*bind_data.transport, bind_data, state->paged_sql, context, 0);
+			state->page = FetchPageOf(bind_data, state->paged_sql, context, 0);
 		}
 	}
 	state->more_pages = !state->page.rows.empty();
@@ -494,7 +500,7 @@ void FusionQueryScan(ClientContext &context, TableFunctionInput &data, DataChunk
 			output.SetChildCardinality(0);
 			return;
 		}
-		auto fetched = FetchPageOf(*bind_data.transport, bind_data, state.paged_sql, context, state.rows_emitted);
+		auto fetched = FetchPageOf(bind_data, state.paged_sql, context, state.rows_emitted);
 		RefuseARepeatedPage(state.page, fetched, state.rows_emitted);
 		state.page = std::move(fetched);
 		state.offset_in_page = 0;

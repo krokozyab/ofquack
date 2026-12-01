@@ -168,8 +168,7 @@ std::string KeyLiteral(KeyKind kind, const std::string &text) {
 		if (text.size() >= 19) {
 			const auto spaced = IsoWithSpace(text);
 			const bool fraction = spaced.find('.', 19) != std::string::npos;
-			// An offset is a zone this literal cannot carry, and RAW, which writes
-			// one, cuts the fraction: seeking past either would repeat rows.
+			// An offset is a zone this literal cannot carry.
 			if (spaced.find_first_not_of("0123456789", fraction ? 20 : 19) != std::string::npos) {
 				return {};
 			}

@@ -708,7 +708,7 @@ void TestKeyLiterals() {
 
 	CHECK(KeyLiteral(KeyKind::ROWID, "AAAR3sAAEAAAACXAAA") == "CHARTOROWID('AAAR3sAAEAAAACXAAA')");
 	CHECK(KeyLiteral(KeyKind::ROWID, "") == "");
-	// A zone cannot be written back, and RAW's fraction is cut: no seek.
+	// A zone cannot be written back: no seek.
 	CHECK(ofquack::KeyLiteral(ofquack::KeyKind::TIMESTAMP, "2026-01-01T01:02:03.123+00:00").empty());
 	CHECK(ofquack::KeyLiteral(ofquack::KeyKind::TIMESTAMP, "2026-01-01T01:02:03Z").empty());
 	CHECK(!ofquack::KeyLiteral(ofquack::KeyKind::TIMESTAMP, "2026-01-01T01:02:03.123456").empty());
@@ -1642,18 +1642,17 @@ void TestInferenceKeepsNumbersThatDoNotFit() {
 	CHECK(type({std::string(30, '9') + ".123456789"}) == InferredType::VARCHAR);
 	CHECK(type({std::string(30, '9'), ".123456789"}) == InferredType::VARCHAR);
 	CHECK(InferColumnType({"12.5", ".125"}).scale == 3);
+	// Zero needs no digit before the point.
+	const std::string tiny = "." + std::string(37, '0') + "1";
+	for (const std::string zero : {"0", "-0", "0.0"}) {
+		CHECK(type({zero, tiny}) == InferredType::DECIMAL && InferColumnType({zero, tiny}).scale == 38);
+	}
+	CHECK(type({"1", tiny}) == InferredType::VARCHAR);
 }
 
-void TestJsonReportReadsRawCursor() {
-	const auto report = ParseRows("<DATA_DS><DS_COLS>\n</DS_COLS>\n<DS_ROWS>\n<ROW>\n<J>4</J>\n<Amount__USD_>1</Amount__USD_>\n"
-	                              "<C>a<b & c &amp;</C>\n<TS>2026-01-01T01:02:03.123+00:00</TS>\n<E/>\n</ROW>\n"
-	                              "</DS_ROWS>\n</DATA_DS>");
-	CHECK(report.rows.size() == 1);
-	const auto &row = report.rows[0];
-	CHECK(row.at("J") == "4" && row.at("Amount__USD_") == "1" && row.at("E").empty());
-	CHECK(row.at("C") == "a<b & c &");
-	CHECK(row.at("TS") == "2026-01-01T01:02:03.123+00:00");
-	CHECK(Throws([]() { ParseRows("<DATA_DS><DS_COLS/><DS_ROWS><ROW><ID>1</ID><ID>2</ID></ROW></DS_ROWS></DATA_DS>"); }));
+//! RAW mode's rows are not read: what its values say cannot be told.
+void TestJsonReportRefusesRawCursor() {
+	CHECK(Throws([]() { ParseRows("<DATA_DS><DS_COLS/><DS_ROWS><ROW><C>1</C></ROW></DS_ROWS></DATA_DS>"); }));
 	// The first model is still read as before, also with its parameters echoed.
 	CHECK(!ofquack::IsJsonReport(MakeReportXML("&lt;ROWSET/&gt;")));
 }
@@ -1710,7 +1709,7 @@ void TestJsonReportFallbacks() {
 	const auto run = [&](const std::string &abs, const std::string &xmlgen, const std::string &own) {
 		calls.clear();
 		return ofquack::ExecuteJsonReport("/j.xdo", own, [&](ReportCall call, const std::string &path) -> std::string {
-			static const char *const NAMES[] = {"XMLGEN", "ABS", "RAW"};
+			static const char *const NAMES[] = {"XMLGEN", "ABS"};
 			const std::string name = NAMES[static_cast<int>(call)];
 			calls += name + path + " ";
 			const std::string failure = call == ReportCall::ABS ? abs : call == ReportCall::XMLGEN ? xmlgen : "";
@@ -1734,12 +1733,18 @@ void TestJsonReportFallbacks() {
 	CHECK(run(type, "", "/x.xdo") == "XMLGEN");
 	CHECK(Throws([&]() { run(type, "ORA-01722: number", "/x.xdo"); }));
 	CHECK(Throws([&]() { run(type, "401", "/x.xdo"); }));
-	CHECK(run(type, "", "/J.xdo") == "RAW");
-	CHECK(run(type, "Report definition not found", "/x.xdo") == "RAW");
-	CHECK(calls == "ABS/j.xdo XMLGEN/x.xdo RAW/j.xdo ");
-	// A passing fault must not turn one page into RAW.
+	// No dbms_xmlgen report to turn to: the refusal, and what to do about it.
+	for (const std::string own : {"/J.xdo", "/x.xdo"}) {
+		std::string message;
+		try {
+			run(type, "Report definition not found", own);
+		} catch (const ofquack::QueryRejectedError &error) {
+			message = error.what();
+		}
+		CHECK(Contains(message, "ORA-40654") && Contains(message, "ROWIDTOCHAR"));
+		CHECK(calls == (own == "/J.xdo" ? "ABS/j.xdo " : "ABS/j.xdo XMLGEN/x.xdo "));
+	}
 	CHECK(Throws([&]() { run(type, "report engine busy", "/x.xdo"); }));
-	CHECK(calls == "ABS/j.xdo XMLGEN/x.xdo ");
 	// Duplicate names are refused by every model; asking the next is a waste.
 	std::string refusal;
 	try {
@@ -1872,6 +1877,7 @@ void TestSecuredViewsReplaceTablesOnly() {
 	    {"SELECT @.x, @ . y FROM @ WHERE @.x = 1", "SELECT @.x, @ . y FROM # WHERE @.x = 1"},
 	    {"SELECT * FROM a, @", "SELECT * FROM a, #"},
 	    {"SELECT * FROM a x, @ y", "SELECT * FROM a x, ! y"},
+	    {"SELECT \"y\".a FROM @ \"y\"", "SELECT \"y\".a FROM ! \"y\""},
 	    {"SELECT * FROM @ j JOIN @ ON j.a = @.a", "SELECT * FROM ! j JOIN # ON j.a = @.a"},
 	    {"SELECT * FROM @ LEFT JOIN @ k USING (a)", "SELECT * FROM # LEFT JOIN ! k USING (a)"},
 	    {"SELECT * FROM a JOIN b ON f(a.x, b.y) = 1, @", "SELECT * FROM a JOIN b ON f(a.x, b.y) = 1, #"},
@@ -1889,10 +1895,20 @@ void TestSecuredViewsReplaceTablesOnly() {
 	    {"SELECT * FROM a offset, @", "SELECT * FROM a offset, #"},
 	    {"SELECT * FROM a model, @", "SELECT * FROM a model, #"},
 	    {"SELECT * FROM a window, b fetch, @", "SELECT * FROM a window, b fetch, #"},
-	    // A query named like the table stays the query.
-	    {"WITH @ AS (SELECT 1 x FROM b) SELECT * FROM @", "WITH ! AS (SELECT 1 x FROM b) SELECT * FROM #"},
-	    {"WITH q AS (SELECT 1 FROM @), @ AS (SELECT 1 FROM b) SELECT 1 FROM q",
-	     "WITH q AS (SELECT 1 FROM #), ! AS (SELECT 1 FROM b) SELECT 1 FROM q"},
+	    // Nor do words that can follow a table.
+	    {"SELECT * FROM a PARTITION FOR (1), @", "SELECT * FROM a PARTITION FOR (1), #"},
+	    {"SELECT * FROM a AS OF PERIOD FOR v 1, @", "SELECT * FROM a AS OF PERIOD FOR v 1, #"},
+	    // The alias of a table with a modifier comes after it.
+	    {"SELECT * FROM @ AS OF SCN 100 m", "SELECT * FROM ! AS OF SCN 100 m"},
+	    {"SELECT * FROM @ SAMPLE (1) m, @", "SELECT * FROM ! SAMPLE (1) m, #"},
+	    {"SELECT * FROM @ PIVOT (MAX(a) FOR b IN (1)) p", "SELECT * FROM ! PIVOT (MAX(a) FOR b IN (1)) p"},
+	    {"SELECT * FROM @ FOR UPDATE", "SELECT * FROM # FOR UPDATE"},
+	    // A FROM of a function names no table, but a query in it does.
+	    {"SELECT TRIM(BOTH 'x' FROM @) FROM t", "SELECT TRIM(BOTH 'x' FROM @) FROM t"},
+	    {"SELECT EXTRACT(YEAR FROM @.d) FROM @", "SELECT EXTRACT(YEAR FROM @.d) FROM #"},
+	    {"SELECT TRIM('x' FROM (SELECT a FROM @)) FROM t", "SELECT TRIM('x' FROM (SELECT a FROM #)) FROM t"},
+	    {"SELECT 1 FROM t START WITH @ = 1 CONNECT BY a = b", "SELECT 1 FROM t START WITH @ = 1 CONNECT BY a = b"},
+	    {"WITH q AS (SELECT 1 FROM @) SELECT * FROM q, @", "WITH q AS (SELECT 1 FROM #) SELECT * FROM q, #"},
 	    // Aliases and columns are the caller's.
 	    {"SELECT 1 AS @ FROM DUAL", "SELECT 1 AS @ FROM DUAL"},
 	    {"SELECT a @ FROM DUAL ORDER BY 1, @", "SELECT a @ FROM DUAL ORDER BY 1, @"},
@@ -1905,6 +1921,16 @@ void TestSecuredViewsReplaceTablesOnly() {
 	for (const auto &form : FORMS) {
 		for (const std::string quote : {"", "\""}) {
 			CHECK(ApplySecuredViews(fill(form.first, quote)) == fill(form.second, quote));
+		}
+	}
+	CHECK(ApplySecuredViews("SELECT * FROM PER_JOBS_F@link x") == "SELECT * FROM PER_JOB_SECURED_LIST_V@link x");
+	// A WITH query of either name would be read in place of the view.
+	for (const std::string name : {"PER_JOBS_F", "per_job_secured_list_v", "\"PER_JOB_SECURED_LIST_V\""}) {
+		for (const std::string list : {"", " (a, b)"}) {
+			CHECK(Throws([&]() { ApplySecuredViews("WITH " + name + list + " AS (SELECT 1 FROM t) SELECT 1 FROM x"); }));
+			CHECK(Throws([&]() {
+				ApplySecuredViews("WITH q AS (SELECT 1 FROM t), " + name + list + " AS (SELECT 1 FROM t) SELECT 1 FROM x");
+			}));
 		}
 	}
 	// Another object.
@@ -1976,7 +2002,7 @@ const TestCase TESTS[] = {
     {"json report keeps entities in values", TestJsonReportKeepsEntitiesInValues},
     {"json report reads raw clob rows", TestJsonReportReadsRawClobRows},
     {"json report cut anywhere", TestJsonReportCutAnywhere},
-    {"json report reads raw cursor", TestJsonReportReadsRawCursor},
+    {"json report refuses raw cursor", TestJsonReportRefusesRawCursor},
     {"json values read as oracle text", TestJsonValuesReadAsOracleText},
     {"report call carries chunks and mode", TestReportCallCarriesChunksAndMode},
     {"json report fallbacks", TestJsonReportFallbacks},
