@@ -99,10 +99,9 @@ run the report. Neither check restricts *which rows* the report returns.
 - **`secured_views := true` is a convenience, not a boundary.** It is a textual
   rewrite done on this machine before the statement is sent, so anyone who can
   run a query can simply leave it off. It covers eleven HR tables
-  (`src/secured_views.cpp`), it is **off by default**, and it applies only to
-  statements sent through `oracle_fusion_query()`. A table read through an
-  attached catalog — `SELECT … FROM f.main.PER_ALL_PEOPLE_F` — is never
-  rewritten, whatever the setting says.
+  (`src/secured_views.cpp`), it is **off by default**, and it applies to
+  statements sent through `oracle_fusion_query()` and to tables read through a
+  catalog attached with it. SQL inside a string is not seen.
 
 [secured-list-views]: https://docs.oracle.com/en/cloud/saas/human-resources/ochus/business-intelligence-publisher-secured-list-views.html
 

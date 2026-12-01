@@ -9,6 +9,7 @@
 #include "ofquack/error_decoder.hpp"
 #include "ofquack/errors.hpp"
 #include "ofquack/host_throttle.hpp"
+#include "ofquack/http_curl.hpp"
 #include "ofquack/retry.hpp"
 #include "ofquack/browser_auth.hpp"
 #include "ofquack/json_util.hpp"
@@ -38,6 +39,8 @@
 
 #ifndef _WIN32
 #include <cstdio>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #endif
 
@@ -1699,12 +1702,171 @@ void TestJsonReportFallbacks() {
 	CHECK(calls == "ABSV/j.xdo ");
 }
 
+//! Values arrive as they are inside the layout. These are BI Publisher's own
+//! responses, recorded live by the JDBC driver.
+void TestXmlgenLayoutKeepsValuesVerbatim() {
+	const auto escape = [](const std::string &text) {
+		std::string out;
+		for (const char c : text) {
+			out += c == '<' ? "&lt;" : c == '>' ? "&gt;" : c == '&' ? "&amp;" : std::string(1, c);
+		}
+		return out;
+	};
+	const std::string body = "<ROWSET xmlns:xsi = \"http://www.w3.org/2001/XMLSchema-instance\">\n"
+	                         " <ROW>\n"
+	                         "  <NL xsi:nil = \"true\"/>\n"
+	                         "  <B><b>bold</b></B>\n"
+	                         "  <LT>&lt;</LT>\n"
+	                         "  <AMP>a<b & c &amp;</AMP>\n"
+	                         "  <SP>   </SP>\n"
+	                         "  <ML>line1\n  <FAKE>v</FAKE>\n </ML>\n"
+	                         "  <CR>\r\ncrlf</CR>\n"
+	                         "  <C>x</C>y</C>\n"
+	                         "  <CDATA><![CDATA[z]]></CDATA>\n"
+	                         "  <COLL>\n   <NUMBER>1</NUMBER>\n  </COLL>\n"
+	                         "  <E/>\n"
+	                         " </ROW>\n"
+	                         " <ROW>\n  <B>2</B>\n </ROW>\n"
+	                         "</ROWSET>\n";
+	const auto report = ParseRows(MakeReportXML(escape(body)));
+	CHECK(report.rows.size() == 2 && !report.truncated);
+	const auto &row = report.rows[0];
+	CHECK(row.at("NL").empty() && row.at("E").empty());
+	CHECK(row.at("B") == "<b>bold</b>");
+	CHECK(row.at("LT") == "&lt;");
+	CHECK(row.at("AMP") == "a<b & c &amp;");
+	CHECK(row.at("SP") == "   ");
+	CHECK(row.at("ML") == "line1\n  <FAKE>v</FAKE>\n ");
+	CHECK(row.at("CR") == "\r\ncrlf");
+	CHECK(row.at("C") == "x</C>y");
+	CHECK(row.at("CDATA") == "<![CDATA[z]]>");
+	CHECK(row.at("COLL") == "\n   <NUMBER>1</NUMBER>\n  ");
+	CHECK(report.columns.front() == "NL" && report.columns.back() == "E");
+
+	// Cut anywhere past the first row, the whole rows are kept and it shows.
+	const auto first_row_end = body.find(" </ROW>\n") + 8;
+	for (size_t size = first_row_end; size < body.rfind("</ROWSET>") + 9; size++) {
+		const auto cut = ParseRows(MakeReportXML(escape(body.substr(0, size))));
+		CHECK(cut.truncated && !cut.rows.empty() && cut.rows[0].at("B") == "<b>bold</b>");
+	}
+	// Damage in the middle of a block that is not cut is an error.
+	auto damaged = body;
+	damaged.replace(damaged.find("  <B>2"), 2, "");
+	CHECK(Throws([&]() { ParseRows(MakeReportXML(escape(damaged))); }));
+	// A document with CRLF line ends throughout still reads.
+	CHECK(ParseRows("<DATA_DS>\r\n<G_1>\r\n<RESULT>&lt;ROWSET&gt;\r\n &lt;ROW&gt;\r\n  &lt;A&gt;1&lt;/A&gt;\r\n"
+	                " &lt;/ROW&gt;\r\n&lt;/ROWSET&gt;\r\n</RESULT>\r\n</G_1>\r\n</DATA_DS>\r\n")
+	          .rows[0]
+	          .at("A") == "1");
+	// No rows is an answer.
+	CHECK(ParseRows(MakeReportXML(escape("<ROWSET>\n</ROWSET>\n"))).rows.empty());
+}
+
+void TestAlternativeQuoting() {
+	using ofquack::FindKeyword;
+	using ofquack::NormalizeSql;
+	for (const std::string literal : {"q'[it's a   b -- c]'", "Q'{it's  /* x */}'", "nq'!it's  !'", "q'<it's  >'",
+	                                  "q'\xC2\xA7it's  \xC2\xA7'"}) {
+		CHECK(NormalizeSql("SELECT " + literal + "   x,  'k   l'  FROM t") == "SELECT " + literal + " x, 'k   l' FROM t");
+		CHECK(FindKeyword("SELECT " + literal + " FROM t ORDER BY 1", "ORDER") != std::string::npos);
+	}
+	CHECK(FindKeyword("SELECT q'[ ORDER BY ]' FROM t", "ORDER") == std::string::npos);
+	// A name that ends in q is not a quoting prefix.
+	CHECK(NormalizeSql("SELECT seq'a' FROM   t") == "SELECT seq'a' FROM t");
+}
+
+void TestNestedClausesAreNotTheStatements() {
+	using ofquack::ClassifyForPagination;
+	using ofquack::HasOrderBy;
+	using ofquack::PaginationVerdict;
+	CHECK(!HasOrderBy("SELECT a, ROW_NUMBER() OVER (ORDER BY b) r FROM t"));
+	CHECK(!HasOrderBy("SELECT LISTAGG(a) WITHIN GROUP (ORDER BY a) FROM t"));
+	CHECK(!HasOrderBy("SELECT * FROM (SELECT a FROM t ORDER BY a) x"));
+	CHECK(HasOrderBy("SELECT a, ROW_NUMBER() OVER (ORDER BY b) r FROM t ORDER BY a"));
+	CHECK(HasOrderBy("SELECT ')' x FROM (SELECT '(' FROM t) ORDER BY 1"));
+
+	const auto verdict = [](const std::string &sql) { return ClassifyForPagination(sql, 500); };
+	// An ordered limit picks the same rows for every page.
+	CHECK(verdict("SELECT * FROM (SELECT a FROM t ORDER BY a FETCH FIRST 5 ROWS ONLY) x") == PaginationVerdict::YES);
+	CHECK(verdict("SELECT * FROM (SELECT * FROM (SELECT a FROM t ORDER BY a) WHERE ROWNUM < 5) x") ==
+	      PaginationVerdict::YES);
+	// An unordered one need not.
+	CHECK(verdict("SELECT * FROM (SELECT a FROM t FETCH FIRST 5 ROWS ONLY) x") == PaginationVerdict::ALREADY_LIMITED);
+	CHECK(verdict("SELECT * FROM (SELECT a FROM t WHERE ROWNUM < 5) x") == PaginationVerdict::ALREADY_LIMITED);
+	CHECK(verdict("SELECT * FROM (SELECT ROW_NUMBER() OVER (ORDER BY a) FROM t FETCH FIRST 5 ROWS ONLY)") ==
+	      PaginationVerdict::ALREADY_LIMITED);
+	CHECK(verdict("SELECT a FROM t WHERE (ROWNUM < 5)") == PaginationVerdict::ALREADY_LIMITED);
+	CHECK(verdict("WITH x AS (SELECT a FROM t) SELECT * FROM x") == PaginationVerdict::YES);
+}
+
+void TestSecuredViewsQuotedNames() {
+	using ofquack::ApplySecuredViews;
+	CHECK(ApplySecuredViews("SELECT * FROM \"PER_JOBS_F\" a, PER_JOBS_F b, \"PER_JOBS_F\"") ==
+	      "SELECT * FROM \"PER_JOB_SECURED_LIST_V\" a, PER_JOB_SECURED_LIST_V b, \"PER_JOB_SECURED_LIST_V\"");
+	// Another object, and a value.
+	CHECK(ApplySecuredViews("SELECT * FROM \"per_jobs_f\"") == "SELECT * FROM \"per_jobs_f\"");
+	CHECK(ApplySecuredViews("SELECT '\"PER_JOBS_F\"' FROM t") == "SELECT '\"PER_JOBS_F\"' FROM t");
+}
+
+void TestSoapFaultDetection() {
+	CHECK(ofquack::IsSoapFault("<env:Body><env:Fault><x/></env:Fault></env:Body>"));
+	CHECK(ofquack::IsSoapFault("<Fault xmlns=\"e\">"));
+	CHECK(!ofquack::IsSoapFault("<html><h1>Internal Fault</h1></html>"));
+	CHECK(!ofquack::IsSoapFault("<faultstring>x</faultstring>"));
+	CHECK(!ofquack::CountsAgainstBreaker(ofquack::SlowQueryError("slow")));
+}
+
+//! A server that takes the request and says nothing: the statement is running,
+//! so this is not a failure another attempt would survive.
+void TestReadTimeoutIsNotRetryable() {
+#ifndef _WIN32
+	const int listener = socket(AF_INET, SOCK_STREAM, 0);
+	sockaddr_in address {};
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t length = sizeof(address);
+	CHECK(bind(listener, reinterpret_cast<sockaddr *>(&address), length) == 0 && listen(listener, 1) == 0);
+	CHECK(getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length) == 0);
+	ofquack::HttpRequest request;
+	request.url = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + "/";
+	request.connect_timeout_seconds = 1;
+	request.read_timeout_seconds = 1;
+	bool slow = false;
+	try {
+		ofquack::HttpClient().Post(request);
+	} catch (const ofquack::SlowQueryError &) {
+		slow = true;
+	}
+	close(listener);
+	CHECK(slow);
+#endif
+}
+
+//! Ctrl-C ends the wait for a slot, and the slot is still there for the next.
+void TestThrottleWaitCanBeCancelled() {
+	ofquack::HostThrottle throttle(1);
+	{
+		ofquack::HostThrottle::Slot held(throttle);
+		CHECK(Throws([&]() {
+			ofquack::HostThrottle::Slot waiting(throttle, []() { throw ofquack::CancelledError("stop"); });
+		}));
+	}
+	ofquack::HostThrottle::Slot free(throttle, []() { throw ofquack::CancelledError("stop"); });
+}
+
 struct TestCase {
 	const char *name;
 	void (*run)();
 };
 
 const TestCase TESTS[] = {
+    {"xmlgen layout keeps values verbatim", TestXmlgenLayoutKeepsValuesVerbatim},
+    {"alternative quoting", TestAlternativeQuoting},
+    {"nested clauses are not the statement's", TestNestedClausesAreNotTheStatements},
+    {"secured views quoted names", TestSecuredViewsQuotedNames},
+    {"soap fault detection", TestSoapFaultDetection},
+    {"read timeout is not retryable", TestReadTimeoutIsNotRetryable},
+    {"throttle wait can be cancelled", TestThrottleWaitCanBeCancelled},
     {"json report reads escaped rows", TestJsonReportReadsEscapedRows},
     {"json report reads raw clob rows", TestJsonReportReadsRawClobRows},
     {"json report cut anywhere", TestJsonReportCutAnywhere},

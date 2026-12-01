@@ -2,10 +2,38 @@
 
 #include "ofquack/sql_text.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
 namespace ofquack {
+
+namespace {
+
+//! Each page executes the statement again, so a limit in a subquery picks the
+//! same rows every time only when the rows it cuts are ordered.
+bool NestedLimitsAreOrdered(const std::string &sql) {
+	for (const auto &group : ParenthesizedGroups(sql)) {
+		const auto text = TopLevelText(group);
+		if ((FindKeyword(text, "OFFSET") != std::string::npos || FindKeyword(text, "FETCH") != std::string::npos) &&
+		    !HasOrderBy(group)) {
+			return false;
+		}
+		if (FindKeyword(text, "ROWNUM") != std::string::npos) {
+			const auto inner = ParenthesizedGroups(group);
+			if (std::none_of(inner.begin(), inner.end(),
+			                 [](const std::string &query) { return IsSelectStatement(query) && HasOrderBy(query); })) {
+				return false;
+			}
+		}
+		if (!NestedLimitsAreOrdered(group)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
 
 PaginationVerdict ClassifyForPagination(const std::string &normalized_sql, uint64_t fetch_size) {
 	if (fetch_size == 0) {
@@ -15,12 +43,15 @@ PaginationVerdict ClassifyForPagination(const std::string &normalized_sql, uint6
 		return PaginationVerdict::NOT_A_SELECT;
 	}
 	// Keyword search, not substring search: SELECT 'OFFSET' FROM t is pageable.
-	if (FindKeyword(normalized_sql, "OFFSET") != std::string::npos ||
-	    FindKeyword(normalized_sql, "FETCH") != std::string::npos) {
+	const auto text = TopLevelText(normalized_sql);
+	if (FindKeyword(text, "OFFSET") != std::string::npos || FindKeyword(text, "FETCH") != std::string::npos) {
 		return PaginationVerdict::ALREADY_LIMITED;
 	}
-	if (FindKeyword(normalized_sql, "ROWNUM") != std::string::npos) {
+	if (FindKeyword(text, "ROWNUM") != std::string::npos) {
 		return PaginationVerdict::USES_ROWNUM;
+	}
+	if (!NestedLimitsAreOrdered(normalized_sql)) {
+		return PaginationVerdict::ALREADY_LIMITED;
 	}
 	return PaginationVerdict::YES;
 }
@@ -45,17 +76,19 @@ std::string ApplyPagination(const std::string &normalized_sql, uint64_t offset, 
 }
 
 bool HasOrderBy(const std::string &normalized_sql) {
+	// An ORDER BY of a subquery or an OVER() orders nothing the caller sees.
+	const auto text = TopLevelText(normalized_sql);
 	// ORDER only introduces the clause when BY comes straight after it. On its
 	// own it is a column name in plenty of places, and BY on its own belongs to
 	// GROUP BY and PARTITION BY at least as often.
 	for (size_t at = 0;;) {
-		const auto order = FindKeyword(normalized_sql, "ORDER", at);
+		const auto order = FindKeyword(text, "ORDER", at);
 		if (order == std::string::npos) {
 			return false;
 		}
 		const auto after = order + 5;
-		const auto by = FindKeyword(normalized_sql, "BY", after);
-		if (by != std::string::npos && normalized_sql.find_first_not_of(" \t\r\n", after) == by) {
+		const auto by = FindKeyword(text, "BY", after);
+		if (by != std::string::npos && text.find_first_not_of(" \t\r\n", after) == by) {
 			return true;
 		}
 		at = after;

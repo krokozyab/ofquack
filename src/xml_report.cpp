@@ -272,6 +272,142 @@ std::string CompleteRowsOf(const std::string &xml) {
 	return xml.substr(0, last_row_end + ROW_END.size()) + "</ROWSET>";
 }
 
+//! Reads a ROWSET by dbms_xmlgen's layout, one column per line at fixed indents.
+//!
+//! BI Publisher writes the values as they are, so the text is not XML: a value
+//! of "<b>" or "&lt;" means exactly that, and parsing it as XML loses the first
+//! and rewrites the second. A value ends at its closing tag and a line break
+//! followed by the next column or the end of the row. Only a value holding that
+//! very sequence is ambiguous.
+class XmlgenLayout {
+public:
+	explicit XmlgenLayout(const std::string &text_p) : text(text_p) {
+	}
+
+	//! Whether the text has this layout, leaving the position at the first row.
+	bool Detect() {
+		at = text.find_first_not_of(" \t\r\n");
+		if (at != std::string::npos && StartsWith("<?xml")) {
+			const auto end = text.find("?>", at);
+			at = end == std::string::npos ? end : text.find_first_not_of(" \t\r\n", end + 2);
+		}
+		if (at == std::string::npos || !StartsWith("<ROWSET")) {
+			return false;
+		}
+		const auto end = text.find('>', at);
+		if (end == std::string::npos || end + 1 >= text.size() || text[end + 1] != '\n') {
+			return false;
+		}
+		at = end + 2;
+		return StartsWith(" <ROW>\n") || StartsWith("</ROWSET>");
+	}
+
+	//! Appends the rows. False when the text ends before the ROWSET does; rows
+	//! that arrived whole are kept. Throws when it is damaged rather than cut.
+	bool Read(ParsedReport &report, std::unordered_set<std::string> &seen_columns) {
+		while (Accept(" <ROW>\n")) {
+			ReportRow row;
+			std::vector<std::string> names;
+			if (!ReadRow(row, names)) {
+				return Broken();
+			}
+			for (const auto &name : names) {
+				if (seen_columns.insert(name).second) {
+					report.columns.push_back(name);
+				}
+			}
+			report.rows.push_back(std::move(row));
+		}
+		if (!Accept("</ROWSET>") || text.find_first_not_of(" \t\r\n", at) != std::string::npos) {
+			return Broken();
+		}
+		return true;
+	}
+
+private:
+	bool StartsWith(const std::string &token, size_t offset = 0) const {
+		return at + offset <= text.size() && text.compare(at + offset, token.size(), token) == 0;
+	}
+
+	bool Accept(const std::string &token) {
+		if (!StartsWith(token)) {
+			return false;
+		}
+		at += token.size();
+		return true;
+	}
+
+	bool ReadRow(ReportRow &row, std::vector<std::string> &names) {
+		while (!Accept(" </ROW>\n")) {
+			if (!Accept("  <")) {
+				return false;
+			}
+			const auto end = text.find_first_of(" />\n", at);
+			if (end == std::string::npos || end == at) {
+				return false;
+			}
+			const auto name = text.substr(at, end - at);
+			at = end;
+			std::string value;
+			if (!Accept(" xsi:nil = \"true\"/>\n") && !Accept("/>\n")) {
+				if (!Accept(">")) {
+					return false;
+				}
+				const auto close = "</" + name + ">\n";
+				const auto start = at;
+				for (;; at++) {
+					at = text.find(close, at);
+					if (at == std::string::npos) {
+						at = text.size();
+						return false;
+					}
+					if (StartsWith("  <", close.size()) || StartsWith(" </ROW>\n", close.size())) {
+						break;
+					}
+				}
+				value = text.substr(start, at - start);
+				at += close.size();
+			}
+			names.push_back(name);
+			row[name] = std::move(value);
+		}
+		return true;
+	}
+
+	//! A block that still ends with </ROWSET> was not cut, so it is damaged.
+	bool Broken() const {
+		static const std::string END = "</ROWSET>";
+		const auto last = text.find_last_not_of(" \t\r\n");
+		if (last != std::string::npos && last + 1 >= END.size() &&
+		    text.compare(last + 1 - END.size(), END.size(), END) == 0) {
+			throw std::runtime_error("A result block of the report does not follow dbms_xmlgen's layout at byte " +
+			                         std::to_string(at) + " of " + std::to_string(text.size()));
+		}
+		return false;
+	}
+
+	const std::string &text;
+	size_t at = 0;
+};
+
+//! Carriage returns between the first RESULT and the last as references, which
+//! the XML parser does not normalise; outside the root it takes no references.
+std::string KeepCarriageReturns(const std::string &xml) {
+	std::string kept;
+	kept.reserve(xml.size());
+	const auto first = xml.find("<RESULT>");
+	const auto last = xml.rfind("</RESULT>");
+	for (size_t i = 0; i < xml.size(); i++) {
+		const char c = xml[i];
+		if (c == '\r' && first != std::string::npos && last != std::string::npos && i > first && i < last) {
+			kept += "&#13;";
+		} else {
+			kept.push_back(c);
+		}
+	}
+	return kept;
+}
+
 //! A window of the text around the line the parser complained about, with the
 //! line breaks made visible. A parse error names a line and nothing else, and
 //! the line is inside a document nobody else ever sees -- this is the only way
@@ -345,7 +481,7 @@ ParsedReport ParseRows(const std::string &xml) {
 		return ParseJsonReport(xml);
 	}
 	tx2::XMLDocument doc;
-	if (doc.Parse(xml.c_str()) != tx2::XML_SUCCESS) {
+	if (doc.Parse(KeepCarriageReturns(xml).c_str()) != tx2::XML_SUCCESS) {
 		throw std::runtime_error("Bad report XML");
 	}
 	std::vector<tx2::XMLElement *> result_elements;
@@ -364,6 +500,22 @@ ParsedReport ParseRows(const std::string &xml) {
 		// The text of <RESULT> is a whole escaped document, not child nodes.
 		tx2::XMLDocument inner_doc;
 		const std::string inner_xml(inner);
+		XmlgenLayout layout(inner_xml);
+		if (layout.Detect()) {
+			const auto rows_before = report.rows.size();
+			if (!layout.Read(report, seen_columns)) {
+				if (report.rows.size() == rows_before) {
+					throw std::runtime_error(
+					    "The report's response was cut off before its first row was complete (" +
+					    std::to_string(inner_xml.size()) +
+					    " bytes arrived). One row is larger than the report returns in a single response; "
+					    "select fewer or narrower columns");
+				}
+				report.truncated = true;
+				report.truncated_at_bytes = inner_xml.size();
+			}
+			continue;
+		}
 		const auto strict_result = inner_doc.Parse(inner);
 		// tinyxml2 accepts some forbidden C0 controls despite XML 1.0. Treat
 		// that as a failed strict validation so they cannot leak into values.

@@ -2,6 +2,7 @@
 
 #include "ofquack/circuit_breaker.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <unordered_map>
 
@@ -10,9 +11,13 @@ namespace ofquack {
 HostThrottle::HostThrottle(uint32_t max_concurrent) : available(max_concurrent == 0 ? 1 : max_concurrent) {
 }
 
-HostThrottle::Slot::Slot(HostThrottle &owner_p) : owner(owner_p) {
+HostThrottle::Slot::Slot(HostThrottle &owner_p, const std::function<void()> &check) : owner(owner_p) {
 	std::unique_lock<std::mutex> guard(owner.lock);
-	owner.slot_freed.wait(guard, [this]() { return owner.available > 0; });
+	while (!owner.slot_freed.wait_for(guard, std::chrono::milliseconds(100), [this]() { return owner.available > 0; })) {
+		if (check) {
+			check();
+		}
+	}
 	owner.available--;
 }
 

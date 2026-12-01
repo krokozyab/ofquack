@@ -455,6 +455,8 @@ unique_ptr<FunctionData> CacheWarmBind(ClientContext &context, TableFunctionBind
 					ThrowFusionError(error);
 				} catch (const ofquack::RetryableError &error) {
 					ThrowFusionError(error);
+				} catch (const ofquack::SlowQueryError &error) {
+					ThrowFusionError(error);
 				} catch (const ofquack::TokenExpiredError &error) {
 					ThrowFusionError(error);
 				} catch (const ofquack::CircuitOpenError &error) {
@@ -496,6 +498,8 @@ unique_ptr<FunctionData> CacheWarmBind(ClientContext &context, TableFunctionBind
 		} catch (const ofquack::AuthenticationError &error) {
 			ThrowFusionError(error);
 		} catch (const ofquack::RetryableError &error) {
+			ThrowFusionError(error);
+		} catch (const ofquack::SlowQueryError &error) {
 			ThrowFusionError(error);
 		} catch (const ofquack::TokenExpiredError &error) {
 			ThrowFusionError(error);

@@ -91,6 +91,7 @@ CircuitBreaker::State CircuitBreaker::CurrentState() const {
 bool CountsAgainstBreaker(const FusionError &error) {
 	return dynamic_cast<const PermanentError *>(&error) == nullptr &&
 	       dynamic_cast<const TokenExpiredError *>(&error) == nullptr &&
+	       dynamic_cast<const SlowQueryError *>(&error) == nullptr &&
 	       dynamic_cast<const CancelledError *>(&error) == nullptr;
 }
 

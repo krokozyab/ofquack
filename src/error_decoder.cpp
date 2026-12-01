@@ -156,6 +156,17 @@ std::string ExtractOracleErrors(const std::string &text) {
 	return joined;
 }
 
+bool IsSoapFault(const std::string &response) {
+	for (size_t at = 0; (at = response.find("Fault", at)) != std::string::npos; at += 5) {
+		const auto after = at + 5 < response.size() ? response[at + 5] : '\0';
+		if (at > 0 && (response[at - 1] == '<' || response[at - 1] == ':') &&
+		    (after == '>' || std::isspace(static_cast<unsigned char>(after)))) {
+			return true;
+		}
+	}
+	return false;
+}
+
 std::string DescribeFailure(const std::string &response) {
 	// Oracle's own codes say what actually failed, so they win over whatever
 	// wrapper the fault arrived in.

@@ -12,6 +12,10 @@ constexpr size_t MAX_REPORTED_ERROR_LENGTH = 2000;
 //! Empty if there are none.
 std::string ExtractOracleErrors(const std::string &text);
 
+//! Whether BI Publisher itself answered with a SOAP fault: it took the request,
+//! unlike a gateway whose 500 is a page of its own.
+bool IsSoapFault(const std::string &response);
+
 //! Explains why a response is not a usable report, or returns an empty string
 //! if nothing recognisable can be found.
 //!

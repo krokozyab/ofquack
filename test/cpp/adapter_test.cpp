@@ -2338,6 +2338,68 @@ void TestAttachOptionsReachTheScan() {
 	CHECK(paged_as_asked);
 }
 
+//! With secured views on, an attached table is its view: columns and rows. The
+//! base table is not read even for metadata.
+void TestAttachReadsTheSecuredView() {
+	ResetCache();
+	struct SecuredTransport : FusionTransport {
+		std::vector<std::string> executed;
+		bool view_has_columns = true;
+		std::string Execute(const std::string &sql, const RequestContext &) override {
+			executed.push_back(sql);
+			const auto rows = [](const std::string &body) {
+				return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + body + "&lt;/ROWSET&gt;"));
+			};
+			if (AsksForALaterPage(sql)) {
+				return rows("");
+			}
+			if (sql.find("COUNT(DISTINCT") != std::string::npos) {
+				return rows("&lt;ROW&gt;&lt;TABLE_COUNT&gt;1&lt;/TABLE_COUNT&gt;&lt;/ROW&gt;");
+			}
+			if (sql.find("FND_VIEWS") != std::string::npos) {
+				return rows("&lt;ROW&gt;&lt;TABLE_NAME&gt;PER_JOBS_F&lt;/TABLE_NAME&gt;&lt;TABLE_TYPE&gt;TABLE"
+				            "&lt;/TABLE_TYPE&gt;&lt;TABLE_ID&gt;7&lt;/TABLE_ID&gt;&lt;/ROW&gt;");
+			}
+			if (sql.find("all_tab_columns") != std::string::npos) {
+				return rows(view_has_columns && sql.find("PER_JOB_SECURED_LIST_V") != std::string::npos
+				                ? "&lt;ROW&gt;&lt;TABLE_NAME&gt;PER_JOB_SECURED_LIST_V&lt;/TABLE_NAME&gt;&lt;COLUMN_NAME&gt;"
+				                  "JOB_ID&lt;/COLUMN_NAME&gt;&lt;TYPE_NAME&gt;VARCHAR2&lt;/TYPE_NAME&gt;&lt;/ROW&gt;"
+				                : "");
+			}
+			return rows("&lt;ROW&gt;&lt;JOB_ID&gt;x&lt;/JOB_ID&gt;&lt;/ROW&gt;");
+		}
+	};
+	auto transport = std::make_shared<SecuredTransport>();
+	ScopedTransportFactory installed([transport](const FusionConfig &) { return transport; });
+
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	RunQuery(connection, "ATTACH 'fusion' AS s (TYPE oracle_fusion, SECURED_VIEWS true)");
+	for (const auto &sql : {"SELECT * FROM s.main.PER_JOBS_F", "SELECT JOB_ID FROM s.main.\"PER_JOBS_F\""}) {
+		auto result = RunQuery(connection, sql);
+		CHECK(result->RowCount() == 1 && result->names[0] == "JOB_ID");
+	}
+	RunQuery(connection, "SHOW ALL TABLES");
+	bool read_view = false;
+	for (const auto &sql : transport->executed) {
+		CHECK(sql.find("FROM \"PER_JOBS_F\"") == std::string::npos);
+		read_view = read_view || sql.find("FROM \"PER_JOB_SECURED_LIST_V\"") != std::string::npos;
+	}
+	CHECK(read_view);
+
+	// A view that cannot be described fails; the table is not read instead.
+	RunQuery(connection, "DETACH s");
+	ResetCache();
+	transport->view_has_columns = false;
+	transport->executed.clear();
+	RunQuery(connection, "ATTACH 'fusion' AS s (TYPE oracle_fusion, SECURED_VIEWS true)");
+	CHECK(connection.Query("SELECT * FROM s.main.PER_JOBS_F")->HasError());
+	for (const auto &sql : transport->executed) {
+		CHECK(sql.find("FROM \"PER_JOBS_F\"") == std::string::npos);
+	}
+}
+
 void TestAttachCostsNoRequests() {
 	ResetCache();
 	Script script;
@@ -3245,6 +3307,7 @@ const TestCase TESTS[] = {
     {"secured views rewrite is applied", TestSecuredViewsRewriteIsApplied},
     {"secured views is off by default", TestSecuredViewsIsOffByDefault},
     {"attach options reach the scan", TestAttachOptionsReachTheScan},
+    {"attach reads the secured view", TestAttachReadsTheSecuredView},
     {"attach costs no requests", TestAttachCostsNoRequests},
     {"attached catalog honours metadata page size", TestAttachedCatalogHonoursMetadataPageSize},
     {"select from attached table", TestSelectFromAttachedTable},

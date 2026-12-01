@@ -24,6 +24,7 @@
 #include "ofquack/metadata_functions.hpp"
 #include "ofquack/oracle_type_map.hpp"
 #include "ofquack/sql_rewrite.hpp"
+#include "ofquack/secured_views.hpp"
 #include "ofquack/transport.hpp"
 #include "ofquack/xml_report.hpp"
 
@@ -129,6 +130,22 @@ struct FusionAttachedState {
 		}
 		std::vector<ofquack::ColumnInfo> columns;
 		return MetadataCache::Get().TryGetColumns(endpoint_key, table.name, CATALOG_CACHE_TTL_SECONDS, columns);
+	}
+
+	//! What is read for this table: its secured view when those are on. By name,
+	//! so a view the dictionary does not list fails rather than opening the table.
+	ofquack::TableInfo SourceOf(const ofquack::TableInfo &table) {
+		auto source = table;
+		if (options.secured_views) {
+			for (const auto &mapping : ofquack::SecuredViewMappings()) {
+				if (StringUtil::CIEquals(mapping.first, table.name)) {
+					source = ofquack::TableInfo();
+					source.name = mapping.second;
+					source.type = "VIEW";
+				}
+			}
+		}
+		return source;
 	}
 
 	optional_ptr<const ofquack::TableInfo> FindTable(ClientContext &context, const string &name) {
@@ -677,18 +694,19 @@ public:
 			// including its own system tables, so this is the normal answer.
 			return nullptr;
 		}
-		if (lazy && !state->ColumnsAreCached(*table)) {
+		const auto source = state->SourceOf(*table);
+		if (lazy && !state->ColumnsAreCached(source)) {
 			auto info = make_uniq<CreateTableInfo>(schema, Identifier(table->name));
 			info->columns.AddColumn(ColumnDefinition(UNRESOLVED_COLUMN, LogicalType::VARCHAR));
 			info->on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
 			auto &cache = MetadataCache::Get();
-			auto entry = make_uniq<FusionTableEntry>(catalog, schema, *info, state, table->name,
+			auto entry = make_uniq<FusionTableEntry>(catalog, schema, *info, state, source.name,
 			                                         vector<FusionColumn> {},
 			                                         cache.TablesRevision(state->endpoint_key), 0);
 			entry->unresolved = true;
 			return entry;
 		}
-		auto columns = state->Columns(context, *table);
+		auto columns = state->Columns(context, source);
 		if (columns.empty()) {
 			// The name *is* in Fusion's dictionary, so reporting that it does
 			// not exist would be a lie that sends the user looking for a typo.
@@ -698,7 +716,7 @@ public:
 			    "queried through the catalog.\nSELECT * FROM oracle_fusion_columns('%s') shows what the "
 			    "dictionary says. Querying it directly still works:\n"
 			    "  SELECT * FROM oracle_fusion_query('SELECT * FROM %s WHERE ROWNUM <= 100');",
-			    table->name, table->name, table->name);
+			    source.name, source.name, source.name);
 		}
 
 		auto info = make_uniq<CreateTableInfo>(schema, Identifier(table->name));
@@ -711,9 +729,9 @@ public:
 		}
 		info->on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
 		auto &cache = MetadataCache::Get();
-		return make_uniq<FusionTableEntry>(catalog, schema, *info, state, table->name, std::move(fusion_columns),
+		return make_uniq<FusionTableEntry>(catalog, schema, *info, state, source.name, std::move(fusion_columns),
 		                                   cache.TablesRevision(state->endpoint_key),
-		                                   cache.ColumnsRevision(state->endpoint_key, table->name));
+		                                   cache.ColumnsRevision(state->endpoint_key, source.name));
 	}
 
 	//! Fetches this table's real columns, replacing the placeholder a lazily
@@ -729,11 +747,11 @@ public:
 			return;
 		}
 		std::lock_guard<std::mutex> guard(state->metadata_lock);
-		auto table = state->FindTable(context, object_name);
+		auto table = state->FindTable(context, name.GetIdentifierName());
 		if (!table) {
 			throw BinderException("Oracle Fusion no longer lists \"%s\"", object_name);
 		}
-		auto fetched = state->Columns(context, *table);
+		auto fetched = state->Columns(context, state->SourceOf(*table));
 		if (fetched.empty()) {
 			throw BinderException(
 			    "Oracle Fusion lists \"%s\" but returned no column information for it, so it cannot be "

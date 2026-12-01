@@ -152,6 +152,14 @@ HttpResponse HttpClient::Perform(const HttpRequest &request, bool post) {
 	if (code != CURLE_OK) {
 		const std::string message =
 		    std::string("Oracle Fusion request failed: ") + curl_easy_strerror(code) + " (" + request.url + ")";
+		curl_off_t sent_at = 0;
+		curl_easy_getinfo(handle, CURLINFO_PRETRANSFER_TIME_T, &sent_at);
+		if (code == CURLE_OPERATION_TIMEDOUT && sent_at > 0) {
+			throw SlowQueryError(message + ". No complete answer came within " +
+			                     std::to_string(request.read_timeout_seconds) +
+			                     "s and the statement may still be running, so it was not sent again. Narrow it, or "
+			                     "raise READ_TIMEOUT on the secret");
+		}
 		if (IsRetryableCurlError(static_cast<int>(code))) {
 			throw RetryableError(message);
 		}

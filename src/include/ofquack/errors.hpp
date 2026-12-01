@@ -71,6 +71,14 @@ public:
 	}
 };
 
+//! No answer in time to a request that was sent: the statement may still be
+//! running, so sending it again would run it again.
+class SlowQueryError : public FusionError {
+public:
+	explicit SlowQueryError(const std::string &message) : FusionError(message) {
+	}
+};
+
 //! The caller asked to stop, or the deadline passed.
 class CancelledError : public FusionError {
 public:

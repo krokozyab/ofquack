@@ -594,9 +594,10 @@ With `secured_views := true`, eleven HR tables are rewritten to the
 user is subject to — `PER_ALL_PEOPLE_F` becomes `PER_PERSON_SECURED_LIST_V`, and
 so on. Off by default, because the unsecured tables are what most reporting uses.
 
-The substitution happens on this machine, before the statement is sent, and only
-for `oracle_fusion_query()`: a table read through an attached catalog is never
-rewritten. So it makes the secured views convenient to reach; it does not stop
+The substitution happens on this machine, before the statement is sent. A catalog
+attached with `SECURED_VIEWS true` shows the view's columns under the table's
+name, and fails rather than reading the table when the view cannot be read. Most
+views lack some columns of their table. So it makes the secured views convenient to reach; it does not stop
 anyone reaching the base tables. What limits that is who holds the role granting
 the report — see
 [the security notes](CAPABILITIES.md#row-level-security-is-not-inherited).

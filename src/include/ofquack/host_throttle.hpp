@@ -22,7 +22,8 @@ public:
 	//! Blocks until a slot is free, then holds it until destroyed.
 	class Slot {
 	public:
-		explicit Slot(HostThrottle &owner_p);
+		//! `check` is called while waiting and ends the wait by throwing.
+		explicit Slot(HostThrottle &owner_p, const std::function<void()> &check = nullptr);
 		~Slot();
 		Slot(const Slot &) = delete;
 		Slot &operator=(const Slot &) = delete;

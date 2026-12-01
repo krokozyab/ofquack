@@ -85,7 +85,8 @@ void SleepRespectingCancellation(uint64_t delay_ms, const RequestContext &contex
 	if (!ExtractOracleErrors(response.body).empty()) {
 		throw QueryRejectedError("Oracle Fusion rejected the request" + suffix);
 	}
-	if (DescribesPermanentFailure(response.body)) {
+	// A resend would run the statement again.
+	if (DescribesPermanentFailure(response.body) || (response.status_code == 500 && IsSoapFault(response.body))) {
 		throw PermanentError("Oracle Fusion rejected the request" + suffix);
 	}
 	const auto message = "Oracle Fusion returned HTTP " + std::to_string(response.status_code) + " for " + url + suffix;
@@ -260,7 +261,8 @@ private:
 		} catch (const AuthenticationError &) {
 			throw;
 		} catch (const PermanentError &) {
-			// The instance does not answer the question: not there.
+			// Refused, which can be a passing fault: ask again next time.
+			return {};
 		} catch (const RetryableError &) {
 			// No answer this time; the old report serves and the next query asks.
 			return {};
@@ -294,7 +296,7 @@ private:
 	std::string Attempt(const std::string &body, const RequestContext &context) {
 		// Held for the whole request: the point is to bound how many BI
 		// Publisher sessions exist at once, not how many we start per second.
-		HostThrottle::Slot slot(*throttle);
+		HostThrottle::Slot slot(*throttle, [&context]() { ThrowIfCancelled(context); });
 		// Checked after the slot, not before. A queue of callers that all passed
 		// the check while the breaker was closed would otherwise run one after
 		// another into an instance that failed on the first of them.

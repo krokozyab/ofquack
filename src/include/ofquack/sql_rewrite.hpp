@@ -11,7 +11,8 @@ enum class PaginationVerdict {
 	YES,
 	//! Not a SELECT: paging a call or a PL/SQL block is meaningless.
 	NOT_A_SELECT,
-	//! Already limited by the author. Wrapping ours around theirs would change
+	//! Already limited by the author, or limited in a subquery that does not
+	//! order the rows it cuts, so that each page could see other ones. Wrapping ours around theirs would change
 	//! which rows come back, so their intent wins and paging is skipped.
 	ALREADY_LIMITED,
 	//! Uses ROWNUM, which is assigned before ORDER BY and does not compose with
@@ -31,7 +32,7 @@ PaginationVerdict ClassifyForPagination(const std::string &normalized_sql, uint6
 //! the statement is the only paging mechanism the report exposes.
 std::string ApplyPagination(const std::string &normalized_sql, uint64_t offset, uint64_t fetch_size);
 
-//! True when the statement carries an ORDER BY of its own.
+//! True when the statement carries an ORDER BY of its own, outside parentheses.
 //!
 //! OFFSET/FETCH partitions a result the server has ordered. Without an ORDER BY
 //! Oracle is free to return the rows of one execution in a different order from

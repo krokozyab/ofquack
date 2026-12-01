@@ -2,8 +2,6 @@
 
 #include "ofquack/sql_text.hpp"
 
-#include <cctype>
-
 namespace ofquack {
 
 const std::vector<std::pair<std::string, std::string>> &SecuredViewMappings() {
@@ -29,19 +27,14 @@ const std::vector<std::pair<std::string, std::string>> &SecuredViewMappings() {
 std::string ApplySecuredViews(const std::string &sql) {
 	auto rewritten = sql;
 	for (const auto &mapping : SecuredViewMappings()) {
-		// Rewritten one occurrence at a time, always searching past what has
-		// already been replaced: the replacement text contains the search text
-		// for none of these pairs, but restarting the scan is what keeps that
-		// true if the table ever gains a name that overlaps its view.
-		size_t from = 0;
-		for (;;) {
-			const auto found = FindKeyword(rewritten.substr(from), mapping.first);
-			if (found == std::string::npos) {
-				break;
-			}
-			const auto at = from + found;
-			rewritten.replace(at, mapping.first.size(), mapping.second);
-			from = at + mapping.second.size();
+		// Always searching past what has already been replaced.
+		for (size_t from = 0; (from = FindKeyword(rewritten, mapping.first, from)) != std::string::npos;) {
+			rewritten.replace(from, mapping.first.size(), mapping.second);
+			from += mapping.second.size();
+		}
+		for (size_t from = 0; (from = FindQuotedIdentifier(rewritten, mapping.first, from)) != std::string::npos;) {
+			rewritten.replace(from + 1, mapping.first.size(), mapping.second);
+			from += mapping.second.size() + 2;
 		}
 	}
 	return rewritten;

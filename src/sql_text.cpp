@@ -17,6 +17,36 @@ bool EqualsIgnoringCase(char a, char b) {
 	return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
 }
 
+//! End of the q'[...]' literal starting at `at`, or 0 when none does. Nothing
+//! inside it is special but its own closing delimiter and quote.
+size_t AlternativeQuoteEnd(const std::string &sql, size_t at) {
+	if ((sql[at] != 'q' && sql[at] != 'Q') || at + 2 >= sql.size() || sql[at + 1] != '\'' ||
+	    std::isspace(static_cast<unsigned char>(sql[at + 2]))) {
+		return 0;
+	}
+	// nq'[...]' is the national spelling; after any other letter this is a name.
+	const bool national = at > 0 && (sql[at - 1] == 'n' || sql[at - 1] == 'N');
+	const auto start = national ? at - 1 : at;
+	if (start > 0 && IsIdentifierChar(sql[start - 1])) {
+		return 0;
+	}
+	// The delimiter is one character, which can be several bytes of UTF-8.
+	auto length = size_t(1);
+	while (at + 2 + length < sql.size() && (static_cast<unsigned char>(sql[at + 2]) & 0xC0) == 0xC0 &&
+	       (static_cast<unsigned char>(sql[at + 2 + length]) & 0xC0) == 0x80) {
+		length++;
+	}
+	auto close = sql.substr(at + 2, length);
+	static const std::string OPENING = "[{(<";
+	static const std::string CLOSING = "]})>";
+	const auto bracket = OPENING.find(close);
+	if (bracket != std::string::npos) {
+		close = CLOSING.substr(bracket, 1);
+	}
+	const auto end = sql.find(close + "'", at + 2 + length);
+	return end == std::string::npos ? sql.size() : end + close.size() + 1;
+}
+
 //! Walks the statement, calling `visit(state, index)` for every character with
 //! the state it belongs to. Both NormalizeSql and FindKeyword need the same
 //! lexing; writing it twice is how the two drift apart.
@@ -29,6 +59,12 @@ void Lex(const std::string &sql, Visitor &&visit) {
 		const char next = i + 1 < sql.size() ? sql[i + 1] : '\0';
 		switch (state) {
 		case State::CODE:
+			if (const auto quoted_end = AlternativeQuoteEnd(sql, i)) {
+				for (; i < quoted_end; i++) {
+					visit(State::STRING, i);
+				}
+				continue;
+			}
 			if (c == '\'') {
 				state = State::STRING;
 			} else if (c == '"') {
@@ -167,6 +203,58 @@ size_t FindKeyword(const std::string &sql, const std::string &keyword, size_t fr
 			return;
 		}
 		found = index;
+	});
+	return found;
+}
+
+std::vector<std::string> ParenthesizedGroups(const std::string &sql) {
+	std::vector<std::string> groups;
+	size_t depth = 0;
+	size_t start = 0;
+	Lex(sql, [&](State state, size_t index) {
+		if (state != State::CODE || index >= sql.size()) {
+			return;
+		}
+		if (sql[index] == '(' && depth++ == 0) {
+			start = index + 1;
+		} else if (sql[index] == ')' && depth > 0 && --depth == 0) {
+			groups.push_back(sql.substr(start, index - start));
+		}
+	});
+	return groups;
+}
+
+std::string TopLevelText(const std::string &sql) {
+	auto text = sql;
+	size_t depth = 0;
+	Lex(sql, [&](State state, size_t index) {
+		if (index >= sql.size()) {
+			return;
+		}
+		const bool code = state == State::CODE;
+		if (code && sql[index] == ')' && depth > 0) {
+			depth--;
+		}
+		if (depth > 0) {
+			text[index] = ' ';
+		}
+		if (code && sql[index] == '(') {
+			depth++;
+		}
+	});
+	return text;
+}
+
+size_t FindQuotedIdentifier(const std::string &sql, const std::string &name, size_t from) {
+	const auto quoted = "\"" + name + "\"";
+	size_t found = std::string::npos;
+	bool inside = false;
+	Lex(sql, [&](State state, size_t index) {
+		const bool opens = state == State::QUOTED_IDENT && !inside;
+		inside = state == State::QUOTED_IDENT;
+		if (opens && found == std::string::npos && index >= from && sql.compare(index, quoted.size(), quoted) == 0) {
+			found = index;
+		}
 	});
 	return found;
 }

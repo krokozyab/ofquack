@@ -19,9 +19,9 @@ const std::vector<std::pair<std::string, std::string>> &SecuredViewMappings();
 
 //! Replaces every secured table name in `sql` with its view.
 //!
-//! Whole-word and case-insensitive. Names inside string literals and quoted
-//! identifiers are left alone: a table name is not the same thing as a value
-//! that happens to spell one.
+//! Whole-word and case-insensitive, or exact when quoted. Names inside string
+//! literals are left alone: a table name is not the same thing as a value that
+//! happens to spell one.
 std::string ApplySecuredViews(const std::string &sql);
 
 } // namespace ofquack

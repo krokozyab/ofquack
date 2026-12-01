@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace ofquack {
 
@@ -24,6 +25,15 @@ std::string NormalizeSql(const std::string &sql);
 //! definition, which is the distinction a plain substring search misses.
 //! Returns npos when absent.
 size_t FindKeyword(const std::string &sql, const std::string &keyword, size_t from = 0);
+
+//! The contents of every outermost pair of parentheses.
+std::vector<std::string> ParenthesizedGroups(const std::string &sql);
+
+//! `sql` with everything inside parentheses blanked, positions unchanged.
+std::string TopLevelText(const std::string &sql);
+
+//! Finds the quoted identifier "name", matched exactly. Returns npos when absent.
+size_t FindQuotedIdentifier(const std::string &sql, const std::string &name, size_t from = 0);
 
 //! True when the statement is a SELECT or a WITH clause feeding one, ignoring
 //! leading whitespace and comments.
