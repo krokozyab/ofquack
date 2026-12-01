@@ -103,6 +103,7 @@ waiting for a person.
 | Oracle `DATE` | as the session prints it, usually without the time, read as `DATE` | with its time of day, read as `TIMESTAMP` |
 | Column names | XML names | as Oracle has them |
 | Empty result | no columns | columns, all VARCHAR |
+| `&quot;` in a value | arrives as `"` | kept |
 
 Deploying `RP_ARB2_V3.xdo` next to `RP_ARB.xdo` is enough to switch to it, after a restart of a process that already
 looked. A statement it cannot run (duplicate column names, `ROWID`, `LONG`, `XMLTYPE`) goes through `REPORT_PATH`

@@ -17,17 +17,6 @@ PermanentError SqlTooLong(size_t bytes, size_t limit) {
 	                      std::to_string(limit));
 }
 
-const char *ModeName(ReportCall call) {
-	switch (call) {
-	case ReportCall::ABS:
-		return "ABS";
-	case ReportCall::RAW:
-		return "RAW";
-	default:
-		return "ABSV";
-	}
-}
-
 } // namespace
 
 std::vector<std::string> JsonSqlChunks(const std::string &sql) {
@@ -60,7 +49,7 @@ std::string BuildReportCall(ReportCall call, const std::string &sql, const std::
 	for (size_t i = 0; i < chunks.size(); i++) {
 		parameters.emplace_back("q" + std::to_string(i + 1), chunks[i]);
 	}
-	parameters.emplace_back("p_mode", ModeName(call));
+	parameters.emplace_back("p_mode", call == ReportCall::RAW ? "RAW" : "ABS");
 	return BuildRunReport(report_path, parameters);
 }
 
@@ -94,23 +83,17 @@ bool SameReport(const std::string &a, const std::string &b) {
 	       });
 }
 
-// shortcut: every page of a statement that needs a fallback first fails as ABSV; remember the mode per scan if that
+// shortcut: every page of a statement that needs a fallback first fails as ABS; remember the mode per scan if that
 // shows up in practice.
 std::string ExecuteJsonReport(const std::string &json_report, const std::string &xmlgen_report,
                               const SendReport &send) {
-	std::string refusal;
 	try {
-		return send(ReportCall::ABSV, json_report);
+		return send(ReportCall::ABS, json_report);
 	} catch (const QueryRejectedError &error) {
-		refusal = error.what();
-		const bool unsupported = refusal.find("ORA-00918") != std::string::npos ||
-		                         refusal.find("ORA-40654") != std::string::npos;
-		if (!unsupported && refusal.find("ORA-40478") == std::string::npos) {
+		const std::string refusal = error.what();
+		if (refusal.find("ORA-00918") == std::string::npos && refusal.find("ORA-40654") == std::string::npos) {
 			throw;
 		}
-	}
-	if (refusal.find("ORA-40478") != std::string::npos) {
-		return send(ReportCall::ABS, json_report);
 	}
 	if (!SameReport(json_report, xmlgen_report)) {
 		try {

@@ -68,8 +68,8 @@ bool AppendEntity(std::string &out, const std::string &name) {
 	return true;
 }
 
-//! Decodes entities. `lenient` keeps an '&' that starts none, as a raw CLOB has.
-std::string UnescapeXml(const std::string &text, bool lenient) {
+//! Decodes entities, keeping an '&' that starts none, as a raw CLOB has.
+std::string UnescapeXml(const std::string &text) {
 	std::string out;
 	out.reserve(text.size());
 	for (size_t i = 0; i < text.size(); i++) {
@@ -82,9 +82,6 @@ std::string UnescapeXml(const std::string &text, bool lenient) {
 		if (end != std::string::npos && AppendEntity(out, window.substr(0, end))) {
 			i += end + 1;
 			continue;
-		}
-		if (!lenient) {
-			throw std::runtime_error("Malformed JSON report: unknown entity at &" + window);
 		}
 		out.push_back('&');
 	}
@@ -315,7 +312,7 @@ void AddColumn(ParsedReport &report, const std::string &name) {
 	}
 }
 
-//! The object in <element>…</element>, escaped (VARCHAR2) or raw (CLOB).
+//! The object in <element>…</element>.
 Cursor::Object ReadElement(Cursor &cursor, const std::string &element) {
 	cursor.SkipSpace();
 	if (cursor.Accept("<" + element + "/>")) {
@@ -323,19 +320,7 @@ Cursor::Object ReadElement(Cursor &cursor, const std::string &element) {
 	}
 	cursor.Expect("<" + element + ">");
 	cursor.SkipSpace();
-	Cursor::Object object;
-	if (cursor.StartsWith("{&")) {
-		const auto text = UnescapeXml(cursor.Until("<"), false);
-		Cursor inner(text);
-		try {
-			object = inner.ReadObject();
-		} catch (const UnexpectedEnd &) {
-			// Its closing tag is there, so this is damage rather than a cut.
-			throw std::runtime_error("Malformed JSON report: a row ends inside its object");
-		}
-	} else {
-		object = cursor.ReadObject();
-	}
+	auto object = cursor.ReadObject();
 	cursor.SkipSpace();
 	cursor.Expect("</" + element + ">");
 	return object;
@@ -392,7 +377,7 @@ void ReadRawRow(Cursor &cursor, ParsedReport &report, ReportRow &row) {
 		std::string value;
 		if (!cursor.Accept("/>")) {
 			cursor.Expect(">");
-			value = CursorValueText(UnescapeXml(cursor.Through("</" + name + ">"), true));
+			value = CursorValueText(UnescapeXml(cursor.Through("</" + name + ">")));
 		}
 		AddColumn(report, name);
 		row[name] = std::move(value);

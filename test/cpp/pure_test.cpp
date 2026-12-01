@@ -1558,22 +1558,32 @@ std::string MakeJsonReport(const std::string &names, const std::vector<std::stri
 	return xml + "</DS_ROWS>\n</DATA_DS>";
 }
 
-void TestJsonReportReadsEscapedRows() {
-	const auto report = ParseRows(MakeJsonReport(
-	    "{\"Amount (USD)\":null,\"B\":null,\"S\":null}",
-	    {"{&quot;Amount (USD)&quot;:0.5,&quot;S&quot;:&quot;a&lt;b &amp; c&quot;}", "{&quot;S&quot;:&quot;&#1078;&quot;}", "{}"}));
+void TestJsonReportReadsRows() {
+	const auto report = ParseRows(MakeJsonReport("{\"Amount (USD)\":null,\"B\":null,\"S\":null}",
+	                                             {"{\"Amount (USD)\":0.5,\"S\":\"a<b & c\"}", "\n{\"S\":\"x\"}", "{}"}));
 	CHECK((report.columns == std::vector<std::string> {"Amount (USD)", "B", "S"}));
 	CHECK(report.rows.size() == 3 && !report.truncated);
 	CHECK(report.rows[0].at("Amount (USD)") == ".5");
 	CHECK(report.rows[0].at("S") == "a<b & c");
 	CHECK(report.rows[0].count("B") == 0);
-	CHECK(report.rows[1].at("S") == "\xD0\xB6");
+	CHECK(report.rows[1].at("S") == "x");
 	CHECK(report.rows[2].empty());
 
 	// The names arrive even when no row does.
 	const auto empty = ParseRows(MakeJsonReport("{\"A\":null}", {}));
 	CHECK(empty.rows.empty() && empty.columns.size() == 1);
 	CHECK(ParseRows("<DATA_DS><DS_COLS/><DS_ROWS/></DATA_DS>").rows.empty());
+}
+
+//! Entities in a value are the value: nothing on the way escapes a CLOB. Two
+//! distinct values that used to arrive as one, and one that forged a column.
+void TestJsonReportKeepsEntitiesInValues() {
+	const auto report = ParseRows(MakeJsonReport(
+	    "{\"A\":null,\"B\":null}", {"{\"A\":\"&lt;&amp;&quot;&#65;\",\"B\":\"<&\"}", "{\"A\":\"x&quot;,&quot;B&quot;:&quot;y\"}"}));
+	CHECK(report.rows[0].at("A") == "&lt;&amp;&quot;&#65;" && report.rows[0].at("B") == "<&");
+	CHECK(report.rows[1].at("A") == "x&quot;,&quot;B&quot;:&quot;y" && report.rows[1].count("B") == 0);
+	// An escaped object is the VARCHAR2 form, which loses that difference.
+	CHECK(Throws([]() { ParseRows(MakeJsonReport("{\"A\":null}", {"{&quot;A&quot;:1}"})); }));
 }
 
 void TestJsonReportReadsRawClobRows() {
@@ -1591,7 +1601,7 @@ void TestJsonReportReadsRawClobRows() {
 //! Wherever the response is cut, the rows that arrived whole are kept and the
 //! cut is marked; none is ever invented, and no cut passes for the whole.
 void TestJsonReportCutAnywhere() {
-	const auto whole = MakeJsonReport("{\"A\":null}", {"{&quot;A&quot;:1}", "\n{\"A\":2}"});
+	const auto whole = MakeJsonReport("{\"A\":null}", {"{\"A\":1}", "\n{\"A\":2}"});
 	const auto first_row_end = whole.find("</ROW>", whole.find("<DS_ROWS>")) + 6;
 	for (size_t size = whole.find("<DS_COLS") + 9; size < whole.size(); size++) {
 		const auto cut = whole.substr(0, size);
@@ -1603,7 +1613,7 @@ void TestJsonReportCutAnywhere() {
 		CHECK(report.truncated && !report.rows.empty() && report.rows.size() <= 2);
 	}
 	// Damage in the middle is an error, not a cut.
-	CHECK(Throws([]() { ParseRows(MakeJsonReport("{\"A\":null}", {"{&quot;A&quot;:1}", "{&quot;A&quot;:", "{}"})); }));
+	CHECK(Throws([]() { ParseRows(MakeJsonReport("{\"A\":null}", {"{\"A\":1}", "{\"A\":", "{}"})); }));
 }
 
 void TestJsonReportReadsRawCursor() {
@@ -1669,13 +1679,13 @@ void TestJsonReportFallbacks() {
 	using ofquack::ReportCall;
 	std::string calls;
 	// What each call fails with: "" succeeds, ORA- is a refusal, the rest is permanent.
-	const auto run = [&](const std::string &absv, const std::string &xmlgen, const std::string &own) {
+	const auto run = [&](const std::string &abs, const std::string &xmlgen, const std::string &own) {
 		calls.clear();
 		return ofquack::ExecuteJsonReport("/j.xdo", own, [&](ReportCall call, const std::string &path) -> std::string {
-			static const char *const NAMES[] = {"XMLGEN", "ABSV", "ABS", "RAW"};
+			static const char *const NAMES[] = {"XMLGEN", "ABS", "RAW"};
 			const std::string name = NAMES[static_cast<int>(call)];
 			calls += name + path + " ";
-			const std::string failure = call == ReportCall::ABSV ? absv : call == ReportCall::XMLGEN ? xmlgen : "";
+			const std::string failure = call == ReportCall::ABS ? abs : call == ReportCall::XMLGEN ? xmlgen : "";
 			if (failure.compare(0, 4, "ORA-") == 0) {
 				throw ofquack::QueryRejectedError(failure);
 			}
@@ -1688,18 +1698,17 @@ void TestJsonReportFallbacks() {
 			return name;
 		});
 	};
-	CHECK(run("", "", "/x.xdo") == "ABSV");
-	CHECK(run("ORA-40478: too large", "", "/x.xdo") == "ABS");
+	CHECK(run("", "", "/x.xdo") == "ABS");
 	for (const std::string refusal : {"ORA-00918: ambiguous", "ORA-40654: type"}) {
 		CHECK(run(refusal, "", "/x.xdo") == "XMLGEN");
 		CHECK(run(refusal, "", "/J.xdo") == "RAW");
 		CHECK(run(refusal, "Report definition not found", "/x.xdo") == "RAW");
-		CHECK(calls == "ABSV/j.xdo XMLGEN/x.xdo RAW/j.xdo ");
+		CHECK(calls == "ABS/j.xdo XMLGEN/x.xdo RAW/j.xdo ");
 		CHECK(Throws([&]() { run(refusal, "ORA-01722: number", "/x.xdo"); }));
 		CHECK(Throws([&]() { run(refusal, "401", "/x.xdo"); }));
 	}
 	CHECK(Throws([&]() { run("ORA-00904: invalid", "", "/x.xdo"); }));
-	CHECK(calls == "ABSV/j.xdo ");
+	CHECK(calls == "ABS/j.xdo ");
 }
 
 //! Values arrive as they are inside the layout. These are BI Publisher's own
@@ -1867,7 +1876,8 @@ const TestCase TESTS[] = {
     {"soap fault detection", TestSoapFaultDetection},
     {"read timeout is not retryable", TestReadTimeoutIsNotRetryable},
     {"throttle wait can be cancelled", TestThrottleWaitCanBeCancelled},
-    {"json report reads escaped rows", TestJsonReportReadsEscapedRows},
+    {"json report reads rows", TestJsonReportReadsRows},
+    {"json report keeps entities in values", TestJsonReportKeepsEntitiesInValues},
     {"json report reads raw clob rows", TestJsonReportReadsRawClobRows},
     {"json report cut anywhere", TestJsonReportCutAnywhere},
     {"json report reads raw cursor", TestJsonReportReadsRawCursor},

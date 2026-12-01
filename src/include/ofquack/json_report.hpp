@@ -13,8 +13,8 @@ bool IsJsonReport(const std::string &payload);
 //! empty result; DS_ROWS has one JSON object per row without its NULLs, or, in
 //! RAW mode (DS_COLS empty), the statement's own cursor as elements.
 //!
-//! BI Publisher escapes a VARCHAR2 object but writes a CLOB one as it is, so
-//! this is not XML and is read by JSON grammar, never by its closing tag.
+//! BI Publisher writes the objects, CLOBs, as they are, so this is not XML and
+//! is read by JSON grammar, never by its closing tag.
 ParsedReport ParseJsonReport(const std::string &payload);
 
 //! A JSON string value as the text the rest of the extension types by:

@@ -310,8 +310,8 @@ void TestJsonModelRowsAreTyped() {
 	Script script;
 	script.response = MakeSoapResponse(
 	    "<DATA_DS><DS_COLS><ROW><C>{\"ID\":null,\"AT\":null,\"TZ\":null,\"NOTE\":null}</C></ROW></DS_COLS><DS_ROWS>"
-	    "<ROW><J>{&quot;ID&quot;:7,&quot;AT&quot;:&quot;2024-09-16T18:24:53&quot;,"
-	    "&quot;TZ&quot;:&quot;2026-11-21T10:30:00.123000Z&quot;}</J></ROW></DS_ROWS></DATA_DS>");
+	    "<ROW><J>{\"ID\":7,\"AT\":\"2024-09-16T18:24:53\","
+	    "\"TZ\":\"2026-11-21T10:30:00.123000Z\"}</J></ROW></DS_ROWS></DATA_DS>");
 	auto installed = InstallFake(script);
 
 	DuckDB db(nullptr);
