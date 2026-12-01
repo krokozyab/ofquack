@@ -2220,7 +2220,7 @@ void TestSecuredViewsRewriteIsApplied() {
 
 	CHECK(script.executed_sql.size() == 1);
 	CHECK(script.executed_sql[0].find("PER_PERSON_SECURED_LIST_V") != std::string::npos);
-	CHECK(script.executed_sql[0].find("PER_ALL_PEOPLE_F") == std::string::npos);
+	CHECK(script.executed_sql[0].find("FROM PER_PERSON_SECURED_LIST_V PER_ALL_PEOPLE_F") != std::string::npos);
 }
 
 void TestSecuredViewsIsOffByDefault() {

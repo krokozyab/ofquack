@@ -26,14 +26,19 @@ std::string NormalizeSql(const std::string &sql);
 //! Returns npos when absent.
 size_t FindKeyword(const std::string &sql, const std::string &keyword, size_t from = 0);
 
-//! The contents of every outermost pair of parentheses.
-std::vector<std::string> ParenthesizedGroups(const std::string &sql);
-
 //! `sql` with everything inside parentheses blanked, positions unchanged.
 std::string TopLevelText(const std::string &sql);
 
-//! Finds the quoted identifier "name", matched exactly. Returns npos when absent.
-size_t FindQuotedIdentifier(const std::string &sql, const std::string &name, size_t from = 0);
+struct SqlToken {
+	//! OTHER is a string literal or one character of punctuation.
+	enum class Kind { WORD, QUOTED, OTHER };
+	Kind kind;
+	size_t begin;
+	std::string text;
+};
+
+//! The statement's tokens, without comments and hints.
+std::vector<SqlToken> Tokenize(const std::string &sql);
 
 //! True when the statement is a SELECT or a WITH clause feeding one, ignoring
 //! leading whitespace and comments.

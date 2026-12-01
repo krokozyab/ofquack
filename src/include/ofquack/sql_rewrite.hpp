@@ -11,8 +11,7 @@ enum class PaginationVerdict {
 	YES,
 	//! Not a SELECT: paging a call or a PL/SQL block is meaningless.
 	NOT_A_SELECT,
-	//! Already limited by the author, or limited in a subquery that does not
-	//! order the rows it cuts, so that each page could see other ones. Wrapping ours around theirs would change
+	//! Already limited by the author, here or in a subquery. Wrapping ours around theirs would change
 	//! which rows come back, so their intent wins and paging is skipped.
 	ALREADY_LIMITED,
 	//! Uses ROWNUM, which is assigned before ORDER BY and does not compose with

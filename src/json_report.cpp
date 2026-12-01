@@ -306,10 +306,13 @@ private:
 	size_t at;
 };
 
-void AddColumn(ParsedReport &report, const std::string &name) {
-	if (std::find(report.columns.begin(), report.columns.end(), name) == report.columns.end()) {
-		report.columns.push_back(name);
+//! False when the column is known already.
+bool AddColumn(ParsedReport &report, const std::string &name) {
+	if (std::find(report.columns.begin(), report.columns.end(), name) != report.columns.end()) {
+		return false;
 	}
+	report.columns.push_back(name);
+	return true;
 }
 
 //! The object in <element>…</element>.
@@ -396,7 +399,9 @@ ParsedReport ParseJsonReport(const std::string &payload) {
 			while (EnterRow(cursor, "DS_COLS")) {
 				raw = false;
 				for (const auto &column : ReadElement(cursor, "C")) {
-					AddColumn(report, column.first);
+					if (!AddColumn(report, column.first)) {
+						ThrowDuplicateColumn(column.first);
+					}
 				}
 				cursor.SkipSpace();
 				cursor.Expect("</ROW>");
@@ -410,7 +415,9 @@ ParsedReport ParseJsonReport(const std::string &payload) {
 				} else {
 					for (auto &value : ReadElement(cursor, "J")) {
 						AddColumn(report, value.first);
-						row[value.first] = std::move(value.second);
+						if (!row.emplace(value.first, std::move(value.second)).second) {
+							ThrowDuplicateColumn(value.first);
+						}
 					}
 					cursor.SkipSpace();
 					cursor.Expect("</ROW>");

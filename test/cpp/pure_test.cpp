@@ -896,10 +896,10 @@ void TestSecuredViewMappings() {
 
 void TestApplySecuredViews() {
 	CHECK(ofquack::ApplySecuredViews("SELECT * FROM PER_ALL_PEOPLE_F") ==
-	      "SELECT * FROM PER_PERSON_SECURED_LIST_V");
+	      "SELECT * FROM PER_PERSON_SECURED_LIST_V PER_ALL_PEOPLE_F");
 	// Case insensitive.
 	CHECK(ofquack::ApplySecuredViews("select * from per_all_people_f") ==
-	      "select * from PER_PERSON_SECURED_LIST_V");
+	      "select * from PER_PERSON_SECURED_LIST_V per_all_people_f");
 	// Untouched when nothing matches.
 	CHECK(ofquack::ApplySecuredViews("SELECT * FROM GL_JE_HEADERS") == "SELECT * FROM GL_JE_HEADERS");
 	// Word boundaries: a longer name that merely contains one is not a match.
@@ -1620,6 +1620,30 @@ void TestJsonReportCutAnywhere() {
 	CHECK(Throws([]() { ParseRows(MakeJsonReport("{\"A\":null}", {"{\"A\":1}", "{\"A\":", "{}"})); }));
 }
 
+void TestJsonReportRefusesDuplicateNames() {
+	for (const std::string rows : {"", "{\"ID\":1,\"ID\":2}"}) {
+		CHECK(Throws([&]() {
+			ParseRows(MakeJsonReport("{\"ID\":null,\"ID\":null}", rows.empty() ? std::vector<std::string>() : std::vector<std::string> {rows}));
+		}));
+	}
+	CHECK(Throws([]() { ParseRows(MakeJsonReport("{\"ID\":null}", {"{\"ID\":1,\"ID\":2}"})); }));
+}
+
+void TestInferenceKeepsNumbersThatDoNotFit() {
+	using ofquack::InferColumnType;
+	using ofquack::InferredType;
+	const auto type = [](const std::vector<std::string> &values) { return InferColumnType(values).type; };
+	CHECK(type({"1" + std::string(125, '0')}) == InferredType::VARCHAR);
+	CHECK(type({"." + std::string(129, '0') + "1"}) == InferredType::VARCHAR);
+	// 38 digits fit, 39 do not, wherever the point is and across rows.
+	CHECK(type({std::string(38, '9')}) == InferredType::DECIMAL);
+	CHECK(type({std::string(39, '9')}) == InferredType::VARCHAR);
+	CHECK(type({std::string(30, '9') + ".12345678"}) == InferredType::DECIMAL);
+	CHECK(type({std::string(30, '9') + ".123456789"}) == InferredType::VARCHAR);
+	CHECK(type({std::string(30, '9'), ".123456789"}) == InferredType::VARCHAR);
+	CHECK(InferColumnType({"12.5", ".125"}).scale == 3);
+}
+
 void TestJsonReportReadsRawCursor() {
 	const auto report = ParseRows("<DATA_DS><DS_COLS>\n</DS_COLS>\n<DS_ROWS>\n<ROW>\n<J>4</J>\n<Amount__USD_>1</Amount__USD_>\n"
 	                              "<C>a<b & c &amp;</C>\n<TS>2026-01-01T01:02:03.123+00:00</TS>\n<E/>\n</ROW>\n"
@@ -1696,6 +1720,9 @@ void TestJsonReportFallbacks() {
 			if (failure == "401") {
 				throw ofquack::AuthenticationError(failure);
 			}
+			if (failure == "Report definition not found") {
+				throw ofquack::ReportUnusableError(failure);
+			}
 			if (!failure.empty()) {
 				throw ofquack::PermanentError(failure);
 			}
@@ -1710,6 +1737,9 @@ void TestJsonReportFallbacks() {
 	CHECK(run(type, "", "/J.xdo") == "RAW");
 	CHECK(run(type, "Report definition not found", "/x.xdo") == "RAW");
 	CHECK(calls == "ABS/j.xdo XMLGEN/x.xdo RAW/j.xdo ");
+	// A passing fault must not turn one page into RAW.
+	CHECK(Throws([&]() { run(type, "report engine busy", "/x.xdo"); }));
+	CHECK(calls == "ABS/j.xdo XMLGEN/x.xdo ");
 	// Duplicate names are refused by every model; asking the next is a waste.
 	std::string refusal;
 	try {
@@ -1812,61 +1842,73 @@ void TestNestedClausesAreNotTheStatements() {
 	CHECK(HasOrderBy("SELECT ')' x FROM (SELECT '(' FROM t) ORDER BY 1"));
 
 	const auto verdict = [](const std::string &sql) { return ClassifyForPagination(sql, 500); };
-	// An ordered limit picks the same rows for every page.
-	CHECK(verdict("SELECT * FROM (SELECT a FROM t ORDER BY a FETCH FIRST 5 ROWS ONLY) x") == PaginationVerdict::YES);
-	CHECK(verdict("SELECT * FROM (SELECT * FROM (SELECT a FROM t ORDER BY a) WHERE ROWNUM < 5) x") ==
-	      PaginationVerdict::YES);
-	CHECK(verdict("SELECT * FROM (SELECT x.*, ROWNUM rn FROM (SELECT a FROM t ORDER BY a) x) WHERE rn > 5") ==
-	      PaginationVerdict::YES);
-	// An ORDER BY of other rows orders none of those ROWNUM counts.
-	for (const std::string query :
-	     {"SELECT id, (SELECT y FROM e ORDER BY y) z FROM emp WHERE ROWNUM <= 100",
-	      "SELECT id FROM emp WHERE ROWNUM <= 100 AND d IN (SELECT y FROM e ORDER BY y)",
-	      "SELECT * FROM (SELECT id FROM emp) x WHERE ROWNUM <= 100",
-	      "SELECT * FROM (SELECT y FROM e ORDER BY y) a, emp WHERE ROWNUM <= 100",
-	      "SELECT * FROM (SELECT y FROM e ORDER BY y) a JOIN emp ON 1 = 1 WHERE ROWNUM <= 100",
-	      "SELECT * FROM (SELECT y FROM e ORDER BY y) WHERE ROWNUM < 5 UNION ALL SELECT id FROM emp WHERE ROWNUM < 5"}) {
-		CHECK(verdict("SELECT * FROM (" + query + ") ORDER BY 1") == PaginationVerdict::ALREADY_LIMITED);
-	}
-	// An unordered one need not.
-	CHECK(verdict("SELECT * FROM (SELECT a FROM t FETCH FIRST 5 ROWS ONLY) x") == PaginationVerdict::ALREADY_LIMITED);
-	CHECK(verdict("SELECT * FROM (SELECT a FROM t WHERE ROWNUM < 5) x") == PaginationVerdict::ALREADY_LIMITED);
-	CHECK(verdict("SELECT * FROM (SELECT ROW_NUMBER() OVER (ORDER BY a) FROM t FETCH FIRST 5 ROWS ONLY)") ==
+	// A limit in a subquery is cut again for every page. Whether its order is
+	// unique cannot be told, so it is never paged.
+	CHECK(verdict("SELECT id FROM (SELECT id FROM emp ORDER BY d FETCH FIRST 100 ROWS ONLY) x ORDER BY id") ==
 	      PaginationVerdict::ALREADY_LIMITED);
-	CHECK(verdict("SELECT a FROM t WHERE (ROWNUM < 5)") == PaginationVerdict::ALREADY_LIMITED);
+	CHECK(verdict("SELECT * FROM (SELECT * FROM (SELECT a FROM t ORDER BY a) WHERE ROWNUM < 5) x") ==
+	      PaginationVerdict::USES_ROWNUM);
 	CHECK(verdict("WITH x AS (SELECT a FROM t) SELECT * FROM x") == PaginationVerdict::YES);
 }
 
-void TestSecuredViewsQuotedNames() {
+void TestSecuredViewsReplaceTablesOnly() {
 	using ofquack::ApplySecuredViews;
-	CHECK(ApplySecuredViews("SELECT * FROM \"PER_JOBS_F\" a, PER_JOBS_F b, \"PER_JOBS_F\"") ==
-	      "SELECT * FROM \"PER_JOB_SECURED_LIST_V\" a, PER_JOB_SECURED_LIST_V b, \"PER_JOB_SECURED_LIST_V\"");
-	// Everywhere a table can be named, and as a qualifier.
-	for (const std::string form : {"SELECT * FROM a, @", "SELECT * FROM a JOIN @ ON 1 = 1", "SELECT * FROM fusion.@",
-	                               "SELECT * FROM (@)", "SELECT @.x FROM @", "SELECT * FROM a CROSS APPLY @",
-	                               "SELECT * FROM /*+ h */ @", "SELECT * FROM a WHERE @ . x = 1",
-	                               "WITH @ AS (SELECT 1 FROM b) SELECT * FROM @"}) {
+	// @ is the table, # the view and the table's name as its alias, ! the view.
+	const auto fill = [](std::string text, const std::string &quote) {
+		const auto put = [&](char mark, const std::string &with) {
+			for (size_t at; (at = text.find(mark)) != std::string::npos;) {
+				text.replace(at, 1, with);
+			}
+		};
+		const auto table = quote + "PER_JOBS_F" + quote;
+		const auto view = quote + "PER_JOB_SECURED_LIST_V" + quote;
+		put('#', view + " " + table);
+		put('!', view);
+		put('@', table);
+		return text;
+	};
+	const std::pair<const char *, const char *> FORMS[] = {
+	    {"SELECT * FROM @", "SELECT * FROM #"},
+	    {"SELECT @.x, @ . y FROM @ WHERE @.x = 1", "SELECT @.x, @ . y FROM # WHERE @.x = 1"},
+	    {"SELECT * FROM a, @", "SELECT * FROM a, #"},
+	    {"SELECT * FROM a x, @ y", "SELECT * FROM a x, ! y"},
+	    {"SELECT * FROM @ j JOIN @ ON j.a = @.a", "SELECT * FROM ! j JOIN # ON j.a = @.a"},
+	    {"SELECT * FROM @ LEFT JOIN @ k USING (a)", "SELECT * FROM # LEFT JOIN ! k USING (a)"},
+	    {"SELECT * FROM a JOIN b ON f(a.x, b.y) = 1, @", "SELECT * FROM a JOIN b ON f(a.x, b.y) = 1, #"},
+	    {"SELECT * FROM fusion.@", "SELECT * FROM fusion.#"},
+	    {"SELECT * FROM (@)", "SELECT * FROM (#)"},
+	    {"SELECT * FROM (@ JOIN a ON 1 = 1), @", "SELECT * FROM (# JOIN a ON 1 = 1), #"},
+	    {"SELECT * FROM ONLY(@)", "SELECT * FROM ONLY(#)"},
+	    {"SELECT * FROM a CROSS APPLY @", "SELECT * FROM a CROSS APPLY #"},
+	    {"SELECT * FROM a, (SELECT 1 FROM b), @", "SELECT * FROM a, (SELECT 1 FROM b), #"},
+	    {"SELECT * FROM a WHERE x IN (SELECT x FROM @)", "SELECT * FROM a WHERE x IN (SELECT x FROM #)"},
+	    {"SELECT (SELECT MAX(x) FROM @) FROM a, @", "SELECT (SELECT MAX(x) FROM #) FROM a, #"},
+	    {"SELECT 1 FROM a UNION ALL SELECT 2 FROM @", "SELECT 1 FROM a UNION ALL SELECT 2 FROM #"},
+	    {"SELECT * FROM /*+ h */ @", "SELECT * FROM /*+ h */ #"},
+	    // Words that are legal aliases do not end the list of tables.
+	    {"SELECT * FROM a offset, @", "SELECT * FROM a offset, #"},
+	    {"SELECT * FROM a model, @", "SELECT * FROM a model, #"},
+	    {"SELECT * FROM a window, b fetch, @", "SELECT * FROM a window, b fetch, #"},
+	    // A query named like the table stays the query.
+	    {"WITH @ AS (SELECT 1 x FROM b) SELECT * FROM @", "WITH ! AS (SELECT 1 x FROM b) SELECT * FROM #"},
+	    {"WITH q AS (SELECT 1 FROM @), @ AS (SELECT 1 FROM b) SELECT 1 FROM q",
+	     "WITH q AS (SELECT 1 FROM #), ! AS (SELECT 1 FROM b) SELECT 1 FROM q"},
+	    // Aliases and columns are the caller's.
+	    {"SELECT 1 AS @ FROM DUAL", "SELECT 1 AS @ FROM DUAL"},
+	    {"SELECT a @ FROM DUAL ORDER BY 1, @", "SELECT a @ FROM DUAL ORDER BY 1, @"},
+	    {"SELECT @.DUMMY FROM DUAL @", "SELECT @.DUMMY FROM DUAL @"},
+	    {"SELECT t.@, MAX(@) FROM (SELECT 1 @ FROM DUAL) t", "SELECT t.@, MAX(@) FROM (SELECT 1 @ FROM DUAL) t"},
+	    {"SELECT a, @ FROM t GROUP BY a, @", "SELECT a, @ FROM t GROUP BY a, @"},
+	    {"SELECT '@' FROM t", "SELECT '@' FROM t"},
+	    {"SELECT q'[FROM @]' FROM t", "SELECT q'[FROM @]' FROM t"},
+	};
+	for (const auto &form : FORMS) {
 		for (const std::string quote : {"", "\""}) {
-			auto before = form;
-			auto after = form;
-			for (size_t at; (at = before.find('@')) != std::string::npos;) {
-				before.replace(at, 1, quote + "PER_JOBS_F" + quote);
-			}
-			for (size_t at; (at = after.find('@')) != std::string::npos;) {
-				after.replace(at, 1, quote + "PER_JOB_SECURED_LIST_V" + quote);
-			}
-			CHECK(ApplySecuredViews(before) == after);
+			CHECK(ApplySecuredViews(fill(form.first, quote)) == fill(form.second, quote));
 		}
 	}
-	// An alias is the caller's name for a column.
-	for (const std::string kept : {"SELECT 1 AS \"PER_PERSONS\" FROM DUAL", "SELECT 1 \"PER_PERSONS\" FROM DUAL",
-	                               "SELECT a PER_PERSONS FROM DUAL ORDER BY PER_PERSONS", "SELECT f(x) AS per_persons FROM t",
-	                               "SELECT * FROM t PER_PERSONS WHERE 1 = 1"}) {
-		CHECK(ApplySecuredViews(kept) == kept);
-	}
-	// Another object, and a value.
+	// Another object.
 	CHECK(ApplySecuredViews("SELECT * FROM \"per_jobs_f\"") == "SELECT * FROM \"per_jobs_f\"");
-	CHECK(ApplySecuredViews("SELECT '\"PER_JOBS_F\"' FROM t") == "SELECT '\"PER_JOBS_F\"' FROM t");
 }
 
 void TestSoapFaultDetection() {
@@ -1921,10 +1963,12 @@ struct TestCase {
 };
 
 const TestCase TESTS[] = {
+    {"json report refuses duplicate names", TestJsonReportRefusesDuplicateNames},
+    {"inference keeps numbers that do not fit", TestInferenceKeepsNumbersThatDoNotFit},
     {"xmlgen layout keeps values verbatim", TestXmlgenLayoutKeepsValuesVerbatim},
     {"alternative quoting", TestAlternativeQuoting},
     {"nested clauses are not the statement's", TestNestedClausesAreNotTheStatements},
-    {"secured views quoted names", TestSecuredViewsQuotedNames},
+    {"secured views replace tables only", TestSecuredViewsReplaceTablesOnly},
     {"soap fault detection", TestSoapFaultDetection},
     {"read timeout is not retryable", TestReadTimeoutIsNotRetryable},
     {"throttle wait can be cancelled", TestThrottleWaitCanBeCancelled},

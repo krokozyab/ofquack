@@ -6,6 +6,7 @@
 #include "ofquack/errors.hpp"
 #include "ofquack/host_throttle.hpp"
 #include "ofquack/http_curl.hpp"
+#include "ofquack/jwt.hpp"
 #include "ofquack/report_call.hpp"
 #include "ofquack/retry.hpp"
 #include "ofquack/token_cache.hpp"
@@ -17,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <thread>
 
@@ -84,6 +86,11 @@ void SleepRespectingCancellation(uint64_t delay_ms, const RequestContext &contex
 	}
 	if (!ExtractOracleErrors(response.body).empty()) {
 		throw QueryRejectedError("Oracle Fusion rejected the request" + suffix);
+	}
+	for (const auto *phrase : {"Report definition not found", "is not pointing to a report"}) {
+		if (response.body.find(phrase) != std::string::npos) {
+			throw ReportUnusableError("Oracle Fusion rejected the request" + suffix);
+		}
 	}
 	// A resend would run the statement again.
 	if (DescribesPermanentFailure(response.body) || (response.status_code == 500 && IsSoapFault(response.body))) {
@@ -192,10 +199,9 @@ public:
 		}
 		try {
 			return Send(ReportCall::XMLGEN, sql, config.report_path, context);
-		} catch (const PermanentError &error) {
+		} catch (const ReportUnusableError &error) {
 			const std::string message = error.what();
-			if (!config.json_report.empty() || (message.find("Report definition not found") == std::string::npos &&
-			                                    message.find("is not pointing to a report") == std::string::npos)) {
+			if (!config.json_report.empty() || sql.size() > XMLGEN_MAX_SQL_BYTES) {
 				throw;
 			}
 			throw PermanentError(message + ".\nNeither " + config.report_path + " nor " +
@@ -230,9 +236,7 @@ private:
 	}
 
 	//! The report of the JSON model to read through, or empty for report_path's
-	//! own dbms_xmlgen model. Asked of BI Publisher once per process for each
-	//! report and user: a transport lives for one query, and the question costs
-	//! a request.
+	//! own dbms_xmlgen model.
 	std::string JsonReport(const RequestContext &context) {
 		if (SameReport(config.json_report, "false")) {
 			return {};
@@ -244,37 +248,61 @@ private:
 		if (SameReport(path, config.report_path)) {
 			return path;
 		}
+		// Decided once for a transport, whatever the answer: the models name
+		// columns differently, so a scan must not change over between pages.
+		const auto who = Principal();
+		std::lock_guard<std::mutex> guard(chosen_lock);
+		if (!chosen || chosen_for != who) {
+			chosen = ReportExists(path, who, context);
+			chosen_for = who;
+		}
+		return *chosen ? path : std::string();
+	}
+
+	//! Whose reports these are. A browser sign-in has no username, and the next
+	//! person may see other reports; a renewed token is still the same person.
+	std::string Principal() {
+		const auto header = AuthorizationHeader();
+		if (config.auth == AuthMode::BEARER) {
+			const auto subject = ParseJwtClaims(header.substr(std::string("Authorization: Bearer ").size())).subject;
+			if (!subject.empty()) {
+				return subject;
+			}
+		}
+		return std::to_string(std::hash<std::string>()(header));
+	}
+
+	//! Asked of BI Publisher once per process for each report and person, since a
+	//! transport lives for one query and the question costs a request. Only an
+	//! answer is remembered: without one the old report serves this transport.
+	bool ReportExists(const std::string &path, const std::string &who, const RequestContext &context) {
 		static std::mutex known_lock;
 		static std::map<std::string, bool> known;
-		// By credential: a browser sign-in has no username, and the next person may see other reports.
-		const auto key = config.endpoint + "\n" + path + "\n" + std::to_string(std::hash<std::string>()(AuthorizationHeader()));
+		const auto key = config.endpoint + "\n" + path + "\n" + who;
 		{
 			std::lock_guard<std::mutex> guard(known_lock);
 			const auto found = known.find(key);
 			if (found != known.end()) {
-				return found->second ? path : std::string();
+				return found->second;
 			}
 		}
-		bool exists = false;
+		std::optional<bool> answer;
 		try {
 			ThrowIfCancelled(context);
-			const auto answer = ReportExistsAnswer(Attempt(BuildReportExists(path), context));
-			if (!answer) {
-				return {};
-			}
-			exists = *answer;
+			answer = ReportExistsAnswer(Attempt(BuildReportExists(path), context));
 		} catch (const AuthenticationError &) {
 			throw;
 		} catch (const PermanentError &) {
-			// Refused, which can be a passing fault: ask again next time.
-			return {};
 		} catch (const RetryableError &) {
-			// No answer this time; the old report serves and the next query asks.
-			return {};
+		} catch (const SlowQueryError &) {
+			// The question timed out; the statement has not been sent yet.
+		}
+		if (!answer) {
+			return false;
 		}
 		std::lock_guard<std::mutex> guard(known_lock);
-		known[key] = exists;
-		return exists ? path : std::string();
+		known[key] = *answer;
+		return *answer;
 	}
 
 	//! Builds the Authorization header for this attempt.
@@ -377,6 +405,9 @@ private:
 	std::shared_ptr<CircuitBreaker> breaker;
 	std::unique_ptr<HttpClient> client = std::make_unique<HttpClient>();
 	std::mt19937 random_engine;
+	std::mutex chosen_lock;
+	std::optional<bool> chosen;
+	std::string chosen_for;
 };
 
 } // namespace

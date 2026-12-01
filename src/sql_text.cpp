@@ -207,23 +207,6 @@ size_t FindKeyword(const std::string &sql, const std::string &keyword, size_t fr
 	return found;
 }
 
-std::vector<std::string> ParenthesizedGroups(const std::string &sql) {
-	std::vector<std::string> groups;
-	size_t depth = 0;
-	size_t start = 0;
-	Lex(sql, [&](State state, size_t index) {
-		if (state != State::CODE || index >= sql.size()) {
-			return;
-		}
-		if (sql[index] == '(' && depth++ == 0) {
-			start = index + 1;
-		} else if (sql[index] == ')' && depth > 0 && --depth == 0) {
-			groups.push_back(sql.substr(start, index - start));
-		}
-	});
-	return groups;
-}
-
 std::string TopLevelText(const std::string &sql) {
 	auto text = sql;
 	size_t depth = 0;
@@ -245,18 +228,48 @@ std::string TopLevelText(const std::string &sql) {
 	return text;
 }
 
-size_t FindQuotedIdentifier(const std::string &sql, const std::string &name, size_t from) {
-	const auto quoted = "\"" + name + "\"";
-	size_t found = std::string::npos;
-	bool inside = false;
+std::vector<SqlToken> Tokenize(const std::string &sql) {
+	std::vector<State> states(sql.size(), State::CODE);
 	Lex(sql, [&](State state, size_t index) {
-		const bool opens = state == State::QUOTED_IDENT && !inside;
-		inside = state == State::QUOTED_IDENT;
-		if (opens && found == std::string::npos && index >= from && sql.compare(index, quoted.size(), quoted) == 0) {
-			found = index;
+		if (index < sql.size()) {
+			states[index] = state;
 		}
 	});
-	return found;
+	const auto in_word = [&](size_t i) {
+		return i < sql.size() && states[i] == State::CODE &&
+		       (IsIdentifierChar(sql[i]) || static_cast<unsigned char>(sql[i]) >= 0x80);
+	};
+
+	std::vector<SqlToken> tokens;
+	for (size_t i = 0; i < sql.size();) {
+		const auto begin = i;
+		auto kind = SqlToken::Kind::OTHER;
+		if (states[i] == State::QUOTED_IDENT) {
+			kind = SqlToken::Kind::QUOTED;
+			const auto end = sql.find('"', i + 1);
+			i = end == std::string::npos ? sql.size() : end + 1;
+		} else if (states[i] != State::CODE) {
+			const auto state = states[i];
+			while (i < sql.size() && states[i] == state) {
+				i++;
+			}
+			if (state != State::STRING) {
+				continue;
+			}
+		} else if (std::isspace(static_cast<unsigned char>(sql[i]))) {
+			i++;
+			continue;
+		} else if (in_word(i)) {
+			kind = SqlToken::Kind::WORD;
+			while (in_word(i)) {
+				i++;
+			}
+		} else {
+			i++;
+		}
+		tokens.push_back(SqlToken {kind, begin, sql.substr(begin, i - begin)});
+	}
+	return tokens;
 }
 
 bool IsSelectStatement(const std::string &sql) {

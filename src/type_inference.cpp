@@ -28,7 +28,7 @@ struct NumericShape {
 	bool is_integer = false;
 	bool is_decimal = false;
 	size_t integer_digits = 0;
-	uint8_t scale = 0;
+	size_t scale = 0;
 };
 
 //! Recognises the numeric shapes dbms_xmlgen emits, and rejects anything with a
@@ -71,7 +71,7 @@ NumericShape ClassifyNumeric(const std::string &value) {
 	}
 	shape.is_decimal = true;
 	shape.integer_digits = integer_digits;
-	shape.scale = static_cast<uint8_t>(std::min<size_t>(value.size() - fraction_start, 38));
+	shape.scale = value.size() - fraction_start;
 	return shape;
 }
 
@@ -102,7 +102,8 @@ InferredColumn InferColumnType(const std::vector<std::string> &samples) {
 	bool all_decimal = true;
 	bool all_date = true;
 	bool all_timestamp = true;
-	uint8_t max_scale = 0;
+	size_t max_scale = 0;
+	size_t max_integer_digits = 0;
 
 	for (const auto &value : samples) {
 		if (value.empty()) {
@@ -118,6 +119,7 @@ InferredColumn InferColumnType(const std::vector<std::string> &samples) {
 		if (numeric.is_decimal) {
 			max_scale = std::max(max_scale, numeric.scale);
 		}
+		max_integer_digits = std::max(max_integer_digits, numeric.integer_digits);
 
 		all_date = all_date && LooksLikeDate(value);
 		all_timestamp = all_timestamp && LooksLikeTimestamp(value);
@@ -137,8 +139,10 @@ InferredColumn InferColumnType(const std::vector<std::string> &samples) {
 	if (all_bigint) {
 		return {InferredType::BIGINT, 0};
 	}
-	if (all_decimal) {
-		return {InferredType::DECIMAL, max_scale};
+	// DECIMAL(38, scale) has room for 38 digits on both sides of the point. A
+	// NUMBER that needs more would be read as NULL or rounded, so it stays text.
+	if (all_decimal && max_integer_digits + max_scale <= 38) {
+		return {InferredType::DECIMAL, static_cast<uint8_t>(max_scale)};
 	}
 	// Checked after the numeric shapes: a date can never look like a number.
 	if (all_timestamp) {

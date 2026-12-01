@@ -12,8 +12,8 @@ namespace ofquack {
 
 namespace {
 
-PermanentError SqlTooLong(size_t bytes, size_t limit) {
-	return PermanentError("The statement is " + std::to_string(bytes) + " bytes long, and the report takes at most " +
+ReportUnusableError SqlTooLong(size_t bytes, size_t limit) {
+	return ReportUnusableError("The statement is " + std::to_string(bytes) + " bytes long, and the report takes at most " +
 	                      std::to_string(limit));
 }
 
@@ -105,12 +105,9 @@ std::string ExecuteJsonReport(const std::string &json_report, const std::string 
 	if (!SameReport(json_report, xmlgen_report)) {
 		try {
 			return send(ReportCall::XMLGEN, xmlgen_report);
-		} catch (const QueryRejectedError &) {
-			throw;
-		} catch (const AuthenticationError &) {
-			throw;
-		} catch (const PermanentError &) {
-			// Not deployed, or the SQL is too long for it.
+		} catch (const ReportUnusableError &) {
+			// Only what stays so: a passing fault would read one page as RAW, whose
+			// columns are named differently, and the rest of them as before.
 		}
 	}
 	return send(ReportCall::RAW, json_report);

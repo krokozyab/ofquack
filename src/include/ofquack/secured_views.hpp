@@ -17,11 +17,8 @@ namespace ofquack {
 //! which C++ does not guarantee.
 const std::vector<std::pair<std::string, std::string>> &SecuredViewMappings();
 
-//! Replaces every secured table name in `sql` with its view.
-//!
-//! Whole-word and case-insensitive, or exact when quoted. Names inside string
-//! literals are left alone: a table name is not the same thing as a value that
-//! happens to spell one. So are output aliases.
+//! Replaces every secured table read by `sql` with its view, the table's name
+//! staying as the alias. Unquoted names in any case, quoted ones exactly.
 std::string ApplySecuredViews(const std::string &sql);
 
 } // namespace ofquack

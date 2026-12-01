@@ -29,6 +29,14 @@ public:
 	}
 };
 
+//! This report cannot run the statement at all: it is not there, or the SQL is
+//! too long for it. Another report may.
+class ReportUnusableError : public PermanentError {
+public:
+	explicit ReportUnusableError(const std::string &message) : PermanentError(message) {
+	}
+};
+
 //! Credentials were rejected. Never retried: repeating a bad password can lock
 //! the account out, and it will not start working on the second try.
 class AuthenticationError : public PermanentError {

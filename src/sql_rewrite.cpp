@@ -2,64 +2,10 @@
 
 #include "ofquack/sql_text.hpp"
 
-#include <algorithm>
 #include <cstdint>
 #include <vector>
 
 namespace ofquack {
-
-namespace {
-
-//! Whether ROWNUM here numbers the rows of one ordered subquery: the FROM is
-//! that subquery and nothing else. An ORDER BY anywhere else orders other rows.
-bool NumbersOrderedRows(const std::string &query) {
-	const auto text = TopLevelText(query);
-	for (const auto *keyword : {"UNION", "INTERSECT", "MINUS", "EXCEPT"}) {
-		if (FindKeyword(text, keyword) != std::string::npos) {
-			return false;
-		}
-	}
-	const auto from = FindKeyword(text, "FROM");
-	const auto open = from == std::string::npos ? from : text.find_first_not_of(" \t\r\n", from + 4);
-	if (open == std::string::npos || text[open] != '(') {
-		return false;
-	}
-	const auto close = text.find(')', open);
-	if (close == std::string::npos) {
-		return false;
-	}
-	// At most an alias may follow before the WHERE.
-	const auto where = FindKeyword(text, "WHERE", close);
-	auto alias = text.substr(close + 1, where == std::string::npos ? where : where - close - 1);
-	alias.erase(0, std::min(alias.find_first_not_of(" \t\r\n"), alias.size()));
-	alias.erase(alias.find_last_not_of(" \t\r\n") + 1);
-	if (alias.find_first_of(" \t\r\n,(") != std::string::npos) {
-		return false;
-	}
-	const auto source = query.substr(open + 1, close - open - 1);
-	return IsSelectStatement(source) && HasOrderBy(source);
-}
-
-//! Each page executes the statement again, so a limit in a subquery picks the
-//! same rows every time only when the rows it cuts are ordered.
-bool NestedLimitsAreOrdered(const std::string &sql) {
-	for (const auto &group : ParenthesizedGroups(sql)) {
-		const auto text = TopLevelText(group);
-		if ((FindKeyword(text, "OFFSET") != std::string::npos || FindKeyword(text, "FETCH") != std::string::npos) &&
-		    !HasOrderBy(group)) {
-			return false;
-		}
-		if (FindKeyword(text, "ROWNUM") != std::string::npos && !NumbersOrderedRows(group)) {
-			return false;
-		}
-		if (!NestedLimitsAreOrdered(group)) {
-			return false;
-		}
-	}
-	return true;
-}
-
-} // namespace
 
 PaginationVerdict ClassifyForPagination(const std::string &normalized_sql, uint64_t fetch_size) {
 	if (fetch_size == 0) {
@@ -69,15 +15,13 @@ PaginationVerdict ClassifyForPagination(const std::string &normalized_sql, uint6
 		return PaginationVerdict::NOT_A_SELECT;
 	}
 	// Keyword search, not substring search: SELECT 'OFFSET' FROM t is pageable.
-	const auto text = TopLevelText(normalized_sql);
-	if (FindKeyword(text, "OFFSET") != std::string::npos || FindKeyword(text, "FETCH") != std::string::npos) {
+	// In a subquery too: each page executes the statement again, and nothing
+	// here can tell whether such a limit would pick the same rows every time.
+	if (FindKeyword(normalized_sql, "OFFSET") != std::string::npos || FindKeyword(normalized_sql, "FETCH") != std::string::npos) {
 		return PaginationVerdict::ALREADY_LIMITED;
 	}
-	if (FindKeyword(text, "ROWNUM") != std::string::npos) {
+	if (FindKeyword(normalized_sql, "ROWNUM") != std::string::npos) {
 		return PaginationVerdict::USES_ROWNUM;
-	}
-	if (!NestedLimitsAreOrdered(normalized_sql)) {
-		return PaginationVerdict::ALREADY_LIMITED;
 	}
 	return PaginationVerdict::YES;
 }
