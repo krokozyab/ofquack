@@ -208,7 +208,10 @@ std::string EndpointKey(const ofquack::FusionConfig &config, const std::string &
 	};
 	// The schema decides which objects the dictionary queries can see, so two
 	// secrets that differ only there describe different catalogues.
-	return part(config.endpoint) + part(config.report_path) + part(principal) + part(schema);
+	// So can two reports, over different data sources. Added only when set, which
+	// keeps what is cached under the keys of those that do not.
+	return part(config.endpoint) + part(config.report_path) + part(principal) + part(schema) +
+	       (config.json_report.empty() ? std::string() : part(config.json_report));
 }
 
 MetadataCache &MetadataCache::Get() {

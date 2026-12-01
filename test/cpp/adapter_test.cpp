@@ -17,6 +17,7 @@
 #include "ofquack/token_cache.hpp"
 #include "ofquack/error_codes.hpp"
 #include "ofquack/errors.hpp"
+#include "ofquack/sql_rewrite.hpp"
 #include "ofquack/transport.hpp"
 #include "fusion_scanner_extension.hpp"
 
@@ -1715,6 +1716,10 @@ void TestCacheIsKeyedByPrincipal() {
 	// The schema decides which objects the dictionary queries can see, so the
 	// same instance under two owners is two catalogues, not one.
 	CHECK(duckdb::EndpointKey(first, "FUSION") != duckdb::EndpointKey(first, "CUSTOM"));
+	// Two JSON reports can stand over different data sources.
+	auto other_report = first;
+	other_report.json_report = "/Custom/Other/RP_ARB2_V3.xdo";
+	CHECK(duckdb::EndpointKey(first, "FUSION") != duckdb::EndpointKey(other_report, "FUSION"));
 }
 
 //! An empty report carries no column names at all, so a result that matched
@@ -2343,6 +2348,118 @@ void TestAttachOptionsReachTheScan() {
 		}
 	}
 	CHECK(paged_as_asked);
+}
+
+//! Equal pages are what a column of few values looks like. Only a report that
+//! has rows past any end ignores the OFFSET.
+void TestEqualPagesAreNotARepeatedPage() {
+	struct EqualTransport : FusionTransport {
+		std::vector<std::string> rows;
+		bool ignores_offset = false;
+		int far_requests = 0;
+		std::string Execute(const std::string &sql, const RequestContext &) override {
+			const auto at = sql.find(" OFFSET ");
+			const auto offset = at == std::string::npos ? 0ULL : std::stoull(sql.substr(at + 8));
+			far_requests += offset == ofquack::OFFSET_PAST_ANY_END ? 1 : 0;
+			std::string body;
+			for (auto i = ignores_offset ? 0ULL : offset; i < rows.size() && i < (ignores_offset ? 0ULL : offset) + 2; i++) {
+				body += "&lt;ROW&gt;&lt;N&gt;" + rows[i] + "&lt;/N&gt;&lt;/ROW&gt;";
+			}
+			return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + body + "&lt;/ROWSET&gt;"));
+		}
+	};
+	auto transport = std::make_shared<EqualTransport>();
+	ScopedTransportFactory installed([transport](const FusionConfig &) { return transport; });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	const std::string query = "SELECT * FROM oracle_fusion_query('SELECT n FROM t ORDER BY n', fetch_size := 2)";
+
+	transport->rows = {"1", "1", "1", "2", "2"};
+	CHECK(RunQuery(connection, query)->RowCount() == 5);
+	CHECK(transport->far_requests == 0);
+	// Whole pages equal, several times over: asked once.
+	transport->rows.assign(9, "1");
+	CHECK(RunQuery(connection, query)->RowCount() == 9);
+	CHECK(transport->far_requests == 1);
+
+	transport->ignores_offset = true;
+	auto endless = connection.Query(query);
+	CHECK(endless->HasError() && endless->GetError().find("same rows again") != std::string::npos);
+}
+
+//! The same in a view of an attached catalog, which has no key to seek by.
+void TestAttachedViewMayRepeatRows() {
+	ResetCache();
+	struct ViewTransport : FusionTransport {
+		bool ignores_offset = false;
+		std::string Execute(const std::string &sql, const RequestContext &) override {
+			const auto rows = [](const std::string &body) {
+				return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + body + "&lt;/ROWSET&gt;"));
+			};
+			const std::string row = "&lt;ROW&gt;&lt;N&gt;x&lt;/N&gt;&lt;/ROW&gt;";
+			if (sql.find("COUNT(DISTINCT") != std::string::npos) {
+				return rows("&lt;ROW&gt;&lt;TABLE_COUNT&gt;1&lt;/TABLE_COUNT&gt;&lt;/ROW&gt;");
+			}
+			if (sql.find("FND_VIEWS") != std::string::npos) {
+				return rows(AsksForALaterPage(sql) ? ""
+				                                   : "&lt;ROW&gt;&lt;TABLE_NAME&gt;V&lt;/TABLE_NAME&gt;&lt;TABLE_TYPE&gt;"
+				                                     "VIEW&lt;/TABLE_TYPE&gt;&lt;/ROW&gt;");
+			}
+			if (sql.find("all_tab_columns") != std::string::npos) {
+				return rows("&lt;ROW&gt;&lt;TABLE_NAME&gt;V&lt;/TABLE_NAME&gt;&lt;COLUMN_NAME&gt;N&lt;/COLUMN_NAME&gt;"
+				            "&lt;TYPE_NAME&gt;VARCHAR2&lt;/TYPE_NAME&gt;&lt;/ROW&gt;");
+			}
+			const auto at = sql.find(" OFFSET ");
+			const auto offset = at == std::string::npos ? 0ULL : std::stoull(sql.substr(at + 8));
+			return rows(ignores_offset || offset < 6 ? row + row : "");
+		}
+	};
+	auto transport = std::make_shared<ViewTransport>();
+	ScopedTransportFactory installed([transport](const FusionConfig &) { return transport; });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	RunQuery(connection, "ATTACH 'fusion' AS v (TYPE oracle_fusion, FETCH_SIZE 2)");
+	CHECK(RunQuery(connection, "SELECT N FROM v.main.V")->RowCount() == 6);
+	transport->ignores_offset = true;
+	CHECK(connection.Query("SELECT N FROM v.main.V")->GetError().find("same rows again") != std::string::npos);
+}
+
+//! An empty CLOB is a value; only the JSON model can tell it from a NULL.
+void TestEmptyClobIsNotNull() {
+	Script script;
+	const auto respond = [&](const std::string &rows) {
+		script.response = MakeSoapResponse("<DATA_DS><DS_COLS><ROW><C>{\"C\":null,\"N\":null}</C></ROW></DS_COLS><DS_ROWS>" + rows +
+		                                   "</DS_ROWS></DATA_DS>");
+	};
+	auto installed = InstallFake(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	for (const std::string options : {", fetch_size := 0", ", fetch_size := 0, all_varchar := true"}) {
+		const auto query = "SELECT count(C), count(*) FILTER (C = ''), count(N) FROM oracle_fusion_query('SELECT 1 FROM T'" + options + ")";
+		respond("<ROW><J>{\"C\":\"\"}</J></ROW><ROW><J>{\"N\":null}</J></ROW><ROW><J>{\"C\":\"5\",\"N\":1}</J></ROW>");
+		auto result = RunQuery(connection, query);
+		CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 2);
+		CHECK(result->GetValue(1, 0).GetValue<int64_t>() == 1);
+		CHECK(result->GetValue(2, 0).GetValue<int64_t>() == 1);
+	}
+	// The old model writes a NULL as an empty element, so there it stays one.
+	script.response = MakeSoapResponse(
+	    MakeReportXML("&lt;ROWSET&gt;&lt;ROW&gt;&lt;C/&gt;&lt;D&gt;1&lt;/D&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+	auto old = RunQuery(connection, "SELECT count(C) FROM oracle_fusion_query('SELECT 1 FROM T', fetch_size := 0)");
+	CHECK(old->GetValue(0, 0).GetValue<int64_t>() == 0);
+
+	// An attached catalog too: the column's rows come from the same reader.
+	ResetCache();
+	Script attached;
+	attached.response = MakeSoapResponse("<DATA_DS><DS_COLS><ROW><C>{\"NAME\":null,\"JE_HEADER_ID\":null}</C></ROW></DS_COLS><DS_ROWS>"
+	                                     "<ROW><J>{\"NAME\":\"\",\"JE_HEADER_ID\":2}</J></ROW></DS_ROWS></DATA_DS>");
+	auto catalog = InstallCatalog(attached);
+	Attach(connection);
+	auto named = RunQuery(connection, "SELECT count(NAME) FROM fus.main.GL_JE_HEADERS");
+	CHECK(named->GetValue(0, 0).GetValue<int64_t>() == 1);
 }
 
 //! Every page of a scan shares what was decided about the report, and the next
@@ -3351,6 +3468,9 @@ const TestCase TESTS[] = {
     {"secured views rewrite is applied", TestSecuredViewsRewriteIsApplied},
     {"secured views is off by default", TestSecuredViewsIsOffByDefault},
     {"attach options reach the scan", TestAttachOptionsReachTheScan},
+    {"equal pages are not a repeated page", TestEqualPagesAreNotARepeatedPage},
+    {"attached view may repeat rows", TestAttachedViewMayRepeatRows},
+    {"empty clob is not null", TestEmptyClobIsNotNull},
     {"scans keep their own session", TestScansKeepTheirOwnSession},
     {"attach reads the secured view", TestAttachReadsTheSecuredView},
     {"attach costs no requests", TestAttachCostsNoRequests},

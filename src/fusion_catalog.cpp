@@ -318,6 +318,7 @@ struct FusionCatalogScanState : public GlobalTableFunctionState {
 	idx_t rows_emitted = 0;
 	bool more_pages = false;
 	bool paginate = false;
+	bool offset_honoured = false;
 
 	idx_t MaxThreads() const override {
 		return 1;
@@ -583,8 +584,13 @@ void FusionCatalogScan(ClientContext &context, TableFunctionInput &data, DataChu
 		}
 		auto fetched = FetchCatalogPage(bind_data, state, context, state.rows_emitted);
 		// A report that ignores the row-limiting clause would hand back the same
-		// rows for ever now that only an empty page ends a scan.
-		if (!state.page.rows.empty() && !fetched.rows.empty() && state.page.rows.front() == fetched.rows.front()) {
+		// rows for ever now that only an empty page ends a scan. Rows of a view can
+		// be equal all the same, so it is asked for rows past any end, once.
+		const bool repeated = !fetched.rows.empty() && state.page.rows == fetched.rows && !state.offset_honoured;
+		if (repeated && state.mode == FusionCatalogScanState::PagingMode::OFFSET) {
+			state.offset_honoured = FetchCatalogPage(bind_data, state, context, ofquack::OFFSET_PAST_ANY_END).rows.empty();
+		}
+		if (repeated && !state.offset_honoured) {
 			throw IOException("Oracle Fusion returned the same rows again for OFFSET %llu of %s, so the statement is "
 			                  "not being paged and reading it would never end",
 			                  static_cast<uint64_t>(state.rows_emitted), bind_data.object_name);
@@ -615,8 +621,8 @@ void FusionCatalogScan(ClientContext &context, TableFunctionInput &data, DataChu
 		for (idx_t row_index = 0; row_index < to_emit; row_index++) {
 			const auto &row = state.page.rows[state.offset_in_page + row_index];
 			const auto entry = row.find(column_name);
-			// Absent or empty is NULL, text included: Oracle stores '' as NULL.
-			if (entry == row.end() || entry->second.empty()) {
+			// Absent is NULL, and empty too unless it can only be an empty CLOB.
+			if (entry == row.end() || (entry->second.empty() && !state.page.empty_is_text)) {
 				validity.SetInvalid(row_index);
 				continue;
 			}

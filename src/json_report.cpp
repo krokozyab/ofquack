@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -87,9 +88,9 @@ public:
 			at++;
 		}
 	}
-	using Object = std::vector<std::pair<std::string, std::string>>;
+	using Object = std::vector<std::pair<std::string, std::optional<std::string>>>;
 
-	//! One JSON object as column and text, NULLs included as empty text.
+	//! One JSON object as column and text, a NULL as no text.
 	Object ReadObject() {
 		Object object;
 		Expect("{");
@@ -117,7 +118,7 @@ public:
 	}
 
 private:
-	std::string ReadValue() {
+	std::optional<std::string> ReadValue() {
 		switch (Peek()) {
 		case '"':
 			return ReadString();
@@ -126,7 +127,7 @@ private:
 			return ReadNested();
 		case 'n':
 			Expect("null");
-			return {};
+			return std::nullopt;
 		case 't':
 			Expect("true");
 			return "true";
@@ -299,6 +300,7 @@ bool IsJsonReport(const std::string &payload) {
 
 ParsedReport ParseJsonReport(const std::string &payload) {
 	ParsedReport report;
+	report.empty_is_text = true;
 	Cursor cursor(payload, AfterRootTag(payload));
 	try {
 		if (EnterDataSet(cursor, "DS_COLS")) {
@@ -317,7 +319,10 @@ ParsedReport ParseJsonReport(const std::string &payload) {
 				ReportRow row;
 				for (auto &value : ReadElement(cursor, "J")) {
 					AddColumn(report, value.first);
-					if (!row.emplace(value.first, std::move(value.second)).second) {
+					if (!value.second) {
+						continue;
+					}
+					if (!row.emplace(value.first, std::move(*value.second)).second) {
 						ThrowDuplicateColumn(value.first);
 					}
 				}

@@ -53,24 +53,6 @@ struct FusionQueryBindData : public TableFunctionData {
 	std::shared_ptr<ofquack::ScanSession> session = std::make_shared<ofquack::ScanSession>();
 };
 
-//! Guards against a report that ignores the row-limiting clause.
-//!
-//! Ending a scan on an empty page rather than a short one means the only thing
-//! that stops it is the server eventually running out of rows. A report that
-//! hands back the same rows whatever OFFSET it is given would never do that, so
-//! the scan would emit the first page for ever. Comparing the first row of each
-//! new page with the first row of the one before is enough to catch it, and
-//! costs one map comparison per request.
-void RefuseARepeatedPage(const ofquack::ParsedReport &previous, const ofquack::ParsedReport &fetched, idx_t offset) {
-	if (previous.rows.empty() || fetched.rows.empty() || previous.rows.front() != fetched.rows.front()) {
-		return;
-	}
-	throw IOException("Oracle Fusion returned the same rows again for OFFSET %llu, so the statement is not being "
-	                  "paged and reading it would never end.\nThis usually means the report rewrote or ignored the "
-	                  "row-limiting clause; run with fetch_size := 0 to fetch the result in one request.",
-	                  static_cast<uint64_t>(offset));
-}
-
 struct FusionQueryGlobalState : public GlobalTableFunctionState {
 	ofquack::ParsedReport page;
 	//! The statement pages are cut from. Starts as the bind's choice and is
@@ -81,6 +63,8 @@ struct FusionQueryGlobalState : public GlobalTableFunctionState {
 	//! Rows already handed to DuckDB, which is also the OFFSET of the next page.
 	idx_t rows_emitted = 0;
 	bool more_pages = false;
+	//! Whether OFFSET was seen to be honoured; see RefuseIgnoredOffset.
+	bool offset_honoured = false;
 
 	idx_t MaxThreads() const override {
 		// One BI Publisher session at a time: they are expensive and the server
@@ -135,6 +119,25 @@ ofquack::ParsedReport FetchPageOf(const FusionQueryBindData &bind_data,
 	const auto statement =
 	    bind_data.paginate ? ofquack::ApplyPagination(base_sql, offset, bind_data.options.fetch_size) : base_sql;
 	return ParseResponseOrThrow(ExecuteOrThrow(bind_data, statement, context), statement);
+}
+
+//! Guards against a report that ignores the row-limiting clause, which would hand
+//! back its first page for ever, since only an empty page ends a scan. Two pages
+//! can be equal all the same -- a column of one value is -- so when they are, rows
+//! are asked for past any end there could be, once per scan.
+void RefuseIgnoredOffset(const FusionQueryBindData &bind_data, FusionQueryGlobalState &state, const string &base_sql,
+                         ClientContext &context, const ofquack::ParsedReport &fetched, idx_t offset) {
+	if (state.offset_honoured || fetched.rows.empty() || state.page.rows != fetched.rows) {
+		return;
+	}
+	if (FetchPageOf(bind_data, base_sql, context, ofquack::OFFSET_PAST_ANY_END).rows.empty()) {
+		state.offset_honoured = true;
+		return;
+	}
+	throw IOException("Oracle Fusion returned the same rows again for OFFSET %llu, so the statement is not being "
+	                  "paged and reading it would never end.\nThis usually means the report rewrote or ignored the "
+	                  "row-limiting clause; run with fetch_size := 0 to fetch the result in one request.",
+	                  static_cast<uint64_t>(offset));
 }
 
 //! True when Oracle refused a statement because of what it was asked to order
@@ -295,7 +298,10 @@ void InferColumnTypes(const ofquack::ParsedReport &page, const vector<string> &c
 				samples.push_back(entry->second);
 			}
 		}
-		column_types.push_back(ToLogicalType(ofquack::InferColumnType(samples)));
+		// An empty CLOB is a value, and only text holds it.
+		const bool has_empty_text =
+		    page.empty_is_text && std::find(samples.begin(), samples.end(), std::string()) != samples.end();
+		column_types.push_back(has_empty_text ? LogicalType::VARCHAR : ToLogicalType(ofquack::InferColumnType(samples)));
 	}
 }
 
@@ -421,7 +427,7 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 			state->more_pages = false;
 			return std::move(state);
 		}
-		RefuseARepeatedPage(state->page, probe, state->page.rows.size());
+		RefuseIgnoredOffset(bind_data, *state, bind_data.sql, context, probe, state->page.rows.size());
 	}
 
 	if (bind_data.first_page_needs_reordering) {
@@ -446,7 +452,7 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 }
 
 //! Writes one column of the current page into the output vector.
-void EmitColumn(Vector &vector, const std::vector<ofquack::ReportRow> &rows, idx_t from, idx_t count,
+void EmitColumn(Vector &vector, const ofquack::ParsedReport &page, idx_t from, idx_t count,
                 const string &column_name, const LogicalType &type, CastErrorMode on_cast_error,
                 const string &source) {
 	auto &validity = FlatVector::ValidityMutable(vector);
@@ -454,14 +460,15 @@ void EmitColumn(Vector &vector, const std::vector<ofquack::ReportRow> &rows, idx
 	auto entries = as_varchar ? FlatVector::GetDataMutable<string_t>(vector) : nullptr;
 
 	for (idx_t row_index = 0; row_index < count; row_index++) {
-		const auto &row = rows[from + row_index];
+		const auto &row = page.rows[from + row_index];
 		const auto entry = row.find(column_name);
 		// dbms_xmlgen omits a NULL element, or writes it empty, depending on how
 		// the report asks it to handle NULLs. Either is SQL NULL, text included:
 		// Oracle stores the empty string as NULL, so an empty element has no
 		// other value it could be, and reading it as '' made `IS NULL` false
-		// for every NULL of an all_varchar result.
-		if (entry == row.end() || entry->second.empty()) {
+		// for every NULL of an all_varchar result. The JSON model leaves a NULL out,
+		// and an empty value there is an empty CLOB.
+		if (entry == row.end() || (entry->second.empty() && !page.empty_is_text)) {
 			validity.SetInvalid(row_index);
 			continue;
 		}
@@ -501,7 +508,7 @@ void FusionQueryScan(ClientContext &context, TableFunctionInput &data, DataChunk
 			return;
 		}
 		auto fetched = FetchPageOf(bind_data, state.paged_sql, context, state.rows_emitted);
-		RefuseARepeatedPage(state.page, fetched, state.rows_emitted);
+		RefuseIgnoredOffset(bind_data, state, state.paged_sql, context, fetched, state.rows_emitted);
 		state.page = std::move(fetched);
 		state.offset_in_page = 0;
 		// Only an empty page ends the scan; see FusionQueryInitGlobal.
@@ -512,7 +519,7 @@ void FusionQueryScan(ClientContext &context, TableFunctionInput &data, DataChunk
 	    MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.page.rows.size() - state.offset_in_page);
 	output.SetChildCardinality(to_emit);
 	for (idx_t column_index = 0; column_index < bind_data.columns.size(); column_index++) {
-		EmitColumn(output.data[column_index], state.page.rows, state.offset_in_page, to_emit,
+		EmitColumn(output.data[column_index], state.page, state.offset_in_page, to_emit,
 		           bind_data.columns[column_index], bind_data.column_types[column_index],
 		           bind_data.options.on_cast_error, bind_data.sql);
 	}

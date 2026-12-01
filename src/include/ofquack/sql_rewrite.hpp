@@ -24,6 +24,9 @@ enum class PaginationVerdict {
 //! Decides whether `sql` can be paged. Expects normalised SQL.
 PaginationVerdict ClassifyForPagination(const std::string &normalized_sql, uint64_t fetch_size);
 
+//! An OFFSET no result reaches.
+constexpr uint64_t OFFSET_PAST_ANY_END = 1000000000000000;
+
 //! Appends the Oracle 12c row-limiting clause. Only valid when
 //! ClassifyForPagination returned YES.
 //!

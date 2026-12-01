@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
 
 namespace ofquack {
 
@@ -86,6 +87,47 @@ struct Scope {
 	bool expects_table = false;
 };
 
+//! The last token of what stands between a table and its alias: AS OF SCN 100,
+//! PARTITION (p), SAMPLE (1), or several. Includes the alias when there is one.
+size_t LastOfModifier(const std::vector<SqlToken> &tokens, size_t from,
+                      const std::function<bool(const std::string &)> &stops) {
+	size_t depth = 0;
+	auto last = from;
+	for (size_t i = from; i < tokens.size(); i++) {
+		const auto &text = tokens[i].text;
+		if (text == "(") {
+			depth++;
+		} else if (text == ")") {
+			if (depth == 0) {
+				break;
+			}
+			depth--;
+		} else if (depth == 0 && (text == "," || text == ";")) {
+			break;
+		} else if (depth == 0 && tokens[i].kind == SqlToken::Kind::WORD && Upper(text) != "FOR" &&
+		           stops(Upper(text))) {
+			break;
+		}
+		last = i;
+	}
+	return last;
+}
+
+//! Whether that ends in an alias: a name straight after a complete operand.
+bool EndsInAlias(const std::vector<SqlToken> &tokens, size_t last) {
+	const auto &name = tokens[last];
+	if (name.kind == SqlToken::Kind::OTHER || last == 0 || std::isdigit(static_cast<unsigned char>(name.text[0]))) {
+		return false;
+	}
+	const auto &before = tokens[last - 1];
+	if (before.kind == SqlToken::Kind::OTHER) {
+		// INTERVAL '1' DAY ends in a word that is no name.
+		return before.text == ")" || (before.text.back() == '\'' &&
+		                              !IsOneOf(Upper(name.text), {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"}));
+	}
+	return !IsOneOf(Upper(before.text), {"OF", "SCN", "TIMESTAMP", "AND", "BETWEEN", "TO", "FOR", "PERIOD", "INTERVAL"});
+}
+
 } // namespace
 
 // Only a table in a FROM is replaced, and keeps its name as an alias, so every
@@ -105,13 +147,13 @@ std::string ApplySecuredViews(const std::string &sql) {
 
 	const auto tokens = Tokenize(sql);
 	const auto text_at = [&](size_t i) { return i < tokens.size() ? tokens[i].text : std::string(); };
-	std::string rewritten;
-	size_t copied = 0;
-	const auto replace = [&](const SqlToken &token, const std::string &with) {
-		rewritten.append(sql, copied, token.begin - copied);
-		rewritten += with;
-		copied = token.begin + token.text.size();
+	//! Text to put in place of sql[begin, end).
+	struct Edit {
+		size_t begin;
+		size_t end;
+		std::string text;
 	};
+	std::vector<Edit> edits;
 
 	for (size_t i = 0; i < tokens.size(); i++) {
 		RefuseQueryName(tokens, i);
@@ -177,7 +219,27 @@ std::string ApplySecuredViews(const std::string &sql) {
 		if (!has_alias && text_at(i + 1) != "@") {
 			name += " " + token.text;
 		}
-		replace(token, name);
+		edits.push_back(Edit {token.begin, token.begin + token.text.size(), name});
+		if (IsOneOf(next_word, {"AS", "VERSIONS", "PARTITION", "SUBPARTITION", "SAMPLE"})) {
+			// An alias goes after all of that, unless the caller put one there.
+			const auto last = LastOfModifier(tokens, i + 1, [&](const std::string &stop) {
+				return IsOneOf(stop, ENDS_FROM) || IsOneOf(stop, NOT_ALIAS) ||
+				       IsOneOf(stop, {"PIVOT", "UNPIVOT", "MATCH_RECOGNIZE"});
+			});
+			if (!EndsInAlias(tokens, last)) {
+				const auto end = tokens[last].begin + tokens[last].text.size();
+				edits.push_back(Edit {end, end, " " + token.text});
+			}
+		}
+	}
+	// A subquery in a modifier is edited before what follows the modifier.
+	std::stable_sort(edits.begin(), edits.end(), [](const Edit &a, const Edit &b) { return a.begin < b.begin; });
+	std::string rewritten;
+	size_t copied = 0;
+	for (const auto &edit : edits) {
+		rewritten.append(sql, copied, edit.begin - copied);
+		rewritten += edit.text;
+		copied = edit.end;
 	}
 	return rewritten.append(sql, copied, std::string::npos);
 }

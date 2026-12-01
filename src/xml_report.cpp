@@ -481,6 +481,16 @@ std::string ExtractReportXML(const std::string &soap_xml) {
 	return base64_decode(std::string(report_bytes->GetText()));
 }
 
+std::optional<std::string> SoapElementText(const std::string &soap_xml, const std::string &local_name) {
+	tx2::XMLDocument doc;
+	if (doc.Parse(soap_xml.c_str()) != tx2::XML_SUCCESS) {
+		return std::nullopt;
+	}
+	const auto element = FindDescendant(doc, local_name);
+	const char *text = element ? element->GetText() : nullptr;
+	return text ? std::optional<std::string>(text) : std::nullopt;
+}
+
 void ThrowDuplicateColumn(const std::string &name) {
 	throw QueryRejectedError("The result has two columns named " + name + "; give them aliases");
 }

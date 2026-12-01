@@ -3,6 +3,7 @@
 #include "base64.h"
 #include "ofquack/errors.hpp"
 #include "ofquack/soap_envelope.hpp"
+#include "ofquack/xml_report.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -63,14 +64,14 @@ std::string BuildReportExists(const std::string &report_path) {
 }
 
 std::optional<bool> ReportExistsAnswer(const std::string &response) {
-	static const std::string TAG = "isReportExistReturn>";
-	const auto found = response.find(TAG);
-	const auto value =
-	    found == std::string::npos ? found : response.find_first_not_of(" \t\r\n", found + TAG.size());
-	if (value != std::string::npos && response.compare(value, 4, "true") == 0) {
+	auto answer = SoapElementText(response, "isReportExistReturn").value_or("");
+	answer.erase(0, std::min(answer.find_first_not_of(" \t\r\n"), answer.size()));
+	answer.erase(answer.find_last_not_of(" \t\r\n") + 1);
+	// xsd:boolean has two spellings of each.
+	if (answer == "true" || answer == "1") {
 		return true;
 	}
-	if (value != std::string::npos && response.compare(value, 5, "false") == 0) {
+	if (answer == "false" || answer == "0") {
 		return false;
 	}
 	return std::nullopt;

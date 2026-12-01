@@ -1599,7 +1599,11 @@ void TestJsonReportReadsRawClobRows() {
 	CHECK(report.rows[0].at("N") == "-.25");
 	CHECK(report.rows[1].at("S") == "{\"k\":[1,\"}\"]}");
 	CHECK(report.rows[1].at("N") == "1000");
-	CHECK(report.rows[2].at("S").empty());
+	CHECK(report.rows[2].count("S") == 0);
+	// An empty CLOB is a value; a NULL is not there.
+	const auto clob = ParseRows(MakeJsonReport("{\"C\":null}", {"{\"C\":\"\"}"}));
+	CHECK(clob.empty_is_text && clob.rows[0].count("C") == 1 && clob.rows[0].at("C").empty());
+	CHECK(!ParseRows(MakeReportXML("&lt;ROWSET&gt;&lt;ROW&gt;&lt;C/&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;")).empty_is_text);
 }
 
 //! Wherever the response is cut, the rows that arrived whole are kept and the
@@ -1700,6 +1704,11 @@ void TestReportCallCarriesChunksAndMode() {
 	CHECK(ofquack::ReportExistsAnswer("<ns2:isReportExistReturn>false</ns2:isReportExistReturn>") == false);
 	CHECK(!ofquack::ReportExistsAnswer("<env:Fault><env:Reason/></env:Fault>").has_value());
 	CHECK(!ofquack::ReportExistsAnswer("<isReportExistReturn>").has_value());
+	CHECK(!ofquack::ReportExistsAnswer("<isReportExistReturn>maybe</isReportExistReturn>").has_value());
+	CHECK(ofquack::ReportExistsAnswer("<e:B xmlns:e='e'><p:isReportExistReturn xmlns:p=\"urn:test\" a='b'>\n true \n"
+	                                  "</p:isReportExistReturn></e:B>") == true);
+	CHECK(ofquack::ReportExistsAnswer("<isReportExistReturn>1</isReportExistReturn>") == true);
+	CHECK(ofquack::ReportExistsAnswer("<isReportExistReturn>0</isReportExistReturn>") == false);
 }
 
 void TestJsonReportFallbacks() {
@@ -1901,6 +1910,21 @@ void TestSecuredViewsReplaceTablesOnly() {
 	    // The alias of a table with a modifier comes after it.
 	    {"SELECT * FROM @ AS OF SCN 100 m", "SELECT * FROM ! AS OF SCN 100 m"},
 	    {"SELECT * FROM @ SAMPLE (1) m, @", "SELECT * FROM ! SAMPLE (1) m, #"},
+	    {"SELECT @.x FROM @ AS OF SCN 100", "SELECT @.x FROM ! AS OF SCN 100 @"},
+	    {"SELECT @.x FROM @ AS OF SCN 100 WHERE @.x = 1", "SELECT @.x FROM ! AS OF SCN 100 @ WHERE @.x = 1"},
+	    {"SELECT @.x FROM @ AS OF SCN s, b", "SELECT @.x FROM ! AS OF SCN s @, b"},
+	    {"SELECT * FROM @ AS OF SCN s m", "SELECT * FROM ! AS OF SCN s m"},
+	    {"SELECT * FROM @ AS OF SCN f(1) \"m\" JOIN b ON 1 = 1", "SELECT * FROM ! AS OF SCN f(1) \"m\" JOIN b ON 1 = 1"},
+	    {"SELECT * FROM @ AS OF TIMESTAMP SYSTIMESTAMP - INTERVAL '1' DAY LEFT JOIN b ON 1 = 1",
+	     "SELECT * FROM ! AS OF TIMESTAMP SYSTIMESTAMP - INTERVAL '1' DAY @ LEFT JOIN b ON 1 = 1"},
+	    {"SELECT * FROM @ AS OF TIMESTAMP TO_TIMESTAMP('x') m", "SELECT * FROM ! AS OF TIMESTAMP TO_TIMESTAMP('x') m"},
+	    {"SELECT * FROM @ AS OF TIMESTAMP TIMESTAMP '2026-01-01' m", "SELECT * FROM ! AS OF TIMESTAMP TIMESTAMP '2026-01-01' m"},
+	    {"SELECT * FROM @ VERSIONS BETWEEN SCN MINVALUE AND MAXVALUE",
+	     "SELECT * FROM ! VERSIONS BETWEEN SCN MINVALUE AND MAXVALUE @"},
+	    {"SELECT * FROM (SELECT @.x FROM @ AS OF SCN 1) v", "SELECT * FROM (SELECT @.x FROM ! AS OF SCN 1 @) v"},
+	    {"SELECT * FROM @ AS OF SCN (SELECT MAX(s) FROM @)", "SELECT * FROM ! AS OF SCN (SELECT MAX(s) FROM #) @"},
+	    {"SELECT @.x FROM @ PARTITION FOR (1)", "SELECT @.x FROM ! PARTITION FOR (1) @"},
+	    {"SELECT @.x FROM @ SAMPLE (1) SEED (2)", "SELECT @.x FROM ! SAMPLE (1) SEED (2) @"},
 	    {"SELECT * FROM @ PIVOT (MAX(a) FOR b IN (1)) p", "SELECT * FROM ! PIVOT (MAX(a) FOR b IN (1)) p"},
 	    {"SELECT * FROM @ FOR UPDATE", "SELECT * FROM # FOR UPDATE"},
 	    // A FROM of a function names no table, but a query in it does.

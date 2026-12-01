@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -25,6 +26,9 @@ struct ParsedReport {
 	//! A caller that pages by the rows it received is unaffected. A caller that
 	//! asked for everything in one request has lost data and must say so.
 	bool truncated = false;
+	//! True when a NULL is left out of its row, so that an empty value is an empty
+	//! CLOB. dbms_xmlgen can write a NULL as an empty element.
+	bool empty_is_text = false;
 	//! Size of the block that was cut off, for the message that reports it.
 	size_t truncated_at_bytes = 0;
 };
@@ -36,6 +40,10 @@ struct ParsedReport {
 //! Fusion is not consistent about which prefix it uses for these elements.
 //! Throws if the response is not a report -- a SOAP fault included.
 std::string ExtractReportXML(const std::string &soap_xml);
+
+//! The text of the first element of this local name, or nothing: for a short
+//! SOAP answer that is not a report.
+std::optional<std::string> SoapElementText(const std::string &soap_xml, const std::string &local_name);
 
 //! Rows are keyed by name, so of two columns of one name only one would be left.
 [[noreturn]] void ThrowDuplicateColumn(const std::string &name);
