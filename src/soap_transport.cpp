@@ -261,7 +261,7 @@ private:
 		if (!config.json_report.empty()) {
 			return config.json_report;
 		}
-		const auto path = JsonReportNextTo(config.report_path);
+		auto path = JsonReportNextTo(config.report_path);
 		if (SameReport(path, config.report_path)) {
 			return path;
 		}

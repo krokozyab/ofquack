@@ -200,21 +200,33 @@ std::string CachePrincipal(const ofquack::FusionConfig &config) {
 }
 
 namespace {
-std::mutex sort_lock;
-std::set<std::string> sorts_binary;
-bool skip_sort_check = false;
+
+//! Which endpoint and person were found to compare text byte by byte.
+struct SortChecks {
+	std::mutex lock;
+	std::set<std::string> binary;
+	bool skip = false;
+};
+
+SortChecks &Checks() {
+	static SortChecks checks;
+	return checks;
+}
+
 } // namespace
 
 void SkipSortCheckForTesting(bool skip) {
-	std::lock_guard<std::mutex> guard(sort_lock);
-	skip_sort_check = skip;
-	sorts_binary.clear();
+	auto &checks = Checks();
+	std::lock_guard<std::mutex> guard(checks.lock);
+	checks.skip = skip;
+	checks.binary.clear();
 }
 
 void RequireBinarySort(const std::string &key, const std::function<ofquack::ParsedReport(const std::string &)> &run) {
+	auto &checks = Checks();
 	{
-		std::lock_guard<std::mutex> guard(sort_lock);
-		if (skip_sort_check || sorts_binary.count(key)) {
+		std::lock_guard<std::mutex> guard(checks.lock);
+		if (checks.skip || checks.binary.count(key)) {
 			return;
 		}
 	}
@@ -231,8 +243,8 @@ void RequireBinarySort(const std::string &key, const std::function<ofquack::Pars
 		}
 	}
 	if (answer.rows.size() == 2) {
-		std::lock_guard<std::mutex> guard(sort_lock);
-		sorts_binary.insert(key);
+		std::lock_guard<std::mutex> guard(checks.lock);
+		checks.binary.insert(key);
 	}
 }
 

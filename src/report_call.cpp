@@ -47,6 +47,7 @@ std::string BuildReportCall(ReportCall call, const std::string &sql, const std::
 	}
 	std::vector<std::pair<std::string, std::string>> parameters;
 	const auto chunks = JsonSqlChunks(sql);
+	parameters.reserve(chunks.size() + 1);
 	for (size_t i = 0; i < chunks.size(); i++) {
 		parameters.emplace_back("q" + std::to_string(i + 1), chunks[i]);
 	}

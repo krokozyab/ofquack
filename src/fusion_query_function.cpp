@@ -185,6 +185,7 @@ bool RefusedTheOrder(const std::exception &error) {
 std::vector<string> OrderTerms(const FusionQueryBindData &bind_data, const std::vector<string> &columns) {
 	const auto &all = bind_data.first_page.columns;
 	std::vector<string> terms;
+	terms.reserve(columns.size());
 	for (const auto &column : columns) {
 		terms.push_back(bind_data.first_page.empty_is_text
 		                    ? std::to_string(std::find(all.begin(), all.end(), column) - all.begin() + 1)

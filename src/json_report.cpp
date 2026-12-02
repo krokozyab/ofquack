@@ -357,16 +357,16 @@ std::string OracleNumberText(const std::string &token) {
 		at++;
 	}
 	std::string digits;
-	long point = -1;
+	int64_t point = -1;
 	for (; at < token.size() && (IsDigit(token[at]) || (token[at] == '.' && point < 0)); at++) {
 		if (token[at] == '.') {
-			point = static_cast<long>(digits.size());
+			point = static_cast<int64_t>(digits.size());
 		} else {
 			digits.push_back(token[at]);
 		}
 	}
 	if (point < 0) {
-		point = static_cast<long>(digits.size());
+		point = static_cast<int64_t>(digits.size());
 	}
 	if (digits.empty()) {
 		return token;
