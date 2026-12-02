@@ -365,7 +365,7 @@ Built binaries:
 - `./build/release/extension/fusion_scanner/fusion_scanner.duckdb_extension` — the loadable binary
 - `./build/release/test/unittest` — DuckDB's test runner
 
-Built against DuckDB **v2.0.0**; the 1.5 line is built from the `v1.5`
+Built against DuckDB **v2.0.1**; the 1.5 line is built from the `v1.5`
 branch against v1.5.5. A loadable extension refuses to load into any
 other version, so the `duckdb` submodule, the `extension-ci-tools` submodule
 and `duckdb_version` in the CI workflow have to move together.

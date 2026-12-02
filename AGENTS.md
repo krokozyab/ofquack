@@ -12,7 +12,8 @@ detour is the whole point of the extension.
 The Fusion side requires a pre-deployed OTBI report (`DM_ARB.xdm` / `RP_ARB.xdo`) that takes a
 `p_sql` parameter — see README.md. The extension cannot work against a stock Fusion instance.
 
-Target: **DuckDB v1.5.5**, extension-ci-tools **v1.5-variegata**. These two pins and the
+Target: **DuckDB v2.0.1** (commit `8d78114e`), extension-ci-tools **v2.0-cyanoptera**; the 1.5
+line lives on the `v1.5` branch. These two pins and the
 `duckdb_version` in the CI workflow must always move together — a loadable extension refuses to
 load into any other DuckDB version.
 

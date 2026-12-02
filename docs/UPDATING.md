@@ -5,7 +5,7 @@ stable between releases. A loadable extension also refuses to load into any
 DuckDB other than the one it was built against, so the version is not a detail
 that can drift.
 
-Currently: DuckDB **v2.0.0**, commit `d54cbbe3`, extension-ci-tools
+Currently: DuckDB **v2.0.1**, commit `8d78114e`, extension-ci-tools
 **v2.0-cyanoptera**. That pair is exactly what the community registry's
 `build.yml` builds `ref` against; the workflow names the commit as well as the
 tag, as the registry does. The 1.5 line lives on the `v1.5` branch (v1.5.5) and
