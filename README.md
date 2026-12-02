@@ -81,24 +81,30 @@ and runs it.
 > ofjdbc, the Fusion side is done — use the same path you have in your JDBC
 > URL as `REPORT_PATH` here, and go straight to [Install](#install).
 
-Otherwise, deploy it once. From
-[the `otbireport` folder of the ofjdbc repository](https://github.com/krokozyab/ofjdbc/tree/master/otbireport):
+Otherwise, deploy it once. Download the four files from
+[the `otbireport` folder of the ofjdbc repository](https://github.com/krokozyab/ofjdbc/tree/master/otbireport)
+and upload them to `/Shared Folders/Custom/Financials` in your Fusion instance
+(Catalog → **Upload**), the data models first:
 
-> Setup Fusion Reports: In your Fusion instance, un-archive
-> `DM_ARB.xdm.catalog` and `RP_ARB.xdo.catalog` (found in the `otbireport`
-> folder of this repository) into the `/Shared Folders/Custom/Financials`
-> folder. Note: You can use a different folder path, but you will need to
-> update the report path in the connection URL.
+1. [DM_ARB.xdmz](https://github.com/krokozyab/ofjdbc/raw/master/otbireport/DM_ARB.xdmz) and [DM_ARB2_V3.xdmz](https://github.com/krokozyab/ofjdbc/raw/master/otbireport/DM_ARB2_V3.xdmz) — the data models;
+2. [RP_ARB.xdoz](https://github.com/krokozyab/ofjdbc/raw/master/otbireport/RP_ARB.xdoz) and [RP_ARB2_V3.xdoz](https://github.com/krokozyab/ofjdbc/raw/master/otbireport/RP_ARB2_V3.xdoz) — the reports on them.
 
-Here, "the report path" is the `REPORT_PATH` on your secret — for the folder
-above, `/Custom/Financials/RP_ARB.xdo`.
+`REPORT_PATH` on your secret names the report; for this folder it is
+`/Custom/Financials/RP_ARB.xdo`. Keep the folder if you can: `RP_ARB2_V3.xdo`
+names its data model as `/Custom/Financials/DM_ARB2_V3.xdm`, so in another
+folder it still reads the model from `/Custom/Financials` until it is bound to
+its new neighbour in the BI Publisher report editor.
 
-The newer data model, `DM_ARB2_V3.xdmz` and `RP_ARB2_V3.xdoz` from the same folder, is faster, takes longer SQL and
-keeps the time of day of a `DATE`. Deployed into the same Fusion folder it is picked up by itself; see
-[the two data models](docs/REFERENCE.md#the-two-data-models).
+Uploading a changed data model over the old one does not take effect: BI
+Publisher caches a data model by its path.
 
-Deploying a data model needs BI Publisher privileges in Fusion; the account you
-then connect with needs **Access SOAP** and permission to run the report. If it
+`RP_ARB2_V3` is the JSON data model: faster on wide and large results, takes
+SQL longer than 32 KB, and keeps the time of day of a `DATE`. Uploaded next to
+`RP_ARB.xdo`, it is found and used by itself; `RP_ARB` still answers the few
+queries it cannot take. See [the two data models](docs/REFERENCE.md#the-two-data-models).
+
+Uploading needs write access to the BI Publisher catalog; the account you then
+connect with needs **Access SOAP** and permission to run the report. If it
 lacks either, the error says so by name.
 
 ---
