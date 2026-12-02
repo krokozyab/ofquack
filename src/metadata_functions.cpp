@@ -79,11 +79,12 @@ void ScanMaterialised(ClientContext &, TableFunctionInput &data, DataChunk &outp
 	state.offset += to_emit;
 }
 
-ofquack::RequestContext ContextFor(ClientContext &context) {
+ofquack::RequestContext ContextFor(ClientContext &context, const std::string &principal) {
 	ofquack::RequestContext request_context;
 	request_context.is_cancelled = [&context]() {
 		return context.IsInterrupted();
 	};
+	PinTo(request_context, principal);
 	return request_context;
 }
 
@@ -162,12 +163,13 @@ unique_ptr<FunctionData> TablesBind(ClientContext &context, TableFunctionBindInp
 	FusionScanOptions options;
 	auto config = ResolveFusionConfig(context, input.named_parameters, options);
 	RequireUsableCredentials(config);
-	const auto endpoint_key = EndpointKey(config, options.schema);
+	const auto principal = CachePrincipal(config);
+	const auto endpoint_key = EndpointKey(config, options.schema, principal);
 
 	auto &cache = MetadataCache::Get();
 	const bool refresh = WantsRefresh(input.named_parameters);
 	auto transport = ofquack::CreateTransport(config);
-	const auto request_context = ContextFor(context);
+	const auto request_context = ContextFor(context, principal);
 	auto tables = LoadTables(context, cache, endpoint_key, options.schema, *transport, request_context, TtlFor(input.named_parameters),
 	                         MetadataPageSize(context, input.named_parameters), refresh);
 
@@ -218,7 +220,8 @@ unique_ptr<FunctionData> ColumnsBind(ClientContext &context, TableFunctionBindIn
 	FusionScanOptions options;
 	auto config = ResolveFusionConfig(context, input.named_parameters, options);
 	RequireUsableCredentials(config);
-	const auto endpoint_key = EndpointKey(config, options.schema);
+	const auto principal = CachePrincipal(config);
+	const auto endpoint_key = EndpointKey(config, options.schema, principal);
 
 	auto &cache = MetadataCache::Get();
 	std::vector<ofquack::ColumnInfo> columns;
@@ -230,7 +233,7 @@ unique_ptr<FunctionData> ColumnsBind(ClientContext &context, TableFunctionBindIn
 		columns.clear();
 		if (refresh || !cache.TryGetColumns(endpoint_key, table_name, ttl, columns)) {
 			auto transport = ofquack::CreateTransport(config);
-			const auto request_context = ContextFor(context);
+			const auto request_context = ContextFor(context, principal);
 
 			columns = WithTranslatedErrors([&]() -> std::vector<ofquack::ColumnInfo> {
 				// Columns of a table are looked up by its FND id, which means the
@@ -343,7 +346,8 @@ unique_ptr<FunctionData> CacheWarmBind(ClientContext &context, TableFunctionBind
 	FusionScanOptions options;
 	auto config = ResolveFusionConfig(context, input.named_parameters, options);
 	RequireUsableCredentials(config);
-	const auto endpoint_key = EndpointKey(config, options.schema);
+	const auto principal = CachePrincipal(config);
+	const auto endpoint_key = EndpointKey(config, options.schema, principal);
 
 	const auto pattern_parameter = input.named_parameters.find("pattern");
 	if (pattern_parameter == input.named_parameters.end() || pattern_parameter->second.IsNull() ||
@@ -372,7 +376,7 @@ unique_ptr<FunctionData> CacheWarmBind(ClientContext &context, TableFunctionBind
 	auto warm_population = cache.PopulationMutex("warm:" + endpoint_key);
 	std::lock_guard<std::mutex> warm_guard(*warm_population);
 	auto transport = ofquack::CreateTransport(config);
-	const auto request_context = ContextFor(context);
+	const auto request_context = ContextFor(context, principal);
 
 	const auto ttl = TtlFor(input.named_parameters);
 	bool tables_stored = false;
@@ -577,7 +581,7 @@ unique_ptr<FunctionData> CacheStatusBind(ClientContext &context, TableFunctionBi
 		display_endpoint = config.endpoint;
 		principal = CachePrincipal(config);
 		if (!principal.empty()) {
-			endpoint_key = EndpointKey(config, options.schema);
+			endpoint_key = EndpointKey(config, options.schema, principal);
 		}
 	} catch (const std::exception &) {
 		endpoint_key.clear();
@@ -625,7 +629,7 @@ unique_ptr<FunctionData> CacheInvalidateBind(ClientContext &context, TableFuncti
                                              vector<LogicalType> &return_types, vector<Identifier> &names) {
 	FusionScanOptions options;
 	const auto config = ResolveFusionConfig(context, input.named_parameters, options);
-	const auto endpoint_key = EndpointKey(config, options.schema);
+	const auto endpoint_key = EndpointKey(config, options.schema, CachePrincipal(config));
 
 	std::string table_name;
 	const auto table_name_parameter = input.named_parameters.find("table_name");

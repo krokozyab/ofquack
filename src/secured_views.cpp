@@ -163,7 +163,8 @@ std::string ApplySecuredViews(const std::string &sql) {
 		// Nothing more, or what can only come after an alias.
 		const auto after = Upper(text_at(i + 1));
 		const bool is_alias = after.empty() || after == "," || after == ")" || after == ";" || after == "FOR" ||
-		                      IsOneOf(after, ENDS_FROM) || (!joins && (IsOneOf(after, JOINS) || IsOneOf(after, CLAUSES)));
+		                      IsOneOf(after, ENDS_FROM) || (!joins && (IsOneOf(after, JOINS) || IsOneOf(after, CLAUSES))) ||
+		                      (joins && (after == "ON" || after == "USING"));
 		return !is_alias;
 	};
 	//! Text to put in place of sql[begin, end).

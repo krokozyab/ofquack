@@ -74,13 +74,9 @@ struct FusionAttachedState {
 
 	//! What is known here is one person's; another may see other objects. Not
 	//! being signed in is left for the request to report.
-	bool SamePrincipal() {
-		const auto current = CachePrincipal(config);
-		return principal.empty() || current.empty() || current == principal;
-	}
-
 	void RequireSamePrincipal() {
-		if (!SamePrincipal()) {
+		const auto current = CachePrincipal(config);
+		if (!principal.empty() && !current.empty() && current != principal) {
 			throw BinderException("Another user has signed in to Oracle Fusion since this catalog was attached. "
 			                      "DETACH it and ATTACH it again");
 		}
@@ -93,9 +89,7 @@ struct FusionAttachedState {
 			return context.IsInterrupted();
 		};
 		// Checked again where the token is read, after any wait for the host.
-		if (StringUtil::StartsWith(principal, "bearer:")) {
-			request_context.subject = principal.substr(7);
-		}
+		PinTo(request_context, principal);
 		return request_context;
 	}
 
@@ -998,8 +992,9 @@ public:
 	//! dictionary was cached returned nothing and set created_all_entries, after
 	//! which the tree stayed empty however many tables were cached later.
 	void ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) override {
-		// Tables already looked up are listed without the generator.
-		if (!state->SamePrincipal()) {
+		// Not to anyone else, nor once nobody is signed in. Tables already looked
+		// up are listed without the generator, so it is here and not there.
+		if (!state->principal.empty() && CachePrincipal(state->config) != state->principal) {
 			return;
 		}
 		if (generator) {
@@ -1090,7 +1085,7 @@ unique_ptr<Catalog> FusionAttach(optional_ptr<StorageExtensionInfo>, ClientConte
 	state->config = ResolveFusionConfig(context, parameters, state->options);
 	RequireUsableCredentials(state->config);
 	state->principal = CachePrincipal(state->config);
-	state->endpoint_key = EndpointKey(state->config, state->options.schema);
+	state->endpoint_key = EndpointKey(state->config, state->options.schema, state->principal);
 	state->transport = ofquack::CreateTransport(state->config);
 
 	// DuckDB builds a local StorageManager for a DuckCatalog from info.path,

@@ -663,22 +663,25 @@ void TestOrderingRewrites() {
 
 	// Wrapped rather than appended to: appending would attach the clause to the
 	// last branch of a UNION rather than to the result as a whole.
-	CHECK(WrapWithOrderBy("SELECT a FROM t UNION ALL SELECT a FROM u", {"A"}) ==
-	      "SELECT * FROM (SELECT a FROM t UNION ALL SELECT a FROM u) ORDER BY \"A\"");
-	CHECK(WrapWithOrderBy("SELECT a, b, c FROM t;", {"A", "B", "C"}) ==
-	      "SELECT * FROM (SELECT a, b, c FROM t) ORDER BY \"A\", \"B\", \"C\"");
+	CHECK(WrapWithOrderBy("SELECT a FROM t UNION ALL SELECT a FROM u", {"1"}) ==
+	      "SELECT * FROM (SELECT a FROM t UNION ALL SELECT a FROM u) ORDER BY 1");
+	CHECK(WrapWithOrderBy("SELECT a, b, c FROM t;", {"\"A\"", "2"}) ==
+	      "SELECT * FROM (SELECT a, b, c FROM t) ORDER BY \"A\", 2");
 	// Named as Oracle names them, not as dbms_xmlgen escapes them for XML.
-	CHECK(WrapWithOrderBy("SELECT 1", {"COUNT_x0028__x002A__x0029_", "a_x0020_b", "Q\"_x00E9_"}) ==
-	      "SELECT * FROM (SELECT 1) ORDER BY \"COUNT(*)\", \"a b\", \"Q\"\"\xC3\xA9\"");
-	CHECK(WrapWithOrderBy("SELECT 1", {"A_x00", "B_x12345_", "C_xZZZZ_"}) ==
-	      "SELECT * FROM (SELECT 1) ORDER BY \"A_x00\", \"B_x12345_\", \"C_xZZZZ_\"");
+	using ofquack::QuotedXmlgenColumn;
+	CHECK(QuotedXmlgenColumn("COUNT_x0028__x002A__x0029_") == "\"COUNT(*)\"");
+	CHECK(QuotedXmlgenColumn("a_x0020_b") == "\"a b\"");
+	CHECK(QuotedXmlgenColumn("Q\"_x00E9__x20AC_") == "\"Q\"\"\xC3\xA9\xE2\x82\xAC\"");
+	CHECK(QuotedXmlgenColumn("A_x00") == "\"A_x00\"");
+	CHECK(QuotedXmlgenColumn("B_x12345_") == "\"B_x12345_\"");
+	CHECK(QuotedXmlgenColumn("C_xZZZZ_") == "\"C_xZZZZ_\"");
 }
 
 //! The probe that asks whether Oracle will order by a set of columns must
 //! not make it do any work: one row, taken before the ORDER BY applies.
 void TestOrderProbe() {
-	CHECK(ofquack::OrderProbe("SELECT a, doc, b FROM t", {"A", "B"}) ==
-	      "SELECT * FROM (SELECT * FROM (SELECT a, doc, b FROM t) WHERE ROWNUM <= 1) ORDER BY \"A\", \"B\"");
+	CHECK(ofquack::OrderProbe("SELECT a, doc, b FROM t", {"1", "3"}) ==
+	      "SELECT * FROM (SELECT * FROM (SELECT a, doc, b FROM t) WHERE ROWNUM <= 1) ORDER BY 1, 3");
 }
 
 //! A seek writes the last row's key back into the next statement. The report
@@ -1952,7 +1955,8 @@ void TestSecuredViewsReplaceTablesOnly() {
 	    {"SELECT * FROM @ left, b", "SELECT * FROM ! left, b"},
 	    {"SELECT * FROM @ model FOR UPDATE", "SELECT * FROM ! model FOR UPDATE"},
 	    {"SELECT * FROM @ left FOR UPDATE OF x", "SELECT * FROM ! left FOR UPDATE OF x"},
-	    {"SELECT * FROM @ FOR UPDATE", "SELECT * FROM # FOR UPDATE"},
+	    {"SELECT * FROM a JOIN @ left ON 1 = 1", "SELECT * FROM a JOIN ! left ON 1 = 1"},
+	    {"SELECT * FROM a JOIN @ cross USING (x)", "SELECT * FROM a JOIN ! cross USING (x)"},
 	    {"SELECT * FROM @ MODEL DIMENSION BY (a) MEASURES (b) RULES ()", "SELECT * FROM # MODEL DIMENSION BY (a) MEASURES (b) RULES ()"},
 	    {"SELECT * FROM @ OFFSET 5 ROWS", "SELECT * FROM # OFFSET 5 ROWS"},
 	    {"SELECT * FROM @ FETCH FIRST 5 ROWS ONLY", "SELECT * FROM # FETCH FIRST 5 ROWS ONLY"},

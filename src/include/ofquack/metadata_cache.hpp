@@ -117,10 +117,16 @@ private:
 
 //! Identifies one Fusion report and authenticated principal, so environments
 //! and users with different dictionary visibility do not share metadata.
-std::string EndpointKey(const ofquack::FusionConfig &config, const std::string &schema);
+//! `principal` is CachePrincipal's, read once by the caller: read again, it could
+//! name whoever signed in between the two reads.
+std::string EndpointKey(const ofquack::FusionConfig &config, const std::string &schema, const std::string &principal);
 
 //! The principal component of EndpointKey, or empty when a browser secret has
 //! no token whose subject can identify the cache owner.
 std::string CachePrincipal(const ofquack::FusionConfig &config);
+
+//! Holds a request to the person a CachePrincipal names, where a token says who:
+//! the transport will not send it with anyone else's.
+void PinTo(ofquack::RequestContext &request, const std::string &principal);
 
 } // namespace duckdb

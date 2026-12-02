@@ -10,6 +10,8 @@
 #include "ofquack/errors.hpp"
 #include "ofquack/fusion_connection.hpp"
 #include "ofquack/function_docs.hpp"
+#include "ofquack/metadata_cache.hpp"
+#include "ofquack/report_call.hpp"
 #include "ofquack/secured_views.hpp"
 #include "ofquack/sql_rewrite.hpp"
 #include "ofquack/sql_text.hpp"
@@ -18,6 +20,7 @@
 #include "ofquack/xml_report.hpp"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -51,10 +54,14 @@ struct FusionQueryBindData : public TableFunctionData {
 	//! duckdb's own, which does not accept a std::shared_ptr.
 	std::shared_ptr<ofquack::FusionTransport> transport;
 	std::shared_ptr<ofquack::ScanSession> session = std::make_shared<ofquack::ScanSession>();
+	//! Whom every page is asked as: read once, so one result is one person's.
+	string principal;
 };
 
 struct FusionQueryGlobalState : public GlobalTableFunctionState {
 	ofquack::ParsedReport page;
+	//! The columns of the order this scan added; empty when it added none.
+	std::vector<string> order_columns;
 	//! The statement pages are cut from. Starts as the bind's choice and is
 	//! replaced here if Oracle refuses that order, since bind data is shared
 	//! and read-only by the time a scan runs.
@@ -86,6 +93,7 @@ std::string ExecuteOrThrow(const FusionQueryBindData &bind_data, const std::stri
 	ofquack::RequestContext request_context;
 	request_context.is_cancelled = [&context]() { return context.IsInterrupted(); };
 	request_context.session = bind_data.session;
+	PinTo(request_context, bind_data.principal);
 
 	try {
 		return bind_data.transport->Execute(sql, request_context);
@@ -148,19 +156,35 @@ bool RefusedTheOrder(const std::exception &error) {
 	return message.find("ORA-00932") != std::string::npos || message.find("ORA-00997") != std::string::npos;
 }
 
-//! Whether Oracle will order the statement by these positions. One row, no
+//! How ORDER BY names these columns. The JSON model lists every column, so a
+//! position is exact and short. dbms_xmlgen leaves out a column that is NULL in
+//! every row, so there a position can point at another column, and only the
+//! name is sure.
+std::vector<string> OrderTerms(const FusionQueryBindData &bind_data, const std::vector<string> &columns) {
+	const auto &all = bind_data.first_page.columns;
+	std::vector<string> terms;
+	for (const auto &column : columns) {
+		terms.push_back(bind_data.first_page.empty_is_text
+		                    ? std::to_string(std::find(all.begin(), all.end(), column) - all.begin() + 1)
+		                    : ofquack::QuotedXmlgenColumn(column));
+	}
+	return terms;
+}
+
+//! Whether Oracle will order the statement by these terms, refusing with
+//! `code`, or with a LOB's or LONG's refusal when none is given. One row, no
 //! sort: the refusal is a compile-time one. Any other failure is the caller's
 //! problem and propagates.
 bool OracleRefusesToOrderBy(const FusionQueryBindData &bind_data, ClientContext &context,
-                            const std::vector<string> &columns) {
-	const auto probe = ofquack::OrderProbe(bind_data.sql, columns);
+                            const std::vector<string> &terms, const char *code = nullptr) {
+	const auto probe = ofquack::OrderProbe(bind_data.sql, terms);
 	try {
 		// Parsed as well as executed: a refusal can arrive as an HTTP error or
 		// as a fault inside a successful response, and both have to count.
 		ParseResponseOrThrow(ExecuteOrThrow(bind_data, probe, context), probe);
 		return false;
 	} catch (const IOException &error) {
-		if (RefusedTheOrder(error)) {
+		if (code ? string(error.what()).find(code) != string::npos : RefusedTheOrder(error)) {
 			return true;
 		}
 		throw;
@@ -182,16 +206,15 @@ void CollectUnsortable(const FusionQueryBindData &bind_data, ClientContext &cont
 	const auto middle = subset.begin() + static_cast<std::ptrdiff_t>(subset.size() / 2);
 	for (const auto &half :
 	     {std::vector<string>(subset.begin(), middle), std::vector<string>(middle, subset.end())}) {
-		if (OracleRefusesToOrderBy(bind_data, context, half)) {
+		if (OracleRefusesToOrderBy(bind_data, context, OrderTerms(bind_data, half))) {
 			CollectUnsortable(bind_data, context, half, unsortable);
 		}
 	}
 }
 
-//! Builds the ordered wrapper over the columns Oracle agrees to order by.
-//! Called only after it refused the order over every column, which is what a
-//! CLOB or LONG in the select list does.
-string WrapperWithoutUnsortableColumns(const FusionQueryBindData &bind_data, ClientContext &context) {
+//! The columns Oracle agrees to order by. Called only after it refused the order
+//! over every column, which is what a CLOB or LONG in the select list does.
+std::vector<string> SortableColumns(const FusionQueryBindData &bind_data, ClientContext &context) {
 	const auto &all = bind_data.first_page.columns;
 	// The whole set is already known to be refused; the search starts from
 	// its halves.
@@ -210,7 +233,41 @@ string WrapperWithoutUnsortableColumns(const FusionQueryBindData &bind_data, Cli
 		                  "stable_paging := false.\nSQL: %s",
 		                  bind_data.sql);
 	}
-	return ofquack::WrapWithOrderBy(bind_data.sql, sortable);
+	return sortable;
+}
+
+//! Rows that tie on every column of the order come back in any order, so a page
+//! boundary inside such a run can repeat one row and lose another. That matters
+//! only when a column is left out of the order -- a CLOB, or one dbms_xmlgen
+//! left out of the first page -- since rows equal in every column are
+//! interchangeable. It is the boundary that tells: the last row of a page and
+//! the first of the next are neighbours in the order.
+void RefuseTieAtBoundary(const FusionQueryGlobalState &state, const ofquack::ParsedReport &next) {
+	const auto &order = state.order_columns;
+	if (order.empty() || state.page.rows.empty() || next.rows.empty()) {
+		return;
+	}
+	const auto value = [](const ofquack::ParsedReport &page, const ofquack::ReportRow &row, const string &column) {
+		const auto entry = row.find(column);
+		return entry == row.end() || (entry->second.empty() && !page.empty_is_text) ? std::optional<string>()
+		                                                                             : entry->second;
+	};
+	for (const auto &column : order) {
+		if (value(state.page, state.page.rows.back(), column) != value(next, next.rows.front(), column)) {
+			return;
+		}
+	}
+	for (const auto *page : {&state.page, &next}) {
+		for (const auto &column : page->columns) {
+			if (std::find(order.begin(), order.end(), column) == order.end()) {
+				throw IOException("Rows on both sides of a page boundary are equal in every column Oracle can order "
+				                  "by, and differ in %s, which it cannot. Their order is not fixed, so the pages "
+				                  "could repeat one and lose another.\nGive the statement an ORDER BY over a unique "
+				                  "key, or fetch it in one request with fetch_size := 0.",
+				                  column);
+			}
+		}
+	}
 }
 
 LogicalType ToLogicalType(const ofquack::InferredColumn &inferred) {
@@ -317,6 +374,7 @@ unique_ptr<FunctionData> FusionQueryBind(ClientContext &context, TableFunctionBi
 	}
 	bind_data->config = ResolveFusionConfig(context, input.named_parameters, bind_data->options);
 	RequireUsableCredentials(bind_data->config);
+	bind_data->principal = CachePrincipal(bind_data->config);
 	if (bind_data->options.secured_views) {
 		// Applied before paging, so the rewritten name is what gets limited.
 		try {
@@ -388,7 +446,7 @@ unique_ptr<FunctionData> FusionQueryBind(ClientContext &context, TableFunctionBi
 	// Every column the statement has, which a declared schema need not name.
 	if (bind_data->paginate && bind_data->options.stable_paging && !bind_data->first_page.columns.empty() &&
 	    !ofquack::HasOrderBy(bind_data->sql)) {
-		bind_data->paged_sql = ofquack::WrapWithOrderBy(bind_data->sql, bind_data->first_page.columns);
+		bind_data->paged_sql = ofquack::WrapWithOrderBy(bind_data->sql, OrderTerms(*bind_data, bind_data->first_page.columns));
 		bind_data->first_page_needs_reordering = true;
 	}
 
@@ -434,6 +492,18 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 		// rather than sample it -- including the first, which was fetched
 		// before the ordering was known. Nothing has been emitted yet, so
 		// replacing it is free apart from the request.
+		state->order_columns = bind_data.first_page.columns;
+		const auto count = state->order_columns.size();
+		// Names can outgrow what the old report accepts. Positions are as good
+		// when no column was left out, which ORDER BY past the last one tells.
+		if (!bind_data.first_page.empty_is_text && state->paged_sql.size() + 64 > ofquack::XMLGEN_MAX_SQL_BYTES &&
+		    OracleRefusesToOrderBy(bind_data, context, {std::to_string(count + 1)}, "ORA-01785")) {
+			std::vector<string> positions;
+			for (idx_t i = 1; i <= count; i++) {
+				positions.push_back(std::to_string(i));
+			}
+			state->paged_sql = ofquack::WrapWithOrderBy(bind_data.sql, positions);
+		}
 		try {
 			state->page = FetchPageOf(bind_data, state->paged_sql, context, 0);
 		} catch (const IOException &error) {
@@ -442,7 +512,8 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 			}
 			// A CLOB or LONG among the columns: Oracle will not order by it.
 			// Find out which and order by the rest.
-			state->paged_sql = WrapperWithoutUnsortableColumns(bind_data, context);
+			state->order_columns = SortableColumns(bind_data, context);
+			state->paged_sql = ofquack::WrapWithOrderBy(bind_data.sql, OrderTerms(bind_data, state->order_columns));
 			state->page = FetchPageOf(bind_data, state->paged_sql, context, 0);
 		}
 	}
@@ -508,6 +579,7 @@ void FusionQueryScan(ClientContext &context, TableFunctionInput &data, DataChunk
 		}
 		auto fetched = FetchPageOf(bind_data, state.paged_sql, context, state.rows_emitted);
 		RefuseIgnoredOffset(bind_data, state, state.paged_sql, context, fetched, state.rows_emitted);
+		RefuseTieAtBoundary(state, fetched);
 		state.page = std::move(fetched);
 		state.offset_in_page = 0;
 		// Only an empty page ends the scan; see FusionQueryInitGlobal.

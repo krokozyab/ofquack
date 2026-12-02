@@ -195,11 +195,13 @@ std::string CachePrincipal(const ofquack::FusionConfig &config) {
 	return subject.empty() ? std::string() : "bearer:" + subject;
 }
 
-std::string EndpointKey(const ofquack::FusionConfig &config, const std::string &schema) {
-	auto principal = CachePrincipal(config);
-	if (principal.empty()) {
-		principal = "bearer:unknown";
+void PinTo(ofquack::RequestContext &request, const std::string &principal) {
+	if (principal.rfind("bearer:", 0) == 0) {
+		request.subject = principal.substr(7);
 	}
+}
+
+std::string EndpointKey(const ofquack::FusionConfig &config, const std::string &schema, const std::string &principal) {
 	const auto part = [](const std::string &value) {
 		return std::to_string(value.size()) + ":" + value;
 	};
@@ -207,7 +209,7 @@ std::string EndpointKey(const ofquack::FusionConfig &config, const std::string &
 	// secrets that differ only there describe different catalogues.
 	// So can two reports, over different data sources. Added only when set, which
 	// keeps what is cached under the keys of those that do not.
-	return part(config.endpoint) + part(config.report_path) + part(principal) + part(schema) +
+	return part(config.endpoint) + part(config.report_path) + part(principal.empty() ? "bearer:unknown" : principal) + part(schema) +
 	       (config.json_report.empty() ? std::string() : part(config.json_report));
 }
 

@@ -50,11 +50,13 @@ bool HasOrderBy(const std::string &normalized_sql);
 //! where a page boundary falls between them does not change the answer.
 std::string AppendOrderByPositions(const std::string &sql, const std::vector<uint64_t> &positions);
 
-//! Wraps a statement so an ORDER BY over these columns, as the report named
-//! them, applies to its whole output. By name, not position: the old model
-//! leaves out a column that is NULL in every row, so a position can point at
-//! another column. Some may be left out on purpose: a CLOB cannot be sorted by.
-std::string WrapWithOrderBy(const std::string &normalized_sql, const std::vector<std::string> &columns);
+//! Wraps a statement so an ORDER BY over these terms -- positions or quoted
+//! names -- applies to its whole output.
+std::string WrapWithOrderBy(const std::string &normalized_sql, const std::vector<std::string> &terms);
+
+//! A column as dbms_xmlgen named it, quoted for Oracle. What an XML name cannot
+//! hold arrives as _xHHHH_: COUNT(*) is COUNT_x0028__x002A__x0029_.
+std::string QuotedXmlgenColumn(const std::string &reported);
 
 //! A statement that asks Oracle whether it will order `sql` by these 1-based
 //! columns, without making it do any work: the inner ROWNUM keeps it to one
@@ -62,7 +64,7 @@ std::string WrapWithOrderBy(const std::string &normalized_sql, const std::vector
 //! raised at compile time regardless of data. There is no function in Oracle
 //! SQL that reports the type of a CLOB column (DUMP and VSIZE both reject
 //! it), so the refusal itself is the only probe there is.
-std::string OrderProbe(const std::string &normalized_sql, const std::vector<std::string> &columns);
+std::string OrderProbe(const std::string &normalized_sql, const std::vector<std::string> &terms);
 
 //! How a key value read back from the report is written into the next page's
 //! seek predicate. The report hands every value over as text; what the text

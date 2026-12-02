@@ -11,6 +11,7 @@
 #endif
 
 #include "ofquack/metadata_cache.hpp"
+#include "ofquack/report_call.hpp"
 #include "ofquack/metadata_fetch.hpp"
 #include "ofquack/metadata_queries.hpp"
 #include "ofquack/fusion_catalog.hpp"
@@ -225,8 +226,9 @@ public:
 		script.configs.push_back(std::move(config));
 	}
 
-	std::string Execute(const std::string &sql, const RequestContext &) override {
+	std::string Execute(const std::string &sql, const RequestContext &context) override {
 		script.executed_sql.push_back(sql);
+		script.subjects.push_back(context.subject);
 		if (AsksForALaterPage(sql)) {
 			return MakeSoapResponse(MakeReportXML("&lt;ROWSET/&gt;"));
 		}
@@ -1716,15 +1718,15 @@ void TestCacheIsKeyedByPrincipal() {
 	first.username = "alice";
 	FusionConfig second = first;
 	second.username = "bob";
-	CHECK(duckdb::EndpointKey(first, ofquack::metadata::DICTIONARY_SCHEMA) !=
-	      duckdb::EndpointKey(second, ofquack::metadata::DICTIONARY_SCHEMA));
+	CHECK(duckdb::EndpointKey(first, ofquack::metadata::DICTIONARY_SCHEMA, duckdb::CachePrincipal(first)) !=
+	      duckdb::EndpointKey(second, ofquack::metadata::DICTIONARY_SCHEMA, duckdb::CachePrincipal(second)));
 	// The schema decides which objects the dictionary queries can see, so the
 	// same instance under two owners is two catalogues, not one.
-	CHECK(duckdb::EndpointKey(first, "FUSION") != duckdb::EndpointKey(first, "CUSTOM"));
+	CHECK(duckdb::EndpointKey(first, "FUSION", duckdb::CachePrincipal(first)) != duckdb::EndpointKey(first, "CUSTOM", duckdb::CachePrincipal(first)));
 	// Two JSON reports can stand over different data sources.
 	auto other_report = first;
 	other_report.json_report = "/Custom/Other/RP_ARB2_V3.xdo";
-	CHECK(duckdb::EndpointKey(first, "FUSION") != duckdb::EndpointKey(other_report, "FUSION"));
+	CHECK(duckdb::EndpointKey(first, "FUSION", duckdb::CachePrincipal(first)) != duckdb::EndpointKey(other_report, "FUSION", duckdb::CachePrincipal(other_report)));
 }
 
 //! An empty report carries no column names at all, so a result that matched
@@ -2505,6 +2507,135 @@ void TestAbsentColumnDoesNotShiftTheOrder() {
 	CHECK(result->GetValue(1, 0).GetValue<int64_t>() == 4);
 }
 
+//! A CLOB cannot be ordered by, and rows equal in everything else come back in
+//! any order: a page boundary among them could lose one. That is refused.
+void TestTieOnTheSortableColumnsIsRefused() {
+	struct TieTransport : FusionTransport {
+		std::string Execute(const std::string &sql, const RequestContext &) override {
+			if (sql.find("ORDER BY") != std::string::npos && sql.find("\"TEXT\"", sql.find("ORDER BY")) != std::string::npos) {
+				throw ofquack::QueryRejectedError("ORA-00932: inconsistent datatypes");
+			}
+			const auto at = sql.find(" OFFSET ");
+			const auto offset = at == std::string::npos ? 0.0 : std::stod(sql.substr(at + 8));
+			std::string body;
+			for (int i = static_cast<int>(std::min(offset, 4.0)); i < 4 && i < offset + 2; i++) {
+				body += "&lt;ROW&gt;&lt;STATUS&gt;x&lt;/STATUS&gt;" +
+				        (sql.find("TEXT") == std::string::npos
+				             ? std::string()
+				             : "&lt;TEXT&gt;" + std::string(1, static_cast<char>('a' + i)) + "&lt;/TEXT&gt;") +
+				        "&lt;/ROW&gt;";
+			}
+			return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + body + "&lt;/ROWSET&gt;"));
+		}
+	};
+	ScopedTransportFactory installed([](const FusionConfig &) { return std::make_shared<TieTransport>(); });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	auto result = connection.Query("SELECT * FROM oracle_fusion_query('SELECT STATUS, TEXT FROM T', fetch_size := 2)");
+	CHECK(result->HasError() && result->GetError().find("differ in TEXT") != std::string::npos);
+	// Rows equal in every column are interchangeable, and read as they are.
+	CHECK(RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT STATUS FROM T', fetch_size := 2)")->RowCount() == 4);
+}
+
+//! The JSON model lists every column and names them as Oracle does, so its
+//! order is by position: short, and nothing to decode.
+void TestJsonModelOrdersByPosition() {
+	struct JsonPages : FusionTransport {
+		std::vector<std::string> executed;
+		std::string Execute(const std::string &sql, const RequestContext &) override {
+			executed.push_back(sql);
+			const auto at = sql.find(" OFFSET ");
+			const auto offset = at == std::string::npos ? 0ULL : std::stoull(sql.substr(at + 8));
+			std::string rows;
+			for (auto i = offset; i < 4 && i < offset + 2; i++) {
+				rows += "<ROW><J>{\"RATE_x0020_NET\":" + std::to_string(i) + "}</J></ROW>";
+			}
+			return MakeSoapResponse("<DATA_DS><DS_COLS><ROW><C>{\"RATE_x0020_NET\":null}</C></ROW></DS_COLS><DS_ROWS>" +
+			                        rows + "</DS_ROWS></DATA_DS>");
+		}
+	};
+	auto transport = std::make_shared<JsonPages>();
+	ScopedTransportFactory installed([transport](const FusionConfig &) { return transport; });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	auto result = RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT AMOUNT AS \"RATE_x0020_NET\" FROM T', "
+	                                   "fetch_size := 2)");
+	CHECK(result->RowCount() == 4);
+	CHECK(transport->executed.back().find(") ORDER BY 1 OFFSET ") != std::string::npos);
+}
+
+//! Names can make the statement longer than the old report accepts. Positions
+//! do as well once Oracle confirms no column was left out of the first page.
+void TestWideStatementIsOrderedByPosition() {
+	struct WideTransport : FusionTransport {
+		std::vector<std::string> executed;
+		bool column_left_out = false;
+		std::string Execute(const std::string &sql, const RequestContext &) override {
+			executed.push_back(sql);
+			if (sql.size() > ofquack::XMLGEN_MAX_SQL_BYTES) {
+				throw ofquack::QueryRejectedError("too long");
+			}
+			if (!column_left_out && sql.find("ORDER BY 301") != std::string::npos) {
+				throw ofquack::QueryRejectedError("ORA-01785: ORDER BY item must be the number of a SELECT-list expression");
+			}
+			const auto at = sql.find(" OFFSET ");
+			const auto offset = at == std::string::npos ? 0ULL : std::stoull(sql.substr(at + 8));
+			std::string body;
+			for (auto i = offset; i < 3 && i < offset + 2; i++) {
+				body += "&lt;ROW&gt;";
+				for (int c = 0; c < 300; c++) {
+					const auto name = "C" + std::to_string(c) + std::string(110, 'X');
+					body += "&lt;" + name + "&gt;" + std::to_string(i) + "&lt;/" + name + "&gt;";
+				}
+				body += "&lt;/ROW&gt;";
+			}
+			return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + body + "&lt;/ROWSET&gt;"));
+		}
+	};
+	auto transport = std::make_shared<WideTransport>();
+	ScopedTransportFactory installed([transport](const FusionConfig &) { return transport; });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	auto result = RunQuery(connection, "SELECT count(*) FROM oracle_fusion_query('SELECT * FROM W', fetch_size := 2)");
+	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 3);
+	CHECK(transport->executed.back().find(" ORDER BY 1, 2, 3,") != std::string::npos);
+	// A column NULL on the whole first page makes positions wrong; names stay.
+	transport->column_left_out = true;
+	auto refused = connection.Query("SELECT count(*) FROM oracle_fusion_query('SELECT * FROM W', fetch_size := 2)");
+	CHECK(refused->HasError());
+}
+
+//! Every page of one result, and every dictionary read, is asked as the person
+//! signed in when it began.
+void TestOneResultIsOnePersons() {
+	const auto payload = std::string("{\"sub\":\"ann\"}");
+	auto &tokens = ofquack::TokenCache::Get();
+	tokens.Clear();
+	tokens.Store("sso.example.com",
+	             "x." + base64_encode(reinterpret_cast<const unsigned char *>(payload.c_str()), payload.size()) + ".y", "",
+	             3600);
+	Script script;
+	script.response = MakeSoapResponse(MakeReportXML(TWO_ROWS));
+	auto installed = InstallFake(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateBrowserSecret(connection, "sso");
+	RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT NAME, CODE FROM T', secret := 'sso')");
+	CHECK(!script.subjects.empty());
+	for (const auto &subject : script.subjects) {
+		CHECK(subject == "ann");
+	}
+	ResetCache();
+	Script dictionary;
+	auto catalog = InstallCatalog(dictionary);
+	RunQuery(connection, "SELECT count(*) FROM oracle_fusion_tables(secret := 'sso')");
+	CHECK(!dictionary.subjects.empty() && dictionary.subjects.back() == "ann");
+	tokens.Clear();
+}
+
 //! The wait for the host comes between the catalog's check and the request, and
 //! someone else can sign in during it; the request itself is checked too.
 void TestRequestIsSentAsWhoAttached() {
@@ -2613,7 +2744,9 @@ void TestAttachBelongsToWhoAttachedIt() {
 	CHECK(duckdb::CachePrincipal(config) == "bearer:ann");
 	config.token.clear();
 	CHECK(duckdb::CachePrincipal(config) == "bearer:bob");
+	// Nor to nobody, once signed out.
 	tokens.Clear();
+	CHECK(RunQuery(connection, listed)->GetValue(0, 0).GetValue<int64_t>() == 0);
 }
 
 //! An empty CLOB is a value; only the JSON model can tell it from a NULL.
@@ -3665,6 +3798,10 @@ const TestCase TESTS[] = {
     {"configured token is what is sent", TestConfiguredTokenIsWhatIsSent},
     {"absent column does not shift the order", TestAbsentColumnDoesNotShiftTheOrder},
     {"request is sent as who attached", TestRequestIsSentAsWhoAttached},
+    {"tie on the sortable columns is refused", TestTieOnTheSortableColumnsIsRefused},
+    {"json model orders by position", TestJsonModelOrdersByPosition},
+    {"wide statement is ordered by position", TestWideStatementIsOrderedByPosition},
+    {"one result is one person's", TestOneResultIsOnePersons},
     {"attach belongs to who attached it", TestAttachBelongsToWhoAttachedIt},
     {"scans keep their own session", TestScansKeepTheirOwnSession},
     {"attach reads the secured view", TestAttachReadsTheSecuredView},

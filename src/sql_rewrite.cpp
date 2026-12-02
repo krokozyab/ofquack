@@ -85,9 +85,17 @@ std::string AppendOrderByPositions(const std::string &sql, const std::vector<uin
 
 namespace {
 
-//! A column as the report named it, quoted for Oracle. dbms_xmlgen writes what an
-//! XML name cannot hold as _xHHHH_: COUNT(*) arrives as COUNT_x0028__x002A__x0029_.
-std::string QuotedColumn(const std::string &reported) {
+std::string OrderedBy(const std::string &sql, const std::vector<std::string> &terms) {
+	std::string clause;
+	for (const auto &term : terms) {
+		clause += std::string(clause.empty() ? " ORDER BY " : ", ") + term;
+	}
+	return sql + clause;
+}
+
+} // namespace
+
+std::string QuotedXmlgenColumn(const std::string &reported) {
 	std::string name;
 	for (size_t i = 0; i < reported.size(); i++) {
 		if (reported.compare(i, 2, "_x") == 0 && i + 7 <= reported.size() && reported[i + 6] == '_' &&
@@ -111,25 +119,15 @@ std::string QuotedColumn(const std::string &reported) {
 	return "\"" + name + "\"";
 }
 
-std::string OrderedBy(const std::string &sql, const std::vector<std::string> &columns) {
-	std::string clause;
-	for (const auto &column : columns) {
-		clause += std::string(clause.empty() ? " ORDER BY " : ", ") + QuotedColumn(column);
-	}
-	return sql + clause;
-}
-
-} // namespace
-
-std::string WrapWithOrderBy(const std::string &normalized_sql, const std::vector<std::string> &columns) {
+std::string WrapWithOrderBy(const std::string &normalized_sql, const std::vector<std::string> &terms) {
 	// Wrapped rather than edited: the caller wrote this statement, and appending
 	// to it would attach the ORDER BY to whichever query happens to come last in
 	// a UNION rather than to the result as a whole.
-	return OrderedBy("SELECT * FROM (" + Trimmed(normalized_sql) + ")", columns);
+	return OrderedBy("SELECT * FROM (" + Trimmed(normalized_sql) + ")", terms);
 }
 
-std::string OrderProbe(const std::string &normalized_sql, const std::vector<std::string> &columns) {
-	return OrderedBy("SELECT * FROM (SELECT * FROM (" + Trimmed(normalized_sql) + ") WHERE ROWNUM <= 1)", columns);
+std::string OrderProbe(const std::string &normalized_sql, const std::vector<std::string> &terms) {
+	return OrderedBy("SELECT * FROM (SELECT * FROM (" + Trimmed(normalized_sql) + ") WHERE ROWNUM <= 1)", terms);
 }
 
 namespace {
