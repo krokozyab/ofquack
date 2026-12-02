@@ -334,6 +334,8 @@ struct FusionCatalogScanState : public GlobalTableFunctionState {
 	bool more_pages = false;
 	bool paginate = false;
 	bool offset_honoured = false;
+	//! A view's order, by name; empty when the scan is ordered by a key.
+	vector<string> order_columns;
 
 	idx_t MaxThreads() const override {
 		return 1;
@@ -568,12 +570,39 @@ unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &contex
 			for (idx_t i = 0; i < selected.size(); i++) {
 				if (ofquack::IsSortableOracleType(bind_data.columns[selected[i]].oracle_type_name)) {
 					positions.push_back(static_cast<uint64_t>(i) + 1);
+					state->order_columns.push_back(state->projected_names[i]);
 				}
 			}
-			state->base_sql = ofquack::AppendOrderByPositions(state->base_sql, positions);
+			if (!positions.empty()) {
+				state->base_sql = ofquack::AppendOrderByPositions(state->base_sql, positions);
+			} else {
+				// Only LOBs are read: the view's other columns are read along,
+				// as a key is, to order by and to tell ties apart.
+				string extra;
+				string names;
+				for (const auto &column : bind_data.columns) {
+					if (ofquack::IsSortableOracleType(column.oracle_type_name)) {
+						const auto quoted = KeywordHelper::WriteQuotedAndEscaped(column.name, '"');
+						extra += ", " + quoted;
+						names += (names.empty() ? "" : ", ") + quoted;
+						state->order_columns.push_back(column.name);
+					}
+				}
+				if (names.empty()) {
+					throw IOException("Every column of %s is a LOB, which Oracle cannot order by, so its pages "
+					                  "cannot be kept consistent.\nRead it in one request with fetch_size := 0",
+					                  bind_data.object_name);
+				}
+				state->select_from = "SELECT " + select_list + extra + from_table;
+				state->base_sql = state->select_from + where + " ORDER BY " + names;
+			}
 		}
 	}
 
+	if (state->paginate && bind_data.state->options.stable_paging) {
+		RequireBinarySort(bind_data.state->config.endpoint + "\n" + bind_data.state->principal,
+		                  [&](const string &sql) { return FetchCatalogStatement(bind_data, *state, context, sql); });
+	}
 	state->page = FetchCatalogPage(bind_data, *state, context, 0);
 	NoteLastKey(*state, bind_data.object_name);
 	if (state->page.truncated && !state->paginate) {
@@ -611,6 +640,12 @@ void FusionCatalogScan(ClientContext &context, TableFunctionInput &data, DataChu
 			throw IOException("Oracle Fusion returned the same rows again for OFFSET %llu of %s, so the statement is "
 			                  "not being paged and reading it would never end",
 			                  static_cast<uint64_t>(state.rows_emitted), bind_data.object_name);
+		}
+		if (const auto column = ofquack::ColumnSplittingATie(state.page, fetched, state.order_columns)) {
+			throw IOException("Rows of %s at a page boundary are equal in every column the order can use and differ "
+			                  "in %s, so their order is not fixed and the pages could repeat one and lose another.\n"
+			                  "Read it in one request with fetch_size := 0",
+			                  bind_data.object_name, *column);
 		}
 		state.page = std::move(fetched);
 		state.offset_in_page = 0;

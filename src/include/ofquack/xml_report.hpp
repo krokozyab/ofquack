@@ -33,6 +33,14 @@ struct ParsedReport {
 	size_t truncated_at_bytes = 0;
 };
 
+//! The column that tells apart rows tied on `order` across the boundary between
+//! two consecutive pages, if any. Such rows come back in any order, so the
+//! pages can repeat one and lose another; rows equal in every column cannot
+//! be told apart and are safe. Tied rows are contiguous in the order, so the
+//! ones the two pages hold are all that can be checked.
+std::optional<std::string> ColumnSplittingATie(const ParsedReport &before, const ParsedReport &after,
+                                               const std::vector<std::string> &order);
+
 //! Pulls the report payload out of a SOAP response: locates <reportBytes>
 //! anywhere under the Body and base64-decodes it.
 //!

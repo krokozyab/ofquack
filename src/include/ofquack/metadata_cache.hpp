@@ -2,8 +2,10 @@
 
 #include "duckdb.hpp"
 #include "ofquack/metadata_fetch.hpp"
+#include "ofquack/xml_report.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -128,5 +130,12 @@ std::string CachePrincipal(const ofquack::FusionConfig &config);
 //! Holds a request to the person a CachePrincipal names, where a token says who:
 //! the transport will not send it with anyone else's.
 void PinTo(ofquack::RequestContext &request, const std::string &principal);
+
+//! Paging by an order the scan chose assumes Oracle sorts and compares text
+//! byte by byte; a linguistic NLS_SORT or NLS_COMP ties rows that differ. Asked
+//! with `run` once per process for each `key` (endpoint and person), and
+//! refused when either is anything else.
+void RequireBinarySort(const std::string &key, const std::function<ofquack::ParsedReport(const std::string &)> &run);
+void SkipSortCheckForTesting(bool skip);
 
 } // namespace duckdb

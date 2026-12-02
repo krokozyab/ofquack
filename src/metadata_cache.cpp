@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <set>
 
 namespace duckdb {
 
@@ -192,7 +193,49 @@ std::string CachePrincipal(const ofquack::FusionConfig &config) {
 	}
 	const auto token = ofquack::TokenFor(ofquack::HostOf(config.endpoint), config.token);
 	const auto subject = ofquack::ParseJwtClaims(token).subject;
-	return subject.empty() ? std::string() : "bearer:" + subject;
+	if (subject.empty()) {
+		// A token that does not say whose it is still belongs to someone, and
+		// is not shared with whoever holds another such token.
+		return token.empty() ? std::string() : "token:" + std::to_string(std::hash<std::string>()(token));
+	}
+	return "bearer:" + subject;
+}
+
+namespace {
+std::mutex sort_lock;
+std::set<std::string> sorts_binary;
+bool skip_sort_check = false;
+} // namespace
+
+void SkipSortCheckForTesting(bool skip) {
+	std::lock_guard<std::mutex> guard(sort_lock);
+	skip_sort_check = skip;
+	sorts_binary.clear();
+}
+
+void RequireBinarySort(const std::string &key, const std::function<ofquack::ParsedReport(const std::string &)> &run) {
+	{
+		std::lock_guard<std::mutex> guard(sort_lock);
+		if (skip_sort_check || sorts_binary.count(key)) {
+			return;
+		}
+	}
+	const auto answer =
+	    run("SELECT parameter, value FROM nls_session_parameters WHERE parameter IN ('NLS_SORT', 'NLS_COMP')");
+	for (const auto &row : answer.rows) {
+		const auto parameter = row.find("PARAMETER");
+		const auto value = row.find("VALUE");
+		if (parameter != row.end() && (value == row.end() || value->second != "BINARY")) {
+			throw IOException("Oracle Fusion compares text here by %s=%s, under which rows that differ can sort as "
+			                  "equal, so pages cut from an order the scan chose could repeat or lose rows.\nGive the "
+			                  "statement an ORDER BY of its own, or fetch it in one request with fetch_size := 0.",
+			                  parameter->second, value == row.end() ? string("NULL") : value->second);
+		}
+	}
+	if (answer.rows.size() == 2) {
+		std::lock_guard<std::mutex> guard(sort_lock);
+		sorts_binary.insert(key);
+	}
 }
 
 void PinTo(ofquack::RequestContext &request, const std::string &principal) {

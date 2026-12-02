@@ -608,4 +608,47 @@ ParsedReport ParseRows(const std::string &xml) {
 	return report;
 }
 
+std::optional<std::string> ColumnSplittingATie(const ParsedReport &before, const ParsedReport &after,
+                                               const std::vector<std::string> &order) {
+	if (order.empty() || before.rows.empty() || after.rows.empty()) {
+		return std::nullopt;
+	}
+	// Absent is NULL, and so is empty unless it can only be an empty CLOB.
+	const auto value = [](const ParsedReport &page, const ReportRow &row,
+	                      const std::string &column) -> std::optional<std::string> {
+		const auto entry = row.find(column);
+		if (entry == row.end() || (entry->second.empty() && !page.empty_is_text)) {
+			return std::nullopt;
+		}
+		return entry->second;
+	};
+	const auto &edge = before.rows.back();
+	const auto tied = [&](const ParsedReport &page, const ReportRow &row) {
+		for (const auto &column : order) {
+			if (value(page, row, column) != value(before, edge, column)) {
+				return false;
+			}
+		}
+		return true;
+	};
+	if (!tied(after, after.rows.front())) {
+		return std::nullopt;
+	}
+	for (const auto *page : {&before, &after}) {
+		for (const auto &row : page->rows) {
+			if (!tied(*page, row)) {
+				continue;
+			}
+			for (const auto *named : {&before, &after}) {
+				for (const auto &column : named->columns) {
+					if (value(*page, row, column) != value(before, edge, column)) {
+						return column;
+					}
+				}
+			}
+		}
+	}
+	return std::nullopt;
+}
+
 } // namespace ofquack

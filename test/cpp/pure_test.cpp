@@ -1657,6 +1657,30 @@ void TestJsonReportCutAnywhere() {
 	CHECK(Throws([]() { ParseRows(MakeJsonReport("{\"A\":null}", {"{\"A\":1}", "{\"A\":", "{}"})); }));
 }
 
+//! Rows tied on the order at a page boundary can trade places between the two
+//! executions, unless nothing tells them apart.
+void TestColumnSplittingATie() {
+	using ofquack::ColumnSplittingATie;
+	const auto page = [](std::vector<ofquack::ReportRow> rows) {
+		ofquack::ParsedReport report;
+		report.rows = std::move(rows);
+		report.columns = {"S", "T"};
+		return report;
+	};
+	const auto a = page({{{"S", "x"}, {"T", "a"}}, {{"S", "x"}, {"T", "b"}}});
+	CHECK(ColumnSplittingATie(a, page({{{"S", "x"}, {"T", "c"}}}), {"S"}) == std::optional<std::string>("T"));
+	// Not tied at the boundary, or ordered by everything that differs.
+	CHECK(!ColumnSplittingATie(a, page({{{"S", "y"}, {"T", "c"}}}), {"S"}));
+	CHECK(!ColumnSplittingATie(a, page({{{"S", "x"}, {"T", "c"}}}), {"S", "T"}));
+	CHECK(!ColumnSplittingATie(a, page({{{"S", "x"}, {"T", "c"}}}), {}));
+	// Equal rows are interchangeable; one more tied row that is not, is not.
+	const auto same = page({{{"S", "x"}, {"T", "b"}}, {{"S", "x"}, {"T", "b"}}});
+	CHECK(!ColumnSplittingATie(same, page({{{"S", "x"}, {"T", "b"}}}), {"S"}));
+	CHECK(ColumnSplittingATie(a, page({{{"S", "x"}, {"T", "b"}}}), {"S"}) == std::optional<std::string>("T"));
+	// Absent and empty are both NULL in the old model.
+	CHECK(!ColumnSplittingATie(page({{{"S", "x"}}}), page({{{"S", "x"}, {"T", ""}}}), {"S"}));
+}
+
 void TestJsonReportRefusesDuplicateNames() {
 	for (const std::string rows : {"", "{\"ID\":1,\"ID\":2}"}) {
 		CHECK(Throws([&]() {
@@ -2068,6 +2092,7 @@ struct TestCase {
 
 const TestCase TESTS[] = {
     {"token for keeps to one person", TestTokenForKeepsToOnePerson},
+    {"column splitting a tie", TestColumnSplittingATie},
     {"probe past any end is no longer than a page", TestProbePastAnyEndIsNoLongerThanAPage},
     {"json report refuses duplicate names", TestJsonReportRefusesDuplicateNames},
     {"inference keeps numbers that do not fit", TestInferenceKeepsNumbersThatDoNotFit},

@@ -56,12 +56,16 @@ struct FusionQueryBindData : public TableFunctionData {
 	std::shared_ptr<ofquack::ScanSession> session = std::make_shared<ofquack::ScanSession>();
 	//! Whom every page is asked as: read once, so one result is one person's.
 	string principal;
+	//! The query that bound this, whose first page is the one kept.
+	idx_t bound_in_query = 0;
 };
 
 struct FusionQueryGlobalState : public GlobalTableFunctionState {
 	ofquack::ParsedReport page;
 	//! The columns of the order this scan added; empty when it added none.
 	std::vector<string> order_columns;
+	//! True when that order is by position because the names would not fit.
+	bool by_position = false;
 	//! The statement pages are cut from. Starts as the bind's choice and is
 	//! replaced here if Oracle refuses that order, since bind data is shared
 	//! and read-only by the time a scan runs.
@@ -127,6 +131,24 @@ ofquack::ParsedReport FetchPageOf(const FusionQueryBindData &bind_data,
 	const auto statement =
 	    bind_data.paginate ? ofquack::ApplyPagination(base_sql, offset, bind_data.options.fetch_size) : base_sql;
 	return ParseResponseOrThrow(ExecuteOrThrow(bind_data, statement, context), statement);
+}
+
+//! The first page, as bind and a later execution of a prepared statement take it.
+ofquack::ParsedReport FetchFirstPage(const FusionQueryBindData &bind_data, ClientContext &context) {
+	auto page = FetchPageOf(bind_data, bind_data.sql, context, 0);
+	if (page.truncated && !bind_data.paginate) {
+		// A paged scan carries on from the rows it received, so a cut costs it
+		// nothing but a request. With paging off there is no carrying on: the
+		// rows past the cut are simply gone, and returning what arrived would
+		// be a wrong answer with nothing to show it was.
+		throw IOException(
+		    "Oracle Fusion cut the response off after %llu rows (%llu bytes): the report returns at most that "
+		    "much in one response, and the rest of the result was not received.\nPaging is off for this "
+		    "statement -- because of fetch_size := 0, or because it already carries OFFSET/FETCH or ROWNUM -- "
+		    "so let the extension page it, or narrow the statement.\nSQL: %s",
+		    static_cast<uint64_t>(page.rows.size()), static_cast<uint64_t>(page.truncated_at_bytes), bind_data.sql);
+	}
+	return page;
 }
 
 //! Guards against a report that ignores the row-limiting clause, which would hand
@@ -237,36 +259,14 @@ std::vector<string> SortableColumns(const FusionQueryBindData &bind_data, Client
 }
 
 //! Rows that tie on every column of the order come back in any order, so a page
-//! boundary inside such a run can repeat one row and lose another. That matters
-//! only when a column is left out of the order -- a CLOB, or one dbms_xmlgen
-//! left out of the first page -- since rows equal in every column are
-//! interchangeable. It is the boundary that tells: the last row of a page and
-//! the first of the next are neighbours in the order.
+//! boundary among them can repeat one row and lose another, unless they are
+//! equal in every column. See ColumnSplittingATie.
 void RefuseTieAtBoundary(const FusionQueryGlobalState &state, const ofquack::ParsedReport &next) {
-	const auto &order = state.order_columns;
-	if (order.empty() || state.page.rows.empty() || next.rows.empty()) {
-		return;
-	}
-	const auto value = [](const ofquack::ParsedReport &page, const ofquack::ReportRow &row, const string &column) {
-		const auto entry = row.find(column);
-		return entry == row.end() || (entry->second.empty() && !page.empty_is_text) ? std::optional<string>()
-		                                                                             : entry->second;
-	};
-	for (const auto &column : order) {
-		if (value(state.page, state.page.rows.back(), column) != value(next, next.rows.front(), column)) {
-			return;
-		}
-	}
-	for (const auto *page : {&state.page, &next}) {
-		for (const auto &column : page->columns) {
-			if (std::find(order.begin(), order.end(), column) == order.end()) {
-				throw IOException("Rows on both sides of a page boundary are equal in every column Oracle can order "
-				                  "by, and differ in %s, which it cannot. Their order is not fixed, so the pages "
-				                  "could repeat one and lose another.\nGive the statement an ORDER BY over a unique "
-				                  "key, or fetch it in one request with fetch_size := 0.",
-				                  column);
-			}
-		}
+	if (const auto column = ofquack::ColumnSplittingATie(state.page, next, state.order_columns)) {
+		throw IOException("Rows at a page boundary are equal in every column the order can use and differ in %s, "
+		                  "so their order is not fixed and the pages could repeat one and lose another.\nGive the "
+		                  "statement an ORDER BY over a unique key, or fetch it in one request with fetch_size := 0.",
+		                  *column);
 	}
 }
 
@@ -390,20 +390,8 @@ unique_ptr<FunctionData> FusionQueryBind(ClientContext &context, TableFunctionBi
 	// for the scan rather than being requested twice.
 	bind_data->transport = ofquack::CreateTransport(bind_data->config);
 	bind_data->paged_sql = bind_data->sql;
-	bind_data->first_page = FetchPageOf(*bind_data, bind_data->sql, context, 0);
-	if (bind_data->first_page.truncated && !bind_data->paginate) {
-		// A paged scan carries on from the rows it received, so a cut costs it
-		// nothing but a request. With paging off there is no carrying on: the
-		// rows past the cut are simply gone, and returning what arrived would
-		// be a wrong answer with nothing to show it was.
-		throw IOException(
-		    "Oracle Fusion cut the response off after %llu rows (%llu bytes): the report returns at most that "
-		    "much in one response, and the rest of the result was not received.\nPaging is off for this "
-		    "statement -- because of fetch_size := 0, or because it already carries OFFSET/FETCH or ROWNUM -- "
-		    "so let the extension page it, or narrow the statement.\nSQL: %s",
-		    static_cast<uint64_t>(bind_data->first_page.rows.size()),
-		    static_cast<uint64_t>(bind_data->first_page.truncated_at_bytes), bind_data->sql);
-	}
+	bind_data->first_page = FetchFirstPage(*bind_data, context);
+	bind_data->bound_in_query = context.transaction.GetActiveQuery();
 	const auto declared = input.named_parameters.find("columns");
 	if (declared != input.named_parameters.end() && !declared->second.IsNull()) {
 		// A declared schema wins outright, the way read_csv's does. It is the
@@ -460,7 +448,10 @@ unique_ptr<FunctionData> FusionQueryBind(ClientContext &context, TableFunctionBi
 unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind_data = input.bind_data->Cast<FusionQueryBindData>();
 	auto state = make_uniq<FusionQueryGlobalState>();
-	state->page = bind_data.first_page;
+	// A prepared statement binds once and runs many times: the page bind took
+	// is only the answer in the query that took it.
+	state->page = context.transaction.GetActiveQuery() == bind_data.bound_in_query ? bind_data.first_page
+	                                                                              : FetchFirstPage(bind_data, context);
 	state->paged_sql = bind_data.paged_sql;
 	if (!bind_data.paginate) {
 		return std::move(state);
@@ -492,6 +483,9 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 		// rather than sample it -- including the first, which was fetched
 		// before the ordering was known. Nothing has been emitted yet, so
 		// replacing it is free apart from the request.
+		RequireBinarySort(bind_data.config.endpoint + "\n" + bind_data.principal, [&](const string &sql) {
+			return ParseResponseOrThrow(ExecuteOrThrow(bind_data, sql, context), sql);
+		});
 		state->order_columns = bind_data.first_page.columns;
 		const auto count = state->order_columns.size();
 		// Names can outgrow what the old report accepts. Positions are as good
@@ -503,6 +497,7 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 				positions.push_back(std::to_string(i));
 			}
 			state->paged_sql = ofquack::WrapWithOrderBy(bind_data.sql, positions);
+			state->by_position = true;
 		}
 		try {
 			state->page = FetchPageOf(bind_data, state->paged_sql, context, 0);
@@ -511,7 +506,14 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 				throw;
 			}
 			// A CLOB or LONG among the columns: Oracle will not order by it.
-			// Find out which and order by the rest.
+			// Find out which and order by the rest -- by name, which is what
+			// would not fit.
+			if (state->by_position) {
+				throw IOException("The statement has too many columns to be ordered by name, and one Oracle cannot "
+				                  "order by, so its pages cannot be kept consistent.\nGive it an ORDER BY of its "
+				                  "own, or fetch it in one request with fetch_size := 0.\nSQL: %s",
+				                  bind_data.sql);
+			}
 			state->order_columns = SortableColumns(bind_data, context);
 			state->paged_sql = ofquack::WrapWithOrderBy(bind_data.sql, OrderTerms(bind_data, state->order_columns));
 			state->page = FetchPageOf(bind_data, state->paged_sql, context, 0);

@@ -2402,6 +2402,9 @@ void TestAttachedViewMayRepeatRows() {
 	ResetCache();
 	struct ViewTransport : FusionTransport {
 		bool ignores_offset = false;
+		bool with_clob = false;
+		bool tied = false;
+		bool german = false;
 		std::string Execute(const std::string &sql, const RequestContext &) override {
 			const auto rows = [](const std::string &body) {
 				return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + body + "&lt;/ROWSET&gt;"));
@@ -2416,12 +2419,30 @@ void TestAttachedViewMayRepeatRows() {
 				                                     "VIEW&lt;/TABLE_TYPE&gt;&lt;/ROW&gt;");
 			}
 			if (sql.find("all_tab_columns") != std::string::npos) {
-				return rows("&lt;ROW&gt;&lt;TABLE_NAME&gt;V&lt;/TABLE_NAME&gt;&lt;COLUMN_NAME&gt;N&lt;/COLUMN_NAME&gt;"
+				// The CLOB first, where COUNT(*) would otherwise pick it.
+				return rows(std::string(with_clob ? "&lt;ROW&gt;&lt;TABLE_NAME&gt;V&lt;/TABLE_NAME&gt;&lt;COLUMN_NAME&gt;D"
+				                                    "&lt;/COLUMN_NAME&gt;&lt;TYPE_NAME&gt;CLOB&lt;/TYPE_NAME&gt;&lt;/ROW&gt;"
+				                                  : "") +
+				            "&lt;ROW&gt;&lt;TABLE_NAME&gt;V&lt;/TABLE_NAME&gt;&lt;COLUMN_NAME&gt;N&lt;/COLUMN_NAME&gt;"
 				            "&lt;TYPE_NAME&gt;VARCHAR2&lt;/TYPE_NAME&gt;&lt;/ROW&gt;");
+			}
+			if (sql.find("nls_session_parameters") != std::string::npos) {
+				return rows("&lt;ROW&gt;&lt;PARAMETER&gt;NLS_SORT&lt;/PARAMETER&gt;&lt;VALUE&gt;" +
+				            std::string(german ? "GERMAN" : "BINARY") + "&lt;/VALUE&gt;&lt;/ROW&gt;");
 			}
 			const auto at = sql.find(" OFFSET ");
 			const bool far = sql.find(" OFFSET 1e15 ") != std::string::npos;
 			const auto offset = at == std::string::npos ? 0ULL : far ? 1000000ULL : std::stoull(sql.substr(at + 8));
+			if (with_clob) {
+				std::string body;
+				for (auto i = offset; i < 6 && i < offset + 2; i++) {
+					body += "&lt;ROW&gt;&lt;N&gt;" + (tied ? std::string("x") : std::to_string(i)) + "&lt;/N&gt;" +
+					        (sql.find("\"D\"") == std::string::npos ? std::string()
+					                                                 : "&lt;D&gt;" + std::to_string(i) + "&lt;/D&gt;") +
+					        "&lt;/ROW&gt;";
+				}
+				return rows(body);
+			}
 			return rows(ignores_offset || offset < 6 ? row + row : "");
 		}
 	};
@@ -2434,6 +2455,26 @@ void TestAttachedViewMayRepeatRows() {
 	CHECK(RunQuery(connection, "SELECT N FROM v.main.V")->RowCount() == 6);
 	transport->ignores_offset = true;
 	CHECK(connection.Query("SELECT N FROM v.main.V")->GetError().find("same rows again") != std::string::npos);
+
+	// A CLOB is left out of the order: rows tied on the rest are refused, and
+	// a read of nothing but the CLOB has no order at all.
+	ResetCache();
+	transport->ignores_offset = false;
+	transport->with_clob = true;
+	DuckDB clob_db(nullptr);
+	Connection clob(clob_db);
+	CreateSecret(clob);
+	RunQuery(clob, "ATTACH 'fusion' AS v (TYPE oracle_fusion, FETCH_SIZE 2)");
+	CHECK(RunQuery(clob, "SELECT count(*) FROM v.main.V")->GetValue(0, 0).GetValue<int64_t>() == 6);
+	CHECK(RunQuery(clob, "SELECT D FROM v.main.V")->RowCount() == 6);
+	transport->tied = true;
+	CHECK(clob.Query("SELECT N, D FROM v.main.V")->GetError().find("differ in D") != std::string::npos);
+	CHECK(clob.Query("SELECT D FROM v.main.V")->GetError().find("differ in D") != std::string::npos);
+	// Nor is a view paged by its columns where Oracle sorts text linguistically.
+	duckdb::SkipSortCheckForTesting(false);
+	transport->german = true;
+	CHECK(clob.Query("SELECT N FROM v.main.V")->GetError().find("NLS_SORT=GERMAN") != std::string::npos);
+	duckdb::SkipSortCheckForTesting(true);
 }
 
 void CreateBrowserSecret(Connection &connection, const char *name);
@@ -2519,10 +2560,11 @@ void TestTieOnTheSortableColumnsIsRefused() {
 			const auto offset = at == std::string::npos ? 0.0 : std::stod(sql.substr(at + 8));
 			std::string body;
 			for (int i = static_cast<int>(std::min(offset, 4.0)); i < 4 && i < offset + 2; i++) {
+				const auto text = sql.find("SAME") == std::string::npos ? static_cast<char>('a' + i) : 'a';
 				body += "&lt;ROW&gt;&lt;STATUS&gt;x&lt;/STATUS&gt;" +
 				        (sql.find("TEXT") == std::string::npos
 				             ? std::string()
-				             : "&lt;TEXT&gt;" + std::string(1, static_cast<char>('a' + i)) + "&lt;/TEXT&gt;") +
+				             : "&lt;TEXT&gt;" + std::string(1, text) + "&lt;/TEXT&gt;") +
 				        "&lt;/ROW&gt;";
 			}
 			return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + body + "&lt;/ROWSET&gt;"));
@@ -2536,6 +2578,8 @@ void TestTieOnTheSortableColumnsIsRefused() {
 	CHECK(result->HasError() && result->GetError().find("differ in TEXT") != std::string::npos);
 	// Rows equal in every column are interchangeable, and read as they are.
 	CHECK(RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT STATUS FROM T', fetch_size := 2)")->RowCount() == 4);
+	CHECK(RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT STATUS, TEXT FROM SAME', fetch_size := 2)")
+	          ->RowCount() == 4);
 }
 
 //! The JSON model lists every column and names them as Oracle does, so its
@@ -2572,10 +2616,14 @@ void TestWideStatementIsOrderedByPosition() {
 	struct WideTransport : FusionTransport {
 		std::vector<std::string> executed;
 		bool column_left_out = false;
+		bool clob = false;
 		std::string Execute(const std::string &sql, const RequestContext &) override {
 			executed.push_back(sql);
 			if (sql.size() > ofquack::XMLGEN_MAX_SQL_BYTES) {
 				throw ofquack::QueryRejectedError("too long");
+			}
+			if (clob && sql.find(" ORDER BY 1, 2") != std::string::npos) {
+				throw ofquack::QueryRejectedError("ORA-00932: inconsistent datatypes");
 			}
 			if (!column_left_out && sql.find("ORDER BY 301") != std::string::npos) {
 				throw ofquack::QueryRejectedError("ORA-01785: ORDER BY item must be the number of a SELECT-list expression");
@@ -2606,6 +2654,67 @@ void TestWideStatementIsOrderedByPosition() {
 	transport->column_left_out = true;
 	auto refused = connection.Query("SELECT count(*) FROM oracle_fusion_query('SELECT * FROM W', fetch_size := 2)");
 	CHECK(refused->HasError());
+	// Nor can a column Oracle will not order by be left out by name.
+	transport->column_left_out = false;
+	transport->clob = true;
+	auto clob = connection.Query("SELECT count(*) FROM oracle_fusion_query('SELECT * FROM W', fetch_size := 2)");
+	CHECK(clob->HasError() && clob->GetError().find("too many columns") != std::string::npos);
+}
+
+//! A prepared statement runs long after it was bound: its rows, and whose they
+//! are, are those of when it runs.
+void TestPreparedStatementReadsAgain() {
+	Script script;
+	script.response = MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;&lt;ROW&gt;&lt;V&gt;x&lt;/V&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+	auto installed = InstallFake(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	RunQuery(connection, "PREPARE s AS SELECT * FROM oracle_fusion_query('SELECT V FROM T', fetch_size := 0)");
+	script.response = MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;&lt;ROW&gt;&lt;V&gt;y&lt;/V&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+	CHECK(RunQuery(connection, "EXECUTE s")->GetValue(0, 0).ToString() == "y");
+	// Not asked twice when bound and run together.
+	const auto sent = script.executed_sql.size();
+	RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT V FROM T', fetch_size := 0)");
+	CHECK(script.executed_sql.size() == sent + 1);
+}
+
+//! An order the scan chose is only a total one when Oracle sorts text byte by
+//! byte. It is asked once, and anything else refused.
+void TestLinguisticSortIsRefused() {
+	struct NlsTransport : FusionTransport {
+		std::string sort = "GERMAN";
+		int asked = 0;
+		std::string Execute(const std::string &sql, const RequestContext &) override {
+			if (sql.find("nls_session_parameters") != std::string::npos) {
+				asked++;
+				return MakeSoapResponse(MakeReportXML(
+				    "&lt;ROWSET&gt;&lt;ROW&gt;&lt;PARAMETER&gt;NLS_SORT&lt;/PARAMETER&gt;&lt;VALUE&gt;" + sort +
+				    "&lt;/VALUE&gt;&lt;/ROW&gt;&lt;ROW&gt;&lt;PARAMETER&gt;NLS_COMP&lt;/PARAMETER&gt;&lt;VALUE&gt;BINARY&lt;/VALUE&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+			}
+			const auto at = sql.find(" OFFSET ");
+			const auto offset = at == std::string::npos ? 0.0 : std::stod(sql.substr(at + 8));
+			std::string body;
+			for (int i = static_cast<int>(std::min(offset, 3.0)); i < 3 && i < offset + 2; i++) {
+				body += "&lt;ROW&gt;&lt;N&gt;" + std::to_string(i) + "&lt;/N&gt;&lt;/ROW&gt;";
+			}
+			return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + body + "&lt;/ROWSET&gt;"));
+		}
+	};
+	duckdb::SkipSortCheckForTesting(false);
+	auto transport = std::make_shared<NlsTransport>();
+	ScopedTransportFactory installed([transport](const FusionConfig &) { return transport; });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	const auto query = "SELECT * FROM oracle_fusion_query('SELECT N FROM T', fetch_size := 2)";
+	auto refused = connection.Query(query);
+	CHECK(refused->HasError() && refused->GetError().find("NLS_SORT=GERMAN") != std::string::npos);
+	transport->sort = "BINARY";
+	CHECK(RunQuery(connection, query)->RowCount() == 3);
+	CHECK(RunQuery(connection, query)->RowCount() == 3);
+	CHECK(transport->asked == 2);
+	duckdb::SkipSortCheckForTesting(true);
 }
 
 //! Every page of one result, and every dictionary read, is asked as the person
@@ -2744,6 +2853,11 @@ void TestAttachBelongsToWhoAttachedIt() {
 	CHECK(duckdb::CachePrincipal(config) == "bearer:ann");
 	config.token.clear();
 	CHECK(duckdb::CachePrincipal(config) == "bearer:bob");
+	// A token without a name is someone's too, and not everyone else's.
+	config.token = "opaque-one";
+	const auto one = duckdb::CachePrincipal(config);
+	config.token = "opaque-two";
+	CHECK(!one.empty() && one != duckdb::CachePrincipal(config));
 	// Nor to nobody, once signed out.
 	tokens.Clear();
 	CHECK(RunQuery(connection, listed)->GetValue(0, 0).GetValue<int64_t>() == 0);
@@ -3802,6 +3916,8 @@ const TestCase TESTS[] = {
     {"json model orders by position", TestJsonModelOrdersByPosition},
     {"wide statement is ordered by position", TestWideStatementIsOrderedByPosition},
     {"one result is one person's", TestOneResultIsOnePersons},
+    {"prepared statement reads again", TestPreparedStatementReadsAgain},
+    {"linguistic sort is refused", TestLinguisticSortIsRefused},
     {"attach belongs to who attached it", TestAttachBelongsToWhoAttachedIt},
     {"scans keep their own session", TestScansKeepTheirOwnSession},
     {"attach reads the secured view", TestAttachReadsTheSecuredView},
@@ -3846,6 +3962,8 @@ const TestCase TESTS[] = {
 int main(int argc, char **argv) {
 	const std::string wanted = argc > 1 ? argv[1] : "";
 	size_t ran = 0;
+	// Asked once per process and person; the tests that need it turn it on.
+	duckdb::SkipSortCheckForTesting(true);
 	for (const auto &test : TESTS) {
 		if (!wanted.empty() && std::string(test.name).find(wanted) == std::string::npos) {
 			continue;
