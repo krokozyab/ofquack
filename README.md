@@ -78,8 +78,10 @@ and runs it.
 > It is the **same report**. [ofjdbc](https://github.com/krokozyab/ofjdbc) is
 > the JDBC driver for this same detour, by the same author, and this extension
 > talks to the report it deploys. If your DBeaver already connects through
-> ofjdbc, the Fusion side is done — use the same path you have in your JDBC
-> URL as `REPORT_PATH` here, and go straight to [Install](#install).
+> ofjdbc, the Fusion side is done: take the folder from your JDBC URL, add
+> `/RP_ARB.xdo` (`jdbc:wsdl://<host>/Custom/Financials` gives
+> `/Custom/Financials/RP_ARB.xdo`), use that as `REPORT_PATH` here, and go
+> straight to [Install](#install).
 
 Otherwise, deploy it once. Download the four files from
 [the `otbireport` folder of the ofjdbc repository](https://github.com/krokozyab/ofjdbc/tree/master/otbireport)
