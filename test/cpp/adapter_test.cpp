@@ -3525,6 +3525,35 @@ void TestFilterPushdownIsOnByDefault() {
 	CHECK(script.executed_sql.back().find("1999) OR \"JE_HEADER_ID\" IN (2001, ") != std::string::npos);
 }
 
+//! A join hands the scan its keys as optional filters: few as an IN list,
+//! many as the ranges they fall in. Oracle then reads only those rows.
+void TestJoinKeysReachOracle() {
+	ResetCache();
+	Script script;
+	auto installed = InstallCatalog(script);
+
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	Attach(connection);
+	auto few = RunQuery(connection, "SELECT count(*) FROM fus.main.GL_JE_HEADERS h JOIN (SELECT unnest([2, 7, 40]) k) v "
+	                                "ON h.JE_HEADER_ID = v.k");
+	CHECK(few->GetValue(0, 0).GetValue<int64_t>() == 1);
+	CHECK(script.executed_sql.back().find("\"JE_HEADER_ID\" IN (2, 7, 40)") != std::string::npos);
+	auto many = RunQuery(connection, "SELECT count(*) FROM fus.main.GL_JE_HEADERS h JOIN (SELECT 2 + i * 100 AS k FROM "
+	                                 "range(300) t(i)) v ON h.JE_HEADER_ID = v.k");
+	CHECK(many->GetValue(0, 0).GetValue<int64_t>() == 1);
+	// Every key exactly, three hundred of them.
+	const auto &sent = script.executed_sql.back();
+	CHECK(sent.find("\"JE_HEADER_ID\" IN (2, 102, 202, ") != std::string::npos &&
+	      sent.find(", 29902)") != std::string::npos);
+	// A run of keys is a range.
+	auto run = RunQuery(connection, "SELECT count(*) FROM fus.main.GL_JE_HEADERS h JOIN (SELECT CAST(i AS INTEGER) AS k "
+	                                "FROM range(2, 400) t(i)) v ON h.JE_HEADER_ID = v.k");
+	CHECK(run->GetValue(0, 0).GetValue<int64_t>() == 1);
+	CHECK(script.executed_sql.back().find("\"JE_HEADER_ID\" BETWEEN 2 AND 399") != std::string::npos);
+}
+
 void TestFilterPushdownCanBeTurnedOff() {
 	ResetCache();
 	Script script;
@@ -4190,6 +4219,7 @@ const TestCase TESTS[] = {
     {"nulls survive above an attached scan", TestNullsSurviveAboveAnAttachedScan},
     {"filter pushdown is on by default", TestFilterPushdownIsOnByDefault},
     {"filter pushdown can be turned off", TestFilterPushdownCanBeTurnedOff},
+    {"join keys reach oracle", TestJoinKeysReachOracle},
     {"untranslatable filter is applied by the scan", TestUntranslatableFilterIsAppliedByTheScan},
     {"attached catalog is read-only", TestAttachedCatalogIsReadOnly},
     {"listed but undescribable table is explained", TestListedButUndescribableTableIsExplained},

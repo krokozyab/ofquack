@@ -748,6 +748,9 @@ optional_ptr<TableCatalogEntry> FusionCatalogScanTableEntry(optional_ptr<const F
 // Catalog entries
 // ---------------------------------------------------------------------------
 
+//! What an attached table is assumed to hold; see GetScanFunction.
+constexpr idx_t FUSION_TABLE_ROWS_GUESS = 1000000;
+
 class FusionTableEntry : public TableCatalogEntry {
 public:
 	FusionTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info,
@@ -894,6 +897,14 @@ public:
 		function.name = "fusion_scanner_attached_scan";
 		function.get_table_entry = FusionCatalogScanTableEntry;
 		function.projection_pushdown = true;
+		// Unknown, and DuckDB took that for one row: it then built a join's hash
+		// table on the Fusion side and never handed the scan the other side's
+		// keys. Rows from Fusion are the expensive ones, so it is said to be the
+		// larger side. shortcut: a guess, not NUM_ROWS; read it from the dictionary
+		// if join order between two Fusion tables starts to matter.
+		function.cardinality = [](ClientContext &, const FunctionData *) {
+			return make_uniq<NodeStatistics>(FUSION_TABLE_ROWS_GUESS);
+		};
 
 		Value pushdown;
 		function.filter_pushdown =

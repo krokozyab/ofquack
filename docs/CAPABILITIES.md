@@ -67,6 +67,12 @@ Equality on text *is* sent, once the session is checked to compare text byte by
 byte. A column with a `COLLATE` of its own is not detected; there were none on
 dev1. `SET fusion_scanner_filter_pushdown = false` keeps every filter in DuckDB.
 
+A join's keys reach Oracle the same way, as an `IN` list or as integer ranges.
+They are a hint DuckDB does not rely on: one that cannot be sent is dropped and
+the join still filters. Every attached table reports a million rows, a guess
+that makes it the side whose keys are looked up; the dictionary's `NUM_ROWS` is
+not read, so the order of a join between two Fusion tables is not informed.
+
 ## Not supported
 
 - **WebAssembly.** No process spawning, no sockets, no libcurl.

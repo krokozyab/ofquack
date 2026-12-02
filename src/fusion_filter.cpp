@@ -2,6 +2,7 @@
 
 #include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -14,6 +15,8 @@
 #include "duckdb/planner/table_filter_set.hpp"
 
 #include <functional>
+#include <utility>
+#include <vector>
 
 namespace duckdb {
 
@@ -302,6 +305,185 @@ string TranslateExpression(const Expression &expression, const FusionColumn &col
 	}
 }
 
+// A join's build side reaches a scan as a prefix-range filter: a bitmap over the
+// span of the keys, which cannot be written as SQL as it is but can be asked
+// whether any key lies in a range. Asking it that, and halving the ranges that
+// say yes, recovers the key ranges as intervals -- exactly, when there are few
+// enough, and as a superset otherwise. A superset is all an optional filter
+// needs, and Oracle then reads only those ranges instead of the table.
+// Ported from quack-oracle's PrefixRangeSql.
+constexpr size_t MAX_KEY_INTERVALS = 2048;
+constexpr size_t MAX_RANGE_QUESTIONS = 16384;
+
+// The middle of two int64 values without their sum or difference, which at the
+// ends of the BIGINT domain overflows.
+int64_t FloorMidpoint(int64_t a, int64_t b) {
+	return (a & b) + ((a ^ b) >> 1);
+}
+
+int64_t CeilMidpoint(int64_t a, int64_t b) {
+	return FloorMidpoint(a, b) + ((a ^ b) & 1);
+}
+
+bool KeyRanges(const Expression &expression, const FusionColumn &column, const string &quoted_name, string &out) {
+	if (expression.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	const auto &function = expression.Cast<BoundFunctionExpression>();
+	if (function.Function().GetName() != PrefixRangeScalarFun::NAME || !function.BindInfo() ||
+	    function.GetChildren().size() != 1) {
+		return false;
+	}
+	const Expression *subject = function.GetChildren()[0].get();
+	if (BoundCastExpression::IsCast(*subject)) {
+		// An INTEGER column joined to BIGINT keys. A cast between integers
+		// keeps every value it does not refuse, so the keys are the column's own.
+		const auto &cast = subject->Cast<BoundFunctionExpression>();
+		if (!BoundCastExpression::SourceType(cast).IsIntegral() || !cast.GetReturnType().IsIntegral()) {
+			return false;
+		}
+		subject = &BoundCastExpression::Child(cast);
+	}
+	if (subject->GetExpressionClass() != ExpressionClass::BOUND_REF) {
+		return false;
+	}
+	const auto &data = function.BindInfo()->Cast<PrefixRangeFunctionData>();
+	if (!data.filter || !data.filter->IsInitialized()) {
+		return false;
+	}
+	int64_t domain_low;
+	int64_t domain_high;
+	switch (data.key_type.id()) {
+	case LogicalTypeId::TINYINT:
+		domain_low = NumericLimits<int8_t>::Minimum();
+		domain_high = NumericLimits<int8_t>::Maximum();
+		break;
+	case LogicalTypeId::SMALLINT:
+		domain_low = NumericLimits<int16_t>::Minimum();
+		domain_high = NumericLimits<int16_t>::Maximum();
+		break;
+	case LogicalTypeId::INTEGER:
+		domain_low = NumericLimits<int32_t>::Minimum();
+		domain_high = NumericLimits<int32_t>::Maximum();
+		break;
+	case LogicalTypeId::BIGINT:
+		domain_low = NumericLimits<int64_t>::Minimum();
+		domain_high = NumericLimits<int64_t>::Maximum();
+		break;
+	default:
+		return false;
+	}
+	size_t questions = 0;
+	const auto may_hold = [&](int64_t low, int64_t high) {
+		questions++;
+		return data.filter->LookupRange(Value::Numeric(data.key_type, low), Value::Numeric(data.key_type, high)) !=
+		       FilterPropagateResult::FILTER_ALWAYS_FALSE;
+	};
+	if (!may_hold(domain_low, domain_high)) {
+		return false;
+	}
+	// The largest x such that [x, top] holds a key is the largest key; the
+	// smallest key likewise from the bottom.
+	int64_t lo = domain_low;
+	int64_t hi = domain_high;
+	while (lo < hi) {
+		const int64_t mid = CeilMidpoint(lo, hi);
+		if (may_hold(mid, domain_high)) {
+			lo = mid;
+		} else {
+			hi = mid - 1;
+		}
+	}
+	const int64_t high = lo;
+	lo = domain_low;
+	hi = domain_high;
+	while (lo < hi) {
+		const int64_t mid = FloorMidpoint(lo, hi);
+		if (may_hold(domain_low, mid)) {
+			hi = mid;
+		} else {
+			lo = mid + 1;
+		}
+	}
+	std::vector<std::pair<int64_t, int64_t>> intervals {{lo, high}};
+	for (;;) {
+		// One level: halve every interval of more than one point and keep the
+		// halves that may hold a key. Stop before the list outgrows what is
+		// worth sending, or when nothing is left to halve.
+		std::vector<std::pair<int64_t, int64_t>> next;
+		bool split_any = false;
+		bool over_budget = false;
+		for (const auto &interval : intervals) {
+			if (interval.first == interval.second) {
+				next.push_back(interval);
+				continue;
+			}
+			split_any = true;
+			const int64_t mid = FloorMidpoint(interval.first, interval.second);
+			if (questions + 2 > MAX_RANGE_QUESTIONS) {
+				over_budget = true;
+				break;
+			}
+			if (may_hold(interval.first, mid)) {
+				next.emplace_back(interval.first, mid);
+			}
+			if (may_hold(mid + 1, interval.second)) {
+				next.emplace_back(mid + 1, interval.second);
+			}
+		}
+		if (over_budget || next.size() > MAX_KEY_INTERVALS) {
+			break;
+		}
+		intervals = std::move(next);
+		if (!split_any) {
+			break;
+		}
+	}
+	// Neighbours that touch are one range.
+	std::vector<std::pair<int64_t, int64_t>> merged;
+	for (const auto &interval : intervals) {
+		if (!merged.empty() && merged.back().second != NumericLimits<int64_t>::Maximum() &&
+		    merged.back().second + 1 == interval.first) {
+			merged.back().second = interval.second;
+		} else {
+			merged.push_back(interval);
+		}
+	}
+	const auto literal = [&](int64_t value) {
+		return OracleLiteral(Value::BIGINT(value), column);
+	};
+	// Single keys go in IN lists, as many to a list as Oracle allows; runs of
+	// keys are BETWEEN ranges.
+	vector<string> terms;
+	string list;
+	idx_t in_list = 0;
+	const auto flush = [&]() {
+		if (in_list > 0) {
+			terms.push_back(quoted_name + (in_list == 1 ? " = " + list : " IN (" + list + ")"));
+		}
+		list.clear();
+		in_list = 0;
+	};
+	for (const auto &interval : merged) {
+		if (interval.first == interval.second) {
+			if (in_list == MAX_IN_LIST) {
+				flush();
+			}
+			list += (in_list == 0 ? "" : ", ") + literal(interval.first);
+			in_list++;
+		} else {
+			terms.push_back(quoted_name + " BETWEEN " + literal(interval.first) + " AND " + literal(interval.second));
+		}
+	}
+	flush();
+	string sql;
+	for (const auto &term : terms) {
+		sql += (sql.empty() ? "" : " OR ") + term;
+	}
+	out = terms.size() == 1 ? sql : "(" + sql + ")";
+	return true;
+}
+
 //! The filter as an expression over the scan's output chunk, for the scan to
 //! apply. It was written over a placeholder column (index 0), or for a filter on
 //! several columns over indexes `column_indexes` maps to the projection; either
@@ -370,6 +552,11 @@ FusionFilterSplit SplitFusionFilters(const TableFilterSet &filters, const vector
 			const auto *shape = optional ? OptionalChild(*piece) : piece;
 			// A type guessed from data need not be the one Oracle compares by.
 			if (shape && column.type_from_dictionary) {
+				string ranges;
+				if (optional && KeyRanges(*shape, column, QuoteIdentifier(column.name), ranges)) {
+					split.where += (split.where.empty() ? "" : " AND ") + ranges;
+					continue;
+				}
 				try {
 					split.where += (split.where.empty() ? "" : " AND ") +
 					               TranslateExpression(*shape, column, QuoteIdentifier(column.name));

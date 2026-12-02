@@ -279,6 +279,13 @@ than read from the dictionary. Text equality triggers `RequireBinarySort` even w
 An optional filter (a join's hint) is sent when it translates and dropped when it does not.
 A contiguous `IN` arrives from DuckDB as a range; a scattered one longer than 1,000 is sent as
 several lists joined by `OR`.
+A join hands the scan its build side's keys as optional filters: a few as `IN` (translated like
+any `IN`), many as a `PrefixRangeScalarFun` bitmap that `KeyRanges` turns into `IN` lists and
+`BETWEEN` ranges by asking it about halves of the key domain (ported from quack-oracle's
+`PrefixRangeSql`); a widening integer cast around the column is looked through. DuckDB only does
+this when the Fusion scan is the probe side, so `function.cardinality` reports
+`FUSION_TABLE_ROWS_GUESS` (a million): without it the scan estimated one row, became the build
+side, and got no keys.
 
 ## SSO
 

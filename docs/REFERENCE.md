@@ -622,6 +622,12 @@ speed, never rows. On dev1, two equalities on `FND_LOOKUP_VALUES` (380,421
 rows) returned in under five seconds; without pushdown the same read had not
 finished after thirteen minutes.
 
+A join with a local table hands the scan its keys too: a few as an `IN` list,
+many (integers) as the ranges and lists they fall in. Joined to 300 ids in a
+local table, `GL_JE_HEADERS` (1,174,972 rows on dev1) returned its 300 rows in
+about seven seconds. For DuckDB to do that, an attached table has to look like
+the larger side, so its row count is reported as a million whatever it is.
+
 Sent to Oracle: `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `IN` and
 `AND`/`OR` of them on numbers, dates and timestamps; on text only `=`, `<>` and
 `IN`, and only while the session compares text byte by byte (`NLS_SORT` and
