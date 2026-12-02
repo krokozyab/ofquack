@@ -11,6 +11,10 @@
 #endif
 
 #include "ofquack/metadata_cache.hpp"
+#include "ofquack/fusion_filter.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/table_filter_set.hpp"
 #include "ofquack/oauth.hpp"
 #include "ofquack/report_call.hpp"
 #include "ofquack/metadata_fetch.hpp"
@@ -2468,6 +2472,9 @@ void TestAttachedViewMayRepeatRows() {
 	RunQuery(clob, "ATTACH 'fusion' AS v (TYPE oracle_fusion, FETCH_SIZE 2)");
 	CHECK(RunQuery(clob, "SELECT count(*) FROM v.main.V")->GetValue(0, 0).GetValue<int64_t>() == 6);
 	CHECK(RunQuery(clob, "SELECT D FROM v.main.V")->RowCount() == 6);
+	// A page the scan's own filter empties is not the end.
+	CHECK(RunQuery(clob, "SELECT count(*) FROM v.main.V WHERE N > '3'")->GetValue(0, 0).GetValue<int64_t>() ==
+	      2);
 	transport->tied = true;
 	CHECK(clob.Query("SELECT N, D FROM v.main.V")->GetError().find("and D is not") != std::string::npos);
 	CHECK(clob.Query("SELECT D FROM v.main.V")->GetError().find("and D is not") != std::string::npos);
@@ -2475,6 +2482,9 @@ void TestAttachedViewMayRepeatRows() {
 	duckdb::SkipSortCheckForTesting(false);
 	transport->german = true;
 	CHECK(clob.Query("SELECT N FROM v.main.V")->GetError().find("NLS_SORT=GERMAN") != std::string::npos);
+	// Nor is text equality sent, even in one request.
+	RunQuery(clob, "ATTACH 'fusion' AS one (TYPE oracle_fusion, FETCH_SIZE 0)");
+	CHECK(clob.Query("SELECT N FROM one.main.V WHERE N = 'x'")->GetError().find("NLS_SORT=GERMAN") != std::string::npos);
 	duckdb::SkipSortCheckForTesting(true);
 }
 
@@ -3483,7 +3493,8 @@ void TestNullsSurviveAboveAnAttachedScan() {
 	CHECK(counted->GetValue(0, 0).GetValue<int64_t>() == 1);
 }
 
-void TestFilterPushdownIsOffByDefault() {
+//! On by default: a predicate goes to Oracle when it can be written exactly.
+void TestFilterPushdownIsOnByDefault() {
 	ResetCache();
 	Script script;
 	auto installed = InstallCatalog(script);
@@ -3493,7 +3504,39 @@ void TestFilterPushdownIsOffByDefault() {
 	CreateSecret(connection);
 	Attach(connection);
 	RunQuery(connection, "SELECT NAME FROM fus.main.GL_JE_HEADERS WHERE JE_HEADER_ID = 1");
+	CHECK(script.executed_sql.back().find("\"JE_HEADER_ID\" = 1") != std::string::npos);
+	// Text equality too: the session compares byte by byte (checked once).
+	RunQuery(connection, "SELECT NAME FROM fus.main.GL_JE_HEADERS WHERE NAME = 'Beta'");
+	CHECK(script.executed_sql.back().find("\"NAME\" = 'Beta'") != std::string::npos);
+	// A list Oracle would refuse goes as several.
+	std::string values;
+	for (int i = 1; i <= 1500; i++) {
+		values += (values.empty() ? "" : ", ") + std::to_string(i);
+	}
+	// DuckDB hands over a run of consecutive values as a range; scattered ones
+	// arrive as the list, which Oracle takes a thousand at a time.
+	RunQuery(connection, "SELECT NAME FROM fus.main.GL_JE_HEADERS WHERE JE_HEADER_ID IN (" + values + ")");
+	CHECK(script.executed_sql.back().find("\"JE_HEADER_ID\" >= 1 AND \"JE_HEADER_ID\" <= 1500") != std::string::npos);
+	values.clear();
+	for (int i = 1; i <= 1500; i++) {
+		values += (values.empty() ? "" : ", ") + std::to_string(i * 2 - 1);
+	}
+	RunQuery(connection, "SELECT NAME FROM fus.main.GL_JE_HEADERS WHERE JE_HEADER_ID IN (" + values + ")");
+	CHECK(script.executed_sql.back().find("1999) OR \"JE_HEADER_ID\" IN (2001, ") != std::string::npos);
+}
 
+void TestFilterPushdownCanBeTurnedOff() {
+	ResetCache();
+	Script script;
+	auto installed = InstallCatalog(script);
+
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	Attach(connection);
+	RunQuery(connection, "SET fusion_scanner_filter_pushdown = false");
+	auto result = RunQuery(connection, "SELECT NAME FROM fus.main.GL_JE_HEADERS WHERE JE_HEADER_ID = 1");
+	CHECK(result->RowCount() == 1);
 	// No statement carries the predicate. A WHERE as such is not the test:
 	// the seek that pages the table writes one of its own.
 	for (const auto &sql : script.executed_sql) {
@@ -3501,7 +3544,10 @@ void TestFilterPushdownIsOffByDefault() {
 	}
 }
 
-void TestFilterPushdownWhenEnabled() {
+//! Ordering text depends on NLS_SORT, so that comparison is not sent: the scan
+//! applies it to the rows that come back. The fake returns every row whatever
+//! the statement says, so only the scan can have dropped Alpha.
+void TestUntranslatableFilterIsAppliedByTheScan() {
 	ResetCache();
 	Script script;
 	auto installed = InstallCatalog(script);
@@ -3510,30 +3556,28 @@ void TestFilterPushdownWhenEnabled() {
 	Connection connection(db);
 	CreateSecret(connection);
 	Attach(connection);
-	RunQuery(connection, "SET fusion_scanner_filter_pushdown = true");
-	RunQuery(connection, "SELECT NAME FROM fus.main.GL_JE_HEADERS WHERE JE_HEADER_ID = 1");
 
-	const auto &scan_sql = script.executed_sql.back();
-	CHECK(scan_sql.find("WHERE") != std::string::npos);
-	CHECK(scan_sql.find("\"JE_HEADER_ID\" = 1") != std::string::npos);
-}
+	auto result = RunQuery(connection, "SELECT NAME FROM fus.main.GL_JE_HEADERS WHERE NAME > 'B'");
+	CHECK(result->RowCount() == 1 && result->GetValue(0, 0).ToString() == "Beta");
+	CHECK(script.executed_sql.back().find("\"NAME\" >") == std::string::npos);
 
-//! Ordering text depends on NLS_SORT, which this connection does not negotiate,
-//! so the comparison Oracle would make need not be the one DuckDB would.
-void TestUntranslatableFilterIsRefusedRatherThanApproximated() {
-	ResetCache();
-	Script script;
-	auto installed = InstallCatalog(script);
+	// One part sent, the other kept.
+	result = RunQuery(connection, "SELECT JE_HEADER_ID FROM fus.main.GL_JE_HEADERS WHERE JE_HEADER_ID IN (2, 5) AND "
+	                              "NAME > 'B'");
+	CHECK(result->RowCount() == 1 && result->GetValue(0, 0).GetValue<int64_t>() == 2);
+	CHECK(script.executed_sql.back().find("\"JE_HEADER_ID\" IN (2, 5)") != std::string::npos);
 
-	DuckDB db(nullptr);
-	Connection connection(db);
-	CreateSecret(connection);
-	Attach(connection);
-	RunQuery(connection, "SET fusion_scanner_filter_pushdown = true");
-
-	auto result = connection.Query("SELECT NAME FROM fus.main.GL_JE_HEADERS WHERE NAME > 'M'");
-	CHECK(result->HasError());
-	CHECK(result->GetError().find("fusion_scanner_filter_pushdown") != std::string::npos);
+	// Over two columns, and with a function of the column: kept whole.
+	result = RunQuery(connection, "SELECT JE_HEADER_ID FROM fus.main.GL_JE_HEADERS WHERE JE_HEADER_ID * length(NAME) = 8");
+	CHECK(result->RowCount() == 1 && result->GetValue(0, 0).GetValue<int64_t>() == 2);
+	result = RunQuery(connection, "SELECT count(*) FROM fus.main.GL_JE_HEADERS WHERE JE_HEADER_ID < length(NAME) - 3");
+	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 1);
+	result = RunQuery(connection, "SELECT count(*) FROM fus.main.GL_JE_HEADERS WHERE lower(NAME) = 'alpha'");
+	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 1);
+	// Longer than Oracle takes as a literal.
+	result = RunQuery(connection, "SELECT count(*) FROM fus.main.GL_JE_HEADERS WHERE NAME = repeat('x', 5000)");
+	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 0);
+	CHECK(script.executed_sql.back().find("xxxx") == std::string::npos);
 }
 
 void TestAttachedCatalogIsReadOnly() {
@@ -4144,9 +4188,9 @@ const TestCase TESTS[] = {
     {"attached entry rejects invalidated metadata", TestAttachedEntryRejectsInvalidatedMetadata},
     {"retained catalog columns survive invalidation", TestRetainedCatalogColumnsSurviveInvalidation},
     {"nulls survive above an attached scan", TestNullsSurviveAboveAnAttachedScan},
-    {"filter pushdown is off by default", TestFilterPushdownIsOffByDefault},
-    {"filter pushdown when enabled", TestFilterPushdownWhenEnabled},
-    {"untranslatable filter is refused", TestUntranslatableFilterIsRefusedRatherThanApproximated},
+    {"filter pushdown is on by default", TestFilterPushdownIsOnByDefault},
+    {"filter pushdown can be turned off", TestFilterPushdownCanBeTurnedOff},
+    {"untranslatable filter is applied by the scan", TestUntranslatableFilterIsAppliedByTheScan},
     {"attached catalog is read-only", TestAttachedCatalogIsReadOnly},
     {"listed but undescribable table is explained", TestListedButUndescribableTableIsExplained},
     {"unknown table in attached catalog", TestUnknownTableInAttachedCatalog},

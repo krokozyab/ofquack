@@ -268,11 +268,17 @@ Things that will bite if changed:
   local storage manager from it. Read-only is enforced by the catalog's own refusals instead.
 
 Projection pushdown is always on: every selected column travels back as base64-encoded XML.
-Filter pushdown is behind `fusion_scanner_filter_pushdown`, **off by default** — DuckDB removes a
-filter it has handed to a scan, so anything not translatable exactly must fail rather than be
-approximated. Refused on purpose: ordered comparison on text (depends on `NLS_SORT`), the empty
-string (Oracle stores `''` as NULL), bare date literals (`NLS_DATE_FORMAT`), `IN` past 1000,
-and any column whose type was inferred rather than read from the dictionary.
+Filter pushdown is behind `fusion_scanner_filter_pushdown`, **on by default**. DuckDB removes a
+filter it has handed to a scan, so `SplitFusionFilters` splits each at its `AND`s: what can be
+written exactly goes into the Oracle `WHERE`, and the rest comes back as an expression the scan
+evaluates over each chunk (`FusionCatalogScan`; a chunk it empties is not the end of the scan).
+A refusal costs speed, never rows. Kept in DuckDB: ordered comparison on text (`NLS_SORT`), the
+empty string (Oracle stores `''` as NULL), strings over 4,000 bytes, dates before 1582-10-15,
+functions of a column, multi-column predicates, and any column whose type was inferred rather
+than read from the dictionary. Text equality triggers `RequireBinarySort` even without paging.
+An optional filter (a join's hint) is sent when it translates and dropped when it does not.
+A contiguous `IN` arrives from DuckDB as a range; a scattered one longer than 1,000 is sent as
+several lists joined by `OR`.
 
 ## SSO
 

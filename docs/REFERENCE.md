@@ -607,20 +607,30 @@ Set with `SET`, read with `current_setting()`. They apply to the session.
 | Setting | Default | What it does |
 |---|---|---|
 | `fusion_scanner_stable_paging` | `true` | Gives a paged statement an order, so its pages partition the result instead of sampling it. Turning it off is faster and lets pages repeat and skip rows. |
-| `fusion_scanner_filter_pushdown` | `false` | Sends `WHERE` predicates on attached tables to Fusion. Off because DuckDB removes a pushed filter from its own plan, so anything not translatable exactly must fail rather than be approximated. |
+| `fusion_scanner_filter_pushdown` | `true` | Sends `WHERE` predicates on attached tables to Fusion when they can be written exactly; the scan applies the rest to the rows that come back. `false` filters everything in DuckDB. |
 | `fusion_scanner_metadata_page_size` | `2000` | Rows per page when building the table-name index. Column metadata keeps its separate 400-row page size. |
 
 ```sql
-SET fusion_scanner_filter_pushdown = true;
-SELECT invoice_num FROM f.AP_INVOICES_ALL WHERE vendor_id = 12345;
+SELECT invoice_num FROM f.AP_INVOICES_ALL WHERE vendor_id = 12345 AND invoice_num > 'M';
 ```
 
-With pushdown on, `vendor_id = 12345` reaches Oracle and only matching rows
-travel back. A predicate that cannot be translated exactly — an ordered
-comparison on text, which depends on `NLS_SORT`; a comparison with `''`, which
-Oracle stores as `NULL`; a bare date literal, which depends on
-`NLS_DATE_FORMAT`; an `IN` list past 1000 — raises an error naming itself, so
-that you can turn the setting off rather than receive wrong rows.
+`vendor_id = 12345` reaches Oracle and only matching rows travel back;
+`invoice_num > 'M'` does not, since ordering text depends on `NLS_SORT`, and the
+scan applies it to those rows instead. A filter is split at its `AND`s and each
+part goes where it can be applied exactly, so a part that cannot be sent costs
+speed, never rows. On dev1, two equalities on `FND_LOOKUP_VALUES` (380,421
+rows) returned in under five seconds; without pushdown the same read had not
+finished after thirteen minutes.
+
+Sent to Oracle: `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `IN` and
+`AND`/`OR` of them on numbers, dates and timestamps; on text only `=`, `<>` and
+`IN`, and only while the session compares text byte by byte (`NLS_SORT` and
+`NLS_COMP` are `BINARY`, asked once per process). A list longer than Oracle's
+1,000 goes as several joined by `OR`. Kept in DuckDB: ordered comparison of
+text, `LIKE`, a comparison with `''` (Oracle stores it as `NULL`), strings
+longer than 4,000 bytes, dates before 1582-10-15 (Oracle keeps those on the
+Julian calendar), functions of a column, predicates over two columns, and any
+column whose type was guessed from data rather than read from the dictionary.
 
 ---
 

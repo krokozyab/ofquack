@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/default/default_generator.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -299,6 +300,8 @@ struct FusionCatalogScanState : public GlobalTableFunctionState {
 	vector<string> projected_names;
 	vector<LogicalType> projected_types;
 	string where_clause;
+	//! What of the filters Oracle is not sent, applied here to each chunk.
+	unique_ptr<Expression> local_filter;
 	//! Number of vectors the chunk carries. COUNT(*) reads no columns at all.
 	idx_t chunk_columns = 0;
 
@@ -477,8 +480,12 @@ unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &contex
 		state->projected_types.push_back(column.type);
 	}
 
+	bool compares_text = false;
 	if (input.filters) {
-		state->where_clause = BuildOracleWhereClause(*input.filters, bind_data.columns, selected);
+		auto split = SplitFusionFilters(*input.filters, bind_data.columns, selected);
+		state->where_clause = std::move(split.where);
+		state->local_filter = std::move(split.local);
+		compares_text = split.compares_text;
 	}
 
 	const auto from_table = " FROM " + KeywordHelper::WriteQuotedAndEscaped(bind_data.object_name, '"');
@@ -599,7 +606,8 @@ unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &contex
 		}
 	}
 
-	if (state->paginate && bind_data.state->options.stable_paging) {
+	// Text equality sent to Oracle is exact only when it compares byte by byte.
+	if ((state->paginate && bind_data.state->options.stable_paging) || compares_text) {
 		RequireBinarySort(bind_data.state->config.endpoint + "\n" + bind_data.state->principal,
 		                  [&](const string &sql) { return FetchCatalogStatement(bind_data, *state, context, sql); });
 	}
@@ -618,7 +626,10 @@ unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &contex
 	return std::move(state);
 }
 
-void FusionCatalogScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+void FusionCatalogScan(ClientContext &context, TableFunctionInput &data, DataChunk &output);
+
+//! One chunk, before the filters Oracle was not sent.
+void FusionCatalogScanRows(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 	auto &bind_data = data.bind_data->CastNoConst<FusionCatalogScanBindData>();
 	auto &state = data.global_state->Cast<FusionCatalogScanState>();
 
@@ -699,6 +710,29 @@ void FusionCatalogScan(ClientContext &context, TableFunctionInput &data, DataChu
 	}
 	state.offset_in_page += to_emit;
 	state.rows_emitted += to_emit;
+}
+
+void FusionCatalogScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<FusionCatalogScanState>();
+	while (true) {
+		FusionCatalogScanRows(context, data, output);
+		if (!state.local_filter || output.size() == 0) {
+			return;
+		}
+		ExpressionExecutor executor(context, *state.local_filter);
+		SelectionVector selection(STANDARD_VECTOR_SIZE);
+		const auto kept = executor.SelectExpression(output, selection);
+		if (kept == output.size()) {
+			return;
+		}
+		if (kept > 0) {
+			output.Slice(selection, kept);
+			return;
+		}
+		// A chunk the filters empty is not the end of the scan, which an empty
+		// chunk says: the next one is read.
+		output.Reset();
+	}
 }
 
 //! Without this DuckDB does not recognise the scan as reading a base table.
@@ -1184,10 +1218,9 @@ bool CatalogColumnsSurviveInvalidationForTesting(ClientContext &context) {
 void RegisterFusionCatalog(ExtensionLoader &loader) {
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	config.AddExtensionOption("fusion_scanner_filter_pushdown",
-	                          "Send WHERE predicates on an attached Oracle Fusion table to Fusion. Off by default: "
-	                          "DuckDB removes a pushed filter from the plan, so a predicate that cannot be "
-	                          "translated exactly must fail the query rather than be approximated.",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	                          "Send WHERE predicates on an attached Oracle Fusion table to Fusion. What cannot be "
+	                          "written exactly as Oracle SQL is applied by the scan to the rows that come back.",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("fusion_scanner_stable_paging",
 	                          "Give a paged statement an order, so that its pages partition the result instead of "
 	                          "sampling it: an attached table by its primary key (or ROWID), a query by every "

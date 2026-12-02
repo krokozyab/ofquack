@@ -18,16 +18,26 @@ struct FusionColumn {
 	bool type_from_dictionary = false;
 };
 
-//! Translates the filters DuckDB handed to a scan into an Oracle WHERE clause.
-//!
-//! Once DuckDB gives a filter to a scan it removes it from the plan, so
-//! whatever is returned here must be applied *exactly*. Anything that cannot be
-//! translated with certainty throws NotImplementedException rather than being
-//! approximated -- an approximate filter is a silently wrong answer.
+//! The filters DuckDB handed a scan, split between Oracle and the scan.
+struct FusionFilterSplit {
+	//! What Oracle is sent, written exactly; empty for nothing.
+	string where;
+	//! Everything else, over the scan's output chunk, for the scan to apply to
+	//! the rows that come back; null for nothing.
+	unique_ptr<Expression> local;
+	//! Whether `where` compares text, which is exact only when Oracle compares
+	//! byte by byte.
+	bool compares_text = false;
+};
+
+//! Once DuckDB gives a filter to a scan it removes it from the plan, so every
+//! part of it must be applied exactly, by one side or the other. What can be
+//! written as Oracle SQL with certainty goes into `where`; the rest is left in
+//! `local` rather than approximated. A refusal costs speed, never rows.
 //!
 //! `scanned_columns` maps a filter's key to a column: the keys of
 //! TableFilterSet are indexes into the projection, not column ids.
-string BuildOracleWhereClause(const TableFilterSet &filters, const vector<FusionColumn> &columns,
-                              const vector<column_t> &scanned_columns);
+FusionFilterSplit SplitFusionFilters(const TableFilterSet &filters, const vector<FusionColumn> &columns,
+                                     const vector<column_t> &scanned_columns);
 
 } // namespace duckdb

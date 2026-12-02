@@ -8,22 +8,35 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
+
+#include <functional>
 
 namespace duckdb {
 
 namespace {
 
-//! Oracle rejects an IN list longer than this.
+//! Oracle rejects an IN list longer than this; a longer one goes as several.
 constexpr idx_t MAX_IN_LIST = 1000;
 
+//! Oracle rejects a string literal longer than this (ORA-01704).
+constexpr idx_t MAX_LITERAL_BYTES = 4000;
+
+//! Thrown by the translator for what it cannot write exactly. The predicate is
+//! then left for the scan to apply, so this costs speed and nothing else.
 [[noreturn]] void Refuse(const string &what) {
-	throw NotImplementedException(
-	    "ofquack cannot push %s to Oracle Fusion without changing the result. "
-	    "Run with SET fusion_scanner_filter_pushdown = false to filter in DuckDB instead.",
-	    what);
+	throw NotImplementedException("ofquack cannot push %s to Oracle Fusion without changing the result", what);
+}
+
+//! A date as text Oracle reads the same: four-digit year, on the Gregorian
+//! calendar. Oracle keeps dates before 1582-10-15 on the Julian one.
+void RequireGregorianDate(const string &text) {
+	if (text.size() < 10 || text.find_first_not_of("0123456789") != 4 || text[4] != '-' || text < "1582-10-15") {
+		Refuse("a date outside the Gregorian calendar Oracle and DuckDB share");
+	}
 }
 
 string QuoteIdentifier(const string &name) {
@@ -67,7 +80,11 @@ string OracleLiteral(const Value &value, const FusionColumn &column) {
 		if (!IsNumericType(value.type())) {
 			Refuse("a non-numeric constant compared with a numeric column");
 		}
-		return value.ToString();
+		const auto text = value.ToString();
+		if (text.find_first_not_of("0123456789.-+e") != string::npos) {
+			Refuse("a number Oracle has no literal for");
+		}
+		return text;
 	}
 
 	if (IsTextType(column.type)) {
@@ -80,6 +97,9 @@ string OracleLiteral(const Value &value, const FusionColumn &column) {
 			// it matches empty strings in DuckDB. Different predicates.
 			Refuse("a comparison with the empty string");
 		}
+		if (text.size() > MAX_LITERAL_BYTES || text.find('\0') != string::npos) {
+			Refuse("a string Oracle cannot take as a literal");
+		}
 		return "'" + StringUtil::Replace(text, "'", "''") + "'";
 	}
 
@@ -88,6 +108,7 @@ string OracleLiteral(const Value &value, const FusionColumn &column) {
 			Refuse("a non-date constant compared with a date column");
 		}
 		// The format is spelled out so NLS_DATE_FORMAT cannot reinterpret it.
+		RequireGregorianDate(value.ToString());
 		return "TO_DATE('" + value.ToString() + "', 'YYYY-MM-DD')";
 	}
 
@@ -96,6 +117,7 @@ string OracleLiteral(const Value &value, const FusionColumn &column) {
 			Refuse("a non-timestamp constant compared with a timestamp column");
 		}
 		auto text = value.ToString();
+		RequireGregorianDate(text);
 		// DuckDB prints 'YYYY-MM-DD HH:MM:SS[.ffffff]'.
 		return "TO_TIMESTAMP('" + text + "', 'YYYY-MM-DD HH24:MI:SS.FF')";
 	}
@@ -236,11 +258,9 @@ string TranslateExpression(const Expression &expression, const FusionColumn &col
 				Refuse("an empty IN list");
 			}
 			RequireColumnReference(*children[0]);
-			const auto value_count = children.size() - 1;
-			if (value_count > MAX_IN_LIST) {
-				Refuse("an IN list of " + std::to_string(value_count) + " values (Oracle allows " +
-				       std::to_string(MAX_IN_LIST) + ")");
-			}
+			// Oracle takes at most a thousand values in one list, so a longer one
+			// goes as several joined by OR.
+			string lists;
 			string values;
 			for (idx_t index = 1; index < children.size(); index++) {
 				if (!values.empty()) {
@@ -249,8 +269,12 @@ string TranslateExpression(const Expression &expression, const FusionColumn &col
 				// One untranslatable element refuses the whole list: applying
 				// part of an IN would drop rows that belong in the result.
 				values += OracleLiteral(RequireConstant(*children[index]), column);
+				if (index % MAX_IN_LIST == 0 || index + 1 == children.size()) {
+					lists += (lists.empty() ? "" : " OR ") + quoted_name + " IN (" + values + ")";
+					values.clear();
+				}
 			}
-			return quoted_name + " IN (" + values + ")";
+			return "(" + lists + ")";
 		}
 		default:
 			Refuse("operator " + ExpressionTypeToString(op.GetExpressionType()));
@@ -278,70 +302,88 @@ string TranslateExpression(const Expression &expression, const FusionColumn &col
 	}
 }
 
-//! An optional filter is a hint, not a requirement: DuckDB does not rely on it
-//! being applied, so one that cannot be translated is simply dropped. Anything
-//! else must translate or refuse.
-bool TryTranslate(const TableFilter &filter, const FusionColumn &column, const string &quoted_name, string &out) {
-	if (filter.filter_type != TableFilterType::EXPRESSION_FILTER) {
-		// LogicalGet converts every legacy filter before a scan sees it, so one
-		// arriving here is a planner path this code has not met.
-		Refuse("filter kind " + std::to_string(static_cast<int>(filter.filter_type)));
-	}
-	const auto &expression = *filter.Cast<ExpressionFilter>().expr;
-	if (!IsOptionalWrapper(expression)) {
-		out = TranslateExpression(expression, column, quoted_name);
-		return true;
-	}
-	const auto *child = OptionalChild(expression);
-	if (!child) {
-		return false;
-	}
-	try {
-		out = TranslateExpression(*child, column, quoted_name);
-		return true;
-	} catch (const NotImplementedException &) {
-		// Dropping an optional filter is allowed; refusing the query is not.
-		return false;
-	}
+//! The filter as an expression over the scan's output chunk, for the scan to
+//! apply. It was written over a placeholder column (index 0), or for a filter on
+//! several columns over indexes `column_indexes` maps to the projection; either
+//! way they become positions in the chunk.
+unique_ptr<Expression> OverTheChunk(const ExpressionFilter &filter, const Expression &source, bool several_columns,
+                                    idx_t projection) {
+	auto expression = source.Copy();
+	ExpressionIterator::EnumerateExpression(expression, [&](unique_ptr<Expression> &node) {
+		if (node->GetExpressionClass() != ExpressionClass::BOUND_REF) {
+			return;
+		}
+		const auto &reference = node->Cast<BoundReferenceExpression>();
+		const auto position = several_columns ? filter.column_indexes.at(reference.Index()).GetIndex() : projection;
+		node = make_uniq<BoundReferenceExpression>(reference.GetReturnType(), position);
+	});
+	return expression;
+}
+
+void AddLocal(unique_ptr<Expression> &local, unique_ptr<Expression> piece) {
+	local = local ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(local),
+	                                                       std::move(piece))
+	              : std::move(piece);
 }
 
 } // namespace
 
-string BuildOracleWhereClause(const TableFilterSet &filters, const vector<FusionColumn> &columns,
-                              const vector<column_t> &scanned_columns) {
-	if (filters.HasMultiColumnFilters()) {
-		// Each column of such a predicate is bound as its own reference; this
+FusionFilterSplit SplitFusionFilters(const TableFilterSet &filters, const vector<FusionColumn> &columns,
+                                     const vector<column_t> &scanned_columns) {
+	FusionFilterSplit split;
+	for (const auto &filter : filters.GetMultiColumnFilters()) {
+		// Each column of such a predicate is bound as its own reference; the
 		// translator proves things about one column at a time.
-		Refuse("a predicate over more than one column");
+		const auto &expression_filter = filter->Cast<ExpressionFilter>();
+		if (!IsOptionalWrapper(*expression_filter.expr)) {
+			AddLocal(split.local, OverTheChunk(expression_filter, *expression_filter.expr, true, 0));
+		}
 	}
-	string predicate;
 	for (const auto &entry : filters) {
 		// The key indexes the projection, not the table.
 		const auto projection = entry.GetIndex().GetIndex();
-		if (projection >= scanned_columns.size()) {
-			Refuse("a filter on a column this scan does not read");
+		if (projection >= scanned_columns.size() || scanned_columns[projection] >= columns.size()) {
+			// Neither Oracle nor this scan could apply it.
+			throw InternalException("a filter on a column the attached scan does not read");
 		}
-		const auto column_index = scanned_columns[projection];
-		if (column_index >= columns.size()) {
-			Refuse("a filter on a virtual column");
+		const auto &column = columns[scanned_columns[projection]];
+		const auto &expression_filter = entry.Filter().Cast<ExpressionFilter>();
+		// Taken one conjunct at a time, so the part Oracle can be sent goes even
+		// when the rest cannot.
+		vector<const Expression *> pieces;
+		std::function<void(const Expression &)> flatten = [&](const Expression &expression) {
+			if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+			    expression.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+				for (const auto &child : expression.Cast<BoundConjunctionExpression>().GetChildren()) {
+					flatten(*child);
+				}
+			} else {
+				pieces.push_back(&expression);
+			}
+		};
+		flatten(*expression_filter.expr);
+		for (const auto *piece : pieces) {
+			// An optional filter is a hint DuckDB does not rely on: sent when it
+			// can be, dropped when it cannot. The scan cannot evaluate one anyway:
+			// a join completes it at run time.
+			const bool optional = IsOptionalWrapper(*piece);
+			const auto *shape = optional ? OptionalChild(*piece) : piece;
+			// A type guessed from data need not be the one Oracle compares by.
+			if (shape && column.type_from_dictionary) {
+				try {
+					split.where += (split.where.empty() ? "" : " AND ") +
+					               TranslateExpression(*shape, column, QuoteIdentifier(column.name));
+					split.compares_text = split.compares_text || IsTextType(column.type);
+					continue;
+				} catch (const NotImplementedException &) {
+				}
+			}
+			if (!optional) {
+				AddLocal(split.local, OverTheChunk(expression_filter, *piece, false, projection));
+			}
 		}
-		const auto &column = columns[column_index];
-		if (!column.type_from_dictionary) {
-			// The type came from looking at data, so Oracle's comparison and
-			// DuckDB's need not agree on what the column even is.
-			Refuse("a filter on a column whose type was inferred rather than read from the dictionary");
-		}
-
-		string translated;
-		if (!TryTranslate(entry.Filter(), column, QuoteIdentifier(column.name), translated)) {
-			continue;
-		}
-		if (!predicate.empty()) {
-			predicate += " AND ";
-		}
-		predicate += translated;
 	}
-	return predicate;
+	return split;
 }
 
 } // namespace duckdb

@@ -49,19 +49,23 @@ Consequences worth planning around:
 
 ## Filter pushdown is conservative
 
-Off by default. When enabled, a predicate that cannot be translated *exactly*
-raises an error rather than being approximated, because DuckDB removes a
-pushed-down filter from its own plan. Refused on purpose:
+On by default, for attached tables. DuckDB removes a filter it hands to a scan,
+so every part of it is applied exactly by one side: what can be written as
+Oracle SQL with certainty goes to Oracle, and the scan applies the rest to the
+rows that come back. Kept in DuckDB on purpose:
 
 | Predicate | Why |
 |---|---|
-| `text_col > 'M'` | Ordering depends on `NLS_SORT`/`NLS_COMP`, which is not negotiated |
+| `text_col > 'M'`, `LIKE` | Ordering depends on `NLS_SORT`/`NLS_COMP` |
 | `col = ''` | Oracle stores `''` as NULL, so this means something different there |
-| Bare date literals | `NLS_DATE_FORMAT` can reinterpret them; `TO_DATE` with an explicit format is used instead |
-| `IN` past 1000 values | Oracle's own limit |
+| Dates before 1582-10-15 | Oracle keeps them on the Julian calendar, DuckDB on the Gregorian |
+| Strings over 4,000 bytes | Oracle's literal limit |
+| Functions of a column, two columns | Not translated |
 | Any inferred-type column | The comparison Oracle makes and the one DuckDB makes need not agree |
 
-Equality on text *is* pushed: it does not depend on collation.
+Equality on text *is* sent, once the session is checked to compare text byte by
+byte. A column with a `COLLATE` of its own is not detected; there were none on
+dev1. `SET fusion_scanner_filter_pushdown = false` keeps every filter in DuckDB.
 
 ## Not supported
 
