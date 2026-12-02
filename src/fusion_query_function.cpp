@@ -130,7 +130,8 @@ void RefuseIgnoredOffset(const FusionQueryBindData &bind_data, FusionQueryGlobal
 	if (state.offset_honoured || fetched.rows.empty() || state.page.rows != fetched.rows) {
 		return;
 	}
-	if (FetchPageOf(bind_data, base_sql, context, ofquack::OFFSET_PAST_ANY_END).rows.empty()) {
+	const auto probe = ofquack::ProbePastAnyEnd(base_sql);
+	if (ParseResponseOrThrow(ExecuteOrThrow(bind_data, probe, context), probe).rows.empty()) {
 		state.offset_honoured = true;
 		return;
 	}
@@ -151,8 +152,8 @@ bool RefusedTheOrder(const std::exception &error) {
 //! sort: the refusal is a compile-time one. Any other failure is the caller's
 //! problem and propagates.
 bool OracleRefusesToOrderBy(const FusionQueryBindData &bind_data, ClientContext &context,
-                            const std::vector<uint64_t> &positions) {
-	const auto probe = ofquack::OrderProbe(bind_data.sql, positions);
+                            const std::vector<string> &columns) {
+	const auto probe = ofquack::OrderProbe(bind_data.sql, columns);
 	try {
 		// Parsed as well as executed: a refusal can arrive as an HTTP error or
 		// as a fault inside a successful response, and both have to count.
@@ -173,14 +174,14 @@ bool OracleRefusesToOrderBy(const FusionQueryBindData &bind_data, ClientContext 
 //! type of a CLOB column, DUMP and VSIZE included -- and it is paid once, and
 //! only by statements with a LOB among their columns.
 void CollectUnsortable(const FusionQueryBindData &bind_data, ClientContext &context,
-                       const std::vector<uint64_t> &subset, std::vector<uint64_t> &unsortable) {
+                       const std::vector<string> &subset, std::vector<string> &unsortable) {
 	if (subset.size() == 1) {
 		unsortable.push_back(subset.front());
 		return;
 	}
 	const auto middle = subset.begin() + static_cast<std::ptrdiff_t>(subset.size() / 2);
 	for (const auto &half :
-	     {std::vector<uint64_t>(subset.begin(), middle), std::vector<uint64_t>(middle, subset.end())}) {
+	     {std::vector<string>(subset.begin(), middle), std::vector<string>(middle, subset.end())}) {
 		if (OracleRefusesToOrderBy(bind_data, context, half)) {
 			CollectUnsortable(bind_data, context, half, unsortable);
 		}
@@ -191,29 +192,25 @@ void CollectUnsortable(const FusionQueryBindData &bind_data, ClientContext &cont
 //! Called only after it refused the order over every column, which is what a
 //! CLOB or LONG in the select list does.
 string WrapperWithoutUnsortableColumns(const FusionQueryBindData &bind_data, ClientContext &context) {
-	std::vector<uint64_t> all;
-	all.reserve(bind_data.columns.size());
-	for (idx_t i = 0; i < bind_data.columns.size(); i++) {
-		all.push_back(static_cast<uint64_t>(i) + 1);
-	}
+	const auto &all = bind_data.first_page.columns;
 	// The whole set is already known to be refused; the search starts from
 	// its halves.
-	std::vector<uint64_t> unsortable;
+	std::vector<string> unsortable;
 	CollectUnsortable(bind_data, context, all, unsortable);
 
-	std::vector<uint64_t> positions;
-	for (const auto position : all) {
-		if (std::find(unsortable.begin(), unsortable.end(), position) == unsortable.end()) {
-			positions.push_back(position);
+	std::vector<string> sortable;
+	for (const auto &column : all) {
+		if (std::find(unsortable.begin(), unsortable.end(), column) == unsortable.end()) {
+			sortable.push_back(column);
 		}
 	}
-	if (positions.empty()) {
+	if (sortable.empty()) {
 		throw IOException("Every column of the statement is a LOB or LONG, which Oracle cannot order by, so its "
 		                  "pages cannot be kept consistent.\nGive the statement an ORDER BY of its own, or pass "
 		                  "stable_paging := false.\nSQL: %s",
 		                  bind_data.sql);
 	}
-	return ofquack::WrapWithOrderByPositions(bind_data.sql, positions);
+	return ofquack::WrapWithOrderBy(bind_data.sql, sortable);
 }
 
 LogicalType ToLogicalType(const ofquack::InferredColumn &inferred) {
@@ -388,8 +385,10 @@ unique_ptr<FunctionData> FusionQueryBind(ClientContext &context, TableFunctionBi
 	// decided before the first page is fetched. Ordering by every column of the
 	// output is a total order on what the caller sees: rows that tie on all of
 	// them are interchangeable, so a page boundary between them changes nothing.
-	if (bind_data->paginate && bind_data->options.stable_paging && !ofquack::HasOrderBy(bind_data->sql)) {
-		bind_data->paged_sql = ofquack::WrapWithOrderBy(bind_data->sql, bind_data->columns.size());
+	// Every column the statement has, which a declared schema need not name.
+	if (bind_data->paginate && bind_data->options.stable_paging && !bind_data->first_page.columns.empty() &&
+	    !ofquack::HasOrderBy(bind_data->sql)) {
+		bind_data->paged_sql = ofquack::WrapWithOrderBy(bind_data->sql, bind_data->first_page.columns);
 		bind_data->first_page_needs_reordering = true;
 	}
 

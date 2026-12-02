@@ -663,18 +663,22 @@ void TestOrderingRewrites() {
 
 	// Wrapped rather than appended to: appending would attach the clause to the
 	// last branch of a UNION rather than to the result as a whole.
-	CHECK(WrapWithOrderBy("SELECT a FROM t UNION ALL SELECT a FROM u", 1) ==
-	      "SELECT * FROM (SELECT a FROM t UNION ALL SELECT a FROM u) ORDER BY 1");
-	CHECK(WrapWithOrderBy("SELECT a, b, c FROM t", 3) == "SELECT * FROM (SELECT a, b, c FROM t) ORDER BY 1, 2, 3");
+	CHECK(WrapWithOrderBy("SELECT a FROM t UNION ALL SELECT a FROM u", {"A"}) ==
+	      "SELECT * FROM (SELECT a FROM t UNION ALL SELECT a FROM u) ORDER BY \"A\"");
+	CHECK(WrapWithOrderBy("SELECT a, b, c FROM t;", {"A", "B", "C"}) ==
+	      "SELECT * FROM (SELECT a, b, c FROM t) ORDER BY \"A\", \"B\", \"C\"");
+	// Named as Oracle names them, not as dbms_xmlgen escapes them for XML.
+	CHECK(WrapWithOrderBy("SELECT 1", {"COUNT_x0028__x002A__x0029_", "a_x0020_b", "Q\"_x00E9_"}) ==
+	      "SELECT * FROM (SELECT 1) ORDER BY \"COUNT(*)\", \"a b\", \"Q\"\"\xC3\xA9\"");
+	CHECK(WrapWithOrderBy("SELECT 1", {"A_x00", "B_x12345_", "C_xZZZZ_"}) ==
+	      "SELECT * FROM (SELECT 1) ORDER BY \"A_x00\", \"B_x12345_\", \"C_xZZZZ_\"");
 }
 
 //! The probe that asks whether Oracle will order by a set of columns must
 //! not make it do any work: one row, taken before the ORDER BY applies.
 void TestOrderProbe() {
-	CHECK(ofquack::OrderProbe("SELECT a, doc, b FROM t", {1, 3}) ==
-	      "SELECT * FROM (SELECT * FROM (SELECT a, doc, b FROM t) WHERE ROWNUM <= 1) ORDER BY 1, 3");
-	CHECK(ofquack::WrapWithOrderByPositions("SELECT a, doc, b FROM t", {1, 3}) ==
-	      "SELECT * FROM (SELECT a, doc, b FROM t) ORDER BY 1, 3");
+	CHECK(ofquack::OrderProbe("SELECT a, doc, b FROM t", {"A", "B"}) ==
+	      "SELECT * FROM (SELECT * FROM (SELECT a, doc, b FROM t) WHERE ROWNUM <= 1) ORDER BY \"A\", \"B\"");
 }
 
 //! A seek writes the last row's key back into the next statement. The report
@@ -1175,6 +1179,32 @@ void TestTokenCacheExpiryAndRefresh() {
 	ofquack::TokenCache::SetClockForTesting(nullptr);
 }
 
+//! A secret's own token says who is asking. Whoever signed in to the host in the
+//! meantime is somebody else, unless the token says the same name.
+void TestTokenForKeepsToOnePerson() {
+	auto &cache = ofquack::TokenCache::Get();
+	cache.Clear();
+	const auto token = [](const std::string &who, const std::string &note) {
+		return MakeJwt("{\"sub\":\"" + who + "\",\"n\":\"" + note + "\"}");
+	};
+	const auto configured = token("a", "old");
+	CHECK(ofquack::TokenFor("host", "").empty());
+	CHECK(ofquack::TokenFor("host", configured) == configured);
+	cache.Store("host", token("b", "new"), "", 3600);
+	CHECK(ofquack::TokenFor("host", configured) == configured);
+	CHECK(ofquack::TokenFor("host", "") == token("b", "new"));
+	// Not even the same person's: the browser's sign-in may carry other rights.
+	cache.Store("host", token("a", "new"), "", 3600);
+	CHECK(ofquack::TokenFor("host", configured) == configured);
+	cache.Clear();
+}
+
+//! The probe has to fit wherever a later page of the same statement does.
+void TestProbePastAnyEndIsNoLongerThanAPage() {
+	CHECK(ofquack::ProbePastAnyEnd("SELECT a FROM t;").size() <= ofquack::ApplyPagination("SELECT a FROM t;", 1, 1).size());
+	CHECK(Contains(ofquack::ProbePastAnyEnd("SELECT a FROM t"), "SELECT a FROM t OFFSET 1e15 ROW"));
+}
+
 void TestTokenCacheFallbackLifetime() {
 	int64_t now = 500000;
 	ofquack::TokenCache::SetClockForTesting([&now]() { return now; });
@@ -1630,7 +1660,10 @@ void TestJsonReportRefusesDuplicateNames() {
 			ParseRows(MakeJsonReport("{\"ID\":null,\"ID\":null}", rows.empty() ? std::vector<std::string>() : std::vector<std::string> {rows}));
 		}));
 	}
-	CHECK(Throws([]() { ParseRows(MakeJsonReport("{\"ID\":null}", {"{\"ID\":1,\"ID\":2}"})); }));
+	for (const std::string row : {"{\"ID\":1,\"ID\":2}", "{\"ID\":null,\"ID\":7}", "{\"ID\":7,\"ID\":null}",
+	                              "{\"ID\":null,\"ID\":null}"}) {
+		CHECK(Throws([&]() { ParseRows(MakeJsonReport("{\"ID\":null}", {row})); }));
+	}
 }
 
 void TestInferenceKeepsNumbersThatDoNotFit() {
@@ -1910,6 +1943,23 @@ void TestSecuredViewsReplaceTablesOnly() {
 	    // The alias of a table with a modifier comes after it.
 	    {"SELECT * FROM @ AS OF SCN 100 m", "SELECT * FROM ! AS OF SCN 100 m"},
 	    {"SELECT * FROM @ SAMPLE (1) m, @", "SELECT * FROM ! SAMPLE (1) m, #"},
+	    // A clause's word is an alias when nothing of the clause follows.
+	    {"SELECT model.x FROM @ model", "SELECT model.x FROM ! model"},
+	    {"SELECT * FROM @ offset, @ window WHERE 1 = 1", "SELECT * FROM ! offset, ! window WHERE 1 = 1"},
+	    {"SELECT * FROM (SELECT 1 FROM @ fetch) v", "SELECT * FROM (SELECT 1 FROM ! fetch) v"},
+	    {"SELECT * FROM @ model JOIN b ON 1 = 1", "SELECT * FROM ! model JOIN b ON 1 = 1"},
+	    {"SELECT * FROM @ offset OFFSET 5 ROWS", "SELECT * FROM ! offset OFFSET 5 ROWS"},
+	    {"SELECT * FROM @ left, b", "SELECT * FROM ! left, b"},
+	    {"SELECT * FROM @ model FOR UPDATE", "SELECT * FROM ! model FOR UPDATE"},
+	    {"SELECT * FROM @ left FOR UPDATE OF x", "SELECT * FROM ! left FOR UPDATE OF x"},
+	    {"SELECT * FROM @ FOR UPDATE", "SELECT * FROM # FOR UPDATE"},
+	    {"SELECT * FROM @ MODEL DIMENSION BY (a) MEASURES (b) RULES ()", "SELECT * FROM # MODEL DIMENSION BY (a) MEASURES (b) RULES ()"},
+	    {"SELECT * FROM @ OFFSET 5 ROWS", "SELECT * FROM # OFFSET 5 ROWS"},
+	    {"SELECT * FROM @ FETCH FIRST 5 ROWS ONLY", "SELECT * FROM # FETCH FIRST 5 ROWS ONLY"},
+	    {"SELECT * FROM @ LEFT JOIN b ON 1 = 1", "SELECT * FROM # LEFT JOIN b ON 1 = 1"},
+	    {"SELECT * FROM @ FULL OUTER JOIN b ON 1 = 1", "SELECT * FROM # FULL OUTER JOIN b ON 1 = 1"},
+	    {"SELECT * FROM @ AS OF SCN 100 model", "SELECT * FROM ! AS OF SCN 100 model"},
+	    {"SELECT * FROM @ AS OF SCN 100 FETCH FIRST 5 ROWS ONLY", "SELECT * FROM ! AS OF SCN 100 @ FETCH FIRST 5 ROWS ONLY"},
 	    {"SELECT @.x FROM @ AS OF SCN 100", "SELECT @.x FROM ! AS OF SCN 100 @"},
 	    {"SELECT @.x FROM @ AS OF SCN 100 WHERE @.x = 1", "SELECT @.x FROM ! AS OF SCN 100 @ WHERE @.x = 1"},
 	    {"SELECT @.x FROM @ AS OF SCN s, b", "SELECT @.x FROM ! AS OF SCN s @, b"},
@@ -2013,6 +2063,8 @@ struct TestCase {
 };
 
 const TestCase TESTS[] = {
+    {"token for keeps to one person", TestTokenForKeepsToOnePerson},
+    {"probe past any end is no longer than a page", TestProbePastAnyEndIsNoLongerThanAPage},
     {"json report refuses duplicate names", TestJsonReportRefusesDuplicateNames},
     {"inference keeps numbers that do not fit", TestInferenceKeepsNumbersThatDoNotFit},
     {"xmlgen layout keeps values verbatim", TestXmlgenLayoutKeepsValuesVerbatim},

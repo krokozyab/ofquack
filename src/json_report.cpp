@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <optional>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -317,14 +318,18 @@ ParsedReport ParseJsonReport(const std::string &payload) {
 		if (EnterDataSet(cursor, "DS_ROWS")) {
 			while (EnterRow(cursor, "DS_ROWS")) {
 				ReportRow row;
+				std::unordered_set<std::string> nulls;
 				for (auto &value : ReadElement(cursor, "J")) {
 					AddColumn(report, value.first);
-					if (!value.second) {
+					const bool known = row.count(value.first) != 0 || nulls.count(value.first) != 0;
+					if (!value.second && !known) {
+						nulls.insert(value.first);
 						continue;
 					}
-					if (!row.emplace(value.first, std::move(*value.second)).second) {
+					if (known) {
 						ThrowDuplicateColumn(value.first);
 					}
+					row.emplace(value.first, std::move(*value.second));
 				}
 				cursor.SkipSpace();
 				cursor.Expect("</ROW>");

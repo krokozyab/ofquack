@@ -60,6 +60,8 @@ struct FusionAttachedState {
 	FusionScanOptions options;
 	string secret_name;
 	string endpoint_key;
+	//! Whom endpoint_key and everything cached here belongs to.
+	string principal;
 	std::shared_ptr<ofquack::FusionTransport> transport;
 
 	std::mutex metadata_lock;
@@ -70,11 +72,30 @@ struct FusionAttachedState {
 	std::unordered_map<string, uint64_t> column_revisions;
 	std::unordered_map<string, vector<string>> order_keys;
 
+	//! What is known here is one person's; another may see other objects. Not
+	//! being signed in is left for the request to report.
+	bool SamePrincipal() {
+		const auto current = CachePrincipal(config);
+		return principal.empty() || current.empty() || current == principal;
+	}
+
+	void RequireSamePrincipal() {
+		if (!SamePrincipal()) {
+			throw BinderException("Another user has signed in to Oracle Fusion since this catalog was attached. "
+			                      "DETACH it and ATTACH it again");
+		}
+	}
+
 	ofquack::RequestContext RequestContextFor(ClientContext &context) {
+		RequireSamePrincipal();
 		ofquack::RequestContext request_context;
 		request_context.is_cancelled = [&context]() {
 			return context.IsInterrupted();
 		};
+		// Checked again where the token is read, after any wait for the host.
+		if (StringUtil::StartsWith(principal, "bearer:")) {
+			request_context.subject = principal.substr(7);
+		}
 		return request_context;
 	}
 
@@ -409,14 +430,10 @@ void NoteLastKey(FusionCatalogScanState &state, const string &object_name) {
 	state.last_key = std::move(literals);
 }
 
-ofquack::ParsedReport FetchCatalogPage(FusionCatalogScanBindData &bind_data, FusionCatalogScanState &state,
-                                       ClientContext &context, idx_t offset) {
-	const auto statement = NextPageStatement(bind_data, state, offset);
-	ofquack::RequestContext request_context;
+ofquack::ParsedReport FetchCatalogStatement(FusionCatalogScanBindData &bind_data, FusionCatalogScanState &state,
+                                            ClientContext &context, const string &statement) {
+	auto request_context = bind_data.state->RequestContextFor(context);
 	request_context.session = state.session;
-	request_context.is_cancelled = [&context]() {
-		return context.IsInterrupted();
-	};
 	try {
 		return ofquack::ParseRows(
 		    ofquack::ExtractReportXML(bind_data.state->transport->Execute(statement, request_context)));
@@ -428,6 +445,11 @@ ofquack::ParsedReport FetchCatalogPage(FusionCatalogScanBindData &bind_data, Fus
 		throw IOException(WithErrorCode(ofquack::error_code::UNAVAILABLE),
 		                  "Could not read the Oracle Fusion report response: %s\nSQL: %s", error.what(), statement);
 	}
+}
+
+ofquack::ParsedReport FetchCatalogPage(FusionCatalogScanBindData &bind_data, FusionCatalogScanState &state,
+                                       ClientContext &context, idx_t offset) {
+	return FetchCatalogStatement(bind_data, state, context, NextPageStatement(bind_data, state, offset));
 }
 
 unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &context, TableFunctionInitInput &input) {
@@ -588,7 +610,8 @@ void FusionCatalogScan(ClientContext &context, TableFunctionInput &data, DataChu
 		// be equal all the same, so it is asked for rows past any end, once.
 		const bool repeated = !fetched.rows.empty() && state.page.rows == fetched.rows && !state.offset_honoured;
 		if (repeated && state.mode == FusionCatalogScanState::PagingMode::OFFSET) {
-			state.offset_honoured = FetchCatalogPage(bind_data, state, context, ofquack::OFFSET_PAST_ANY_END).rows.empty();
+			state.offset_honoured =
+			    FetchCatalogStatement(bind_data, state, context, ofquack::ProbePastAnyEnd(state.base_sql)).rows.empty();
 		}
 		if (repeated && !state.offset_honoured) {
 			throw IOException("Oracle Fusion returned the same rows again for OFFSET %llu of %s, so the statement is "
@@ -975,6 +998,10 @@ public:
 	//! dictionary was cached returned nothing and set created_all_entries, after
 	//! which the tree stayed empty however many tables were cached later.
 	void ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) override {
+		// Tables already looked up are listed without the generator.
+		if (!state->SamePrincipal()) {
+			return;
+		}
 		if (generator) {
 			generator->created_all_entries = false;
 		}
@@ -1062,6 +1089,7 @@ unique_ptr<Catalog> FusionAttach(optional_ptr<StorageExtensionInfo>, ClientConte
 
 	state->config = ResolveFusionConfig(context, parameters, state->options);
 	RequireUsableCredentials(state->config);
+	state->principal = CachePrincipal(state->config);
 	state->endpoint_key = EndpointKey(state->config, state->options.schema);
 	state->transport = ofquack::CreateTransport(state->config);
 

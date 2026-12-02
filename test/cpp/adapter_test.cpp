@@ -17,6 +17,8 @@
 #include "ofquack/token_cache.hpp"
 #include "ofquack/error_codes.hpp"
 #include "ofquack/errors.hpp"
+#include "ofquack/host_throttle.hpp"
+#include "ofquack/soap_transport.hpp"
 #include "ofquack/sql_rewrite.hpp"
 #include "ofquack/transport.hpp"
 #include "fusion_scanner_extension.hpp"
@@ -33,7 +35,14 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 [[noreturn]] static void CheckFailed(const char *expression, const char *file, int line) {
 	std::cerr << file << ":" << line << ": check failed: " << expression << std::endl;
@@ -190,6 +199,7 @@ struct Script {
 	std::string response;
 	std::vector<std::string> executed_sql;
 	std::vector<FusionConfig> configs;
+	std::vector<std::string> subjects;
 };
 
 //! True when a paged statement is asking for anything past the first page.
@@ -922,7 +932,7 @@ void TestPagedStatementIsOrdered() {
 	// without the ordering, and it is taken again with it.
 	CHECK(script.executed_sql[0].find("ORDER BY") == std::string::npos);
 	for (size_t i = 1; i < script.executed_sql.size(); i++) {
-		CHECK(script.executed_sql[i].find("SELECT * FROM (SELECT N FROM BIG) ORDER BY 1 OFFSET") !=
+		CHECK(script.executed_sql[i].find("SELECT * FROM (SELECT N FROM BIG) ORDER BY \"N\" OFFSET") !=
 		      std::string::npos);
 	}
 }
@@ -966,14 +976,9 @@ public:
 			// The positions between ORDER BY and whatever follows them.
 			auto list = sql.substr(order_at + 10);
 			list = list.substr(0, list.find(" OFFSET"));
-			for (size_t at = 0; at < list.size();) {
-				const auto comma = list.find(',', at);
-				const auto token = list.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
-				if (std::atoi(token.c_str()) == 3) {
-					throw ofquack::PermanentError("Oracle Fusion rejected the request: ORA-00932: inconsistent "
-					                              "datatypes: expected - got CLOB");
-				}
-				at = comma == std::string::npos ? list.size() : comma + 1;
+			if (list.find("\"TEXT\"") != std::string::npos) {
+				throw ofquack::PermanentError("Oracle Fusion rejected the request: ORA-00932: inconsistent "
+				                              "datatypes: expected - got CLOB");
 			}
 		}
 		if (sql.find("WHERE ROWNUM <= 1") != std::string::npos) {
@@ -1022,7 +1027,7 @@ void TestOrderSkipsColumnsOracleRefusesToSort() {
 	CHECK(transport->probes == 4);
 	bool ordered_without_clob = false;
 	for (const auto &sql : script.executed_sql) {
-		if (sql.find("ORDER BY 1, 2, 4 OFFSET") != std::string::npos) {
+		if (sql.find("ORDER BY \"ID\", \"NAME\", \"STATUS\" OFFSET") != std::string::npos) {
 			ordered_without_clob = true;
 		}
 		if (sql.find("WHERE ROWNUM <= 1") != std::string::npos) {
@@ -2253,8 +2258,9 @@ public:
 	explicit CatalogTransport(Script &script_p) : script(script_p) {
 	}
 
-	std::string Execute(const std::string &sql, const RequestContext &) override {
+	std::string Execute(const std::string &sql, const RequestContext &context) override {
 		script.executed_sql.push_back(sql);
+		script.subjects.push_back(context.subject);
 		if (AsksForALaterPage(sql)) {
 			return MakeSoapResponse(MakeReportXML("&lt;ROWSET/&gt;"));
 		}
@@ -2359,8 +2365,9 @@ void TestEqualPagesAreNotARepeatedPage() {
 		int far_requests = 0;
 		std::string Execute(const std::string &sql, const RequestContext &) override {
 			const auto at = sql.find(" OFFSET ");
-			const auto offset = at == std::string::npos ? 0ULL : std::stoull(sql.substr(at + 8));
-			far_requests += offset == ofquack::OFFSET_PAST_ANY_END ? 1 : 0;
+			const bool far = sql.find(" OFFSET 1e15 ") != std::string::npos;
+			const auto offset = at == std::string::npos ? 0ULL : far ? 1000000ULL : std::stoull(sql.substr(at + 8));
+			far_requests += far ? 1 : 0;
 			std::string body;
 			for (auto i = ignores_offset ? 0ULL : offset; i < rows.size() && i < (ignores_offset ? 0ULL : offset) + 2; i++) {
 				body += "&lt;ROW&gt;&lt;N&gt;" + rows[i] + "&lt;/N&gt;&lt;/ROW&gt;";
@@ -2411,7 +2418,8 @@ void TestAttachedViewMayRepeatRows() {
 				            "&lt;TYPE_NAME&gt;VARCHAR2&lt;/TYPE_NAME&gt;&lt;/ROW&gt;");
 			}
 			const auto at = sql.find(" OFFSET ");
-			const auto offset = at == std::string::npos ? 0ULL : std::stoull(sql.substr(at + 8));
+			const bool far = sql.find(" OFFSET 1e15 ") != std::string::npos;
+			const auto offset = at == std::string::npos ? 0ULL : far ? 1000000ULL : std::stoull(sql.substr(at + 8));
 			return rows(ignores_offset || offset < 6 ? row + row : "");
 		}
 	};
@@ -2424,6 +2432,188 @@ void TestAttachedViewMayRepeatRows() {
 	CHECK(RunQuery(connection, "SELECT N FROM v.main.V")->RowCount() == 6);
 	transport->ignores_offset = true;
 	CHECK(connection.Query("SELECT N FROM v.main.V")->GetError().find("same rows again") != std::string::npos);
+}
+
+void CreateBrowserSecret(Connection &connection, const char *name);
+
+//! A declared schema may name some of the columns, in any order. The order pages
+//! are cut by has to be over all the statement has, or ties among the rest move
+//! rows from one page to another.
+void TestDeclaredColumnsDoNotNarrowTheOrder() {
+	struct OrderTransport : FusionTransport {
+		std::vector<std::string> executed;
+		bool status_is_clob = false;
+		std::string Execute(const std::string &sql, const RequestContext &) override {
+			executed.push_back(sql);
+			if (status_is_clob && sql.find("ORDER BY \"STATUS\"") != std::string::npos) {
+				throw ofquack::QueryRejectedError("ORA-00932: inconsistent datatypes");
+			}
+			const auto at = sql.find(" OFFSET ");
+			const auto offset = at == std::string::npos ? 0ULL : std::stoull(sql.substr(at + 8));
+			std::string body;
+			for (auto i = offset + 1; i <= 4 && i <= offset + 2; i++) {
+				body += "&lt;ROW&gt;&lt;STATUS&gt;x&lt;/STATUS&gt;&lt;ID&gt;" + std::to_string(i) + "&lt;/ID&gt;&lt;/ROW&gt;";
+			}
+			return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + body + "&lt;/ROWSET&gt;"));
+		}
+	};
+	auto transport = std::make_shared<OrderTransport>();
+	ScopedTransportFactory installed([transport](const FusionConfig &) { return transport; });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	auto result = RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT STATUS, ID FROM T', fetch_size := 2, "
+	                                   "columns := {'ID': 'INTEGER'})");
+	CHECK(result->RowCount() == 4);
+	for (size_t i = 1; i < transport->executed.size(); i++) {
+		CHECK(transport->executed[i].find(" ORDER BY \"STATUS\", \"ID\" OFFSET ") != std::string::npos);
+	}
+	// Nor when a column Oracle will not order by has to be left out.
+	transport->status_is_clob = true;
+	transport->executed.clear();
+	RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT STATUS, ID FROM T', fetch_size := 2, "
+	                     "columns := {'ID': 'INTEGER'})");
+	CHECK(transport->executed.back().find(" ORDER BY \"ID\" OFFSET ") != std::string::npos);
+}
+
+//! The old model leaves out a column that is NULL in every row, so the first
+//! page can be narrower than the statement: ORDER BY 1 would be OPTIONAL_NOTE.
+void TestAbsentColumnDoesNotShiftTheOrder() {
+	struct NullFirstTransport : FusionTransport {
+		size_t calls = 0;
+		std::string Execute(const std::string &sql, const RequestContext &) override {
+			const auto at = sql.find(" OFFSET ");
+			const auto offset = at == std::string::npos ? 0ULL : std::stoull(sql.substr(at + 8));
+			// Unordered, each execution hands the rows back in another order.
+			const bool ordered = sql.find("ORDER BY \"ID\"") != std::string::npos;
+			const std::vector<int> ids = ordered || calls++ % 2 ? std::vector<int> {1, 2, 3, 4} : std::vector<int> {2, 1, 4, 3};
+			std::string body;
+			for (auto i = offset; i < ids.size() && i < offset + 2; i++) {
+				body += "&lt;ROW&gt;&lt;ID&gt;" + std::to_string(ids[i]) + "&lt;/ID&gt;&lt;/ROW&gt;";
+			}
+			return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + body + "&lt;/ROWSET&gt;"));
+		}
+	};
+	auto transport = std::make_shared<NullFirstTransport>();
+	ScopedTransportFactory installed([transport](const FusionConfig &) { return transport; });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	auto result = RunQuery(connection, "SELECT count(DISTINCT ID), count(*) FROM oracle_fusion_query("
+	                                   "'SELECT OPTIONAL_NOTE, ID FROM T', fetch_size := 2)");
+	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 4);
+	CHECK(result->GetValue(1, 0).GetValue<int64_t>() == 4);
+}
+
+//! The wait for the host comes between the catalog's check and the request, and
+//! someone else can sign in during it; the request itself is checked too.
+void TestRequestIsSentAsWhoAttached() {
+	const auto payload = std::string("{\"sub\":\"bob\"}");
+	FusionConfig config;
+	config.endpoint = "http://127.0.0.1:9/x?WSDL";
+	config.report_path = "/r.xdo";
+	config.json_report = "false";
+	config.auth = ofquack::AuthMode::BEARER;
+	auto &tokens = ofquack::TokenCache::Get();
+	tokens.Store(ofquack::HostOf(config.endpoint),
+	             "x." + base64_encode(reinterpret_cast<const unsigned char *>(payload.c_str()), payload.size()) + ".y", "",
+	             3600);
+	RequestContext context;
+	context.subject = "ann";
+	std::string error;
+	try {
+		ofquack::CreateSoapTransport(config)->Execute("SELECT 1 FROM DUAL", context);
+	} catch (const ofquack::AuthenticationError &refused) {
+		error = refused.what();
+	}
+	tokens.Clear();
+	CHECK(error.find("Another user") != std::string::npos);
+}
+
+//! Who a request is sent as, on the wire: the secret's own token, whoever has
+//! signed in to the host since.
+void TestConfiguredTokenIsWhatIsSent() {
+#ifndef _WIN32
+	const int listener = socket(AF_INET, SOCK_STREAM, 0);
+	sockaddr_in address {};
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t length = sizeof(address);
+	CHECK(bind(listener, reinterpret_cast<sockaddr *>(&address), length) == 0 && listen(listener, 1) == 0);
+	CHECK(getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length) == 0);
+	std::string received;
+	std::thread server([&]() {
+		const int client = accept(listener, nullptr, nullptr);
+		char buffer[4096];
+		while (received.find("\r\n\r\n") == std::string::npos) {
+			const auto count = read(client, buffer, sizeof(buffer));
+			if (count <= 0) {
+				break;
+			}
+			received.append(buffer, static_cast<size_t>(count));
+		}
+		const std::string reply = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
+		CHECK(write(client, reply.c_str(), reply.size()) == static_cast<ssize_t>(reply.size()));
+		close(client);
+	});
+	FusionConfig config;
+	config.endpoint = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + "/x?WSDL";
+	config.report_path = "/r.xdo";
+	config.json_report = "false";
+	config.auth = ofquack::AuthMode::BEARER;
+	config.token = "token-of-ann";
+	auto &tokens = ofquack::TokenCache::Get();
+	tokens.Store(ofquack::HostOf(config.endpoint), "token-of-bob", "", 3600);
+	ofquack::CreateSoapTransport(config)->Execute("SELECT 1 FROM DUAL", RequestContext::None());
+	server.join();
+	close(listener);
+	tokens.Clear();
+	CHECK(received.find("Authorization: Bearer token-of-ann\r\n") != std::string::npos);
+#endif
+}
+
+//! What an attached catalog knows is one person's. Another signing in to the host
+//! must not have theirs kept under the first one's name.
+void TestAttachBelongsToWhoAttachedIt() {
+	ResetCache();
+	const auto token = [](const std::string &who) {
+		const auto payload = "{\"sub\":\"" + who + "\"}";
+		return "x." + base64_encode(reinterpret_cast<const unsigned char *>(payload.c_str()), payload.size()) + ".y";
+	};
+	auto &tokens = ofquack::TokenCache::Get();
+	tokens.Clear();
+	tokens.Store("sso.example.com", token("ann"), "", 3600);
+	Script script;
+	auto installed = InstallCatalog(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateBrowserSecret(connection, "sso");
+	RunQuery(connection, "ATTACH 'sso' AS fus (TYPE oracle_fusion)");
+	RunQuery(connection, "SELECT NAME FROM fus.main.GL_JE_HEADERS");
+	CHECK(!script.subjects.empty() && script.subjects.back() == "ann");
+	const auto listed = "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'fus'";
+	CHECK(RunQuery(connection, listed)->GetValue(0, 0).GetValue<int64_t>() > 0);
+	// A renewed token is still the same person.
+	tokens.Store("sso.example.com", token("ann") + "z", "", 3600);
+	RunQuery(connection, "SELECT NAME FROM fus.main.GL_JE_HEADERS");
+
+	tokens.Store("sso.example.com", token("bob"), "", 3600);
+	const auto sent = script.executed_sql.size();
+	auto other = connection.Query("SELECT NAME FROM fus.main.GL_JE_HEADERS");
+	CHECK(other->HasError() && other->GetError().find("Another user") != std::string::npos);
+	CHECK(script.executed_sql.size() == sent);
+	// Nor are the names it knows listed to the next person.
+	CHECK(RunQuery(connection, listed)->GetValue(0, 0).GetValue<int64_t>() == 0);
+
+	// The key and the request agree on who that is.
+	FusionConfig config;
+	config.endpoint = "https://sso.example.com/x?WSDL";
+	config.auth = ofquack::AuthMode::BEARER;
+	config.token = token("ann");
+	CHECK(duckdb::CachePrincipal(config) == "bearer:ann");
+	config.token.clear();
+	CHECK(duckdb::CachePrincipal(config) == "bearer:bob");
+	tokens.Clear();
 }
 
 //! An empty CLOB is a value; only the JSON model can tell it from a NULL.
@@ -3471,6 +3661,11 @@ const TestCase TESTS[] = {
     {"equal pages are not a repeated page", TestEqualPagesAreNotARepeatedPage},
     {"attached view may repeat rows", TestAttachedViewMayRepeatRows},
     {"empty clob is not null", TestEmptyClobIsNotNull},
+    {"declared columns do not narrow the order", TestDeclaredColumnsDoNotNarrowTheOrder},
+    {"configured token is what is sent", TestConfiguredTokenIsWhatIsSent},
+    {"absent column does not shift the order", TestAbsentColumnDoesNotShiftTheOrder},
+    {"request is sent as who attached", TestRequestIsSentAsWhoAttached},
+    {"attach belongs to who attached it", TestAttachBelongsToWhoAttachedIt},
     {"scans keep their own session", TestScansKeepTheirOwnSession},
     {"attach reads the secured view", TestAttachReadsTheSecuredView},
     {"attach costs no requests", TestAttachCostsNoRequests},

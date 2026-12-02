@@ -59,6 +59,9 @@ struct RequestContext {
 	//! Copies share it; null decides again for every request.
 	std::shared_ptr<ScanSession> session = std::make_shared<ScanSession>();
 
+	//! Whose token a bearer request must carry; empty means whoever is signed in.
+	std::string subject;
+
 	//! Shared no-op context, for call sites with nothing to cancel.
 	static const RequestContext &None();
 };

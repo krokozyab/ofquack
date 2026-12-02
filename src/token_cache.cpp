@@ -116,4 +116,8 @@ bool TokenCache::ShouldRefresh(const std::string &host) {
 	return state.now() >= refresh_at;
 }
 
+std::string TokenFor(const std::string &host, const std::string &configured) {
+	return configured.empty() ? TokenCache::Get().Lookup(host).access_token : configured;
+}
+
 } // namespace ofquack

@@ -59,4 +59,8 @@ public:
 	static void SetClockForTesting(std::function<int64_t()> clock);
 };
 
+//! The token a request to `host` goes out with. `configured` is the secret's own
+//! and is sent as it is: a sign-in in the browser may carry other rights.
+std::string TokenFor(const std::string &host, const std::string &configured);
+
 } // namespace ofquack

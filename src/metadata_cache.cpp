@@ -190,10 +190,7 @@ std::string CachePrincipal(const ofquack::FusionConfig &config) {
 	if (config.auth == ofquack::AuthMode::BASIC) {
 		return "basic:" + config.username;
 	}
-	auto token = config.token;
-	if (token.empty()) {
-		token = ofquack::TokenCache::Get().Lookup(ofquack::HostOf(config.endpoint)).access_token;
-	}
+	const auto token = ofquack::TokenFor(ofquack::HostOf(config.endpoint), config.token);
 	const auto subject = ofquack::ParseJwtClaims(token).subject;
 	return subject.empty() ? std::string() : "bearer:" + subject;
 }

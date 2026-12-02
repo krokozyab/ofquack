@@ -45,6 +45,10 @@ std::string ApplyPagination(const std::string &normalized_sql, uint64_t offset, 
 	       std::to_string(fetch_size) + " ROWS ONLY";
 }
 
+std::string ProbePastAnyEnd(const std::string &sql) {
+	return Trimmed(sql) + " OFFSET 1e15 ROW FETCH NEXT ROW ONLY";
+}
+
 bool HasOrderBy(const std::string &normalized_sql) {
 	// An ORDER BY of a subquery or an OVER() orders nothing the caller sees.
 	const auto text = TopLevelText(normalized_sql);
@@ -79,25 +83,53 @@ std::string AppendOrderByPositions(const std::string &sql, const std::vector<uin
 	return Trimmed(sql) + clause;
 }
 
-std::string WrapWithOrderBy(const std::string &normalized_sql, size_t column_count) {
-	std::vector<uint64_t> positions;
-	positions.reserve(column_count);
-	for (size_t i = 1; i <= column_count; i++) {
-		positions.push_back(static_cast<uint64_t>(i));
+namespace {
+
+//! A column as the report named it, quoted for Oracle. dbms_xmlgen writes what an
+//! XML name cannot hold as _xHHHH_: COUNT(*) arrives as COUNT_x0028__x002A__x0029_.
+std::string QuotedColumn(const std::string &reported) {
+	std::string name;
+	for (size_t i = 0; i < reported.size(); i++) {
+		if (reported.compare(i, 2, "_x") == 0 && i + 7 <= reported.size() && reported[i + 6] == '_' &&
+		    reported.find_first_not_of("0123456789ABCDEFabcdef", i + 2) == i + 6) {
+			const auto code = std::stoul(reported.substr(i + 2, 4), nullptr, 16);
+			if (code < 0x80) {
+				name += static_cast<char>(code);
+			} else if (code < 0x800) {
+				name += static_cast<char>(0xC0 | (code >> 6));
+				name += static_cast<char>(0x80 | (code & 0x3F));
+			} else {
+				name += static_cast<char>(0xE0 | (code >> 12));
+				name += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+				name += static_cast<char>(0x80 | (code & 0x3F));
+			}
+			i += 6;
+		} else {
+			name += reported[i] == '"' ? std::string("\"\"") : std::string(1, reported[i]);
+		}
 	}
+	return "\"" + name + "\"";
+}
+
+std::string OrderedBy(const std::string &sql, const std::vector<std::string> &columns) {
+	std::string clause;
+	for (const auto &column : columns) {
+		clause += std::string(clause.empty() ? " ORDER BY " : ", ") + QuotedColumn(column);
+	}
+	return sql + clause;
+}
+
+} // namespace
+
+std::string WrapWithOrderBy(const std::string &normalized_sql, const std::vector<std::string> &columns) {
 	// Wrapped rather than edited: the caller wrote this statement, and appending
 	// to it would attach the ORDER BY to whichever query happens to come last in
 	// a UNION rather than to the result as a whole.
-	return AppendOrderByPositions("SELECT * FROM (" + Trimmed(normalized_sql) + ")", positions);
+	return OrderedBy("SELECT * FROM (" + Trimmed(normalized_sql) + ")", columns);
 }
 
-std::string WrapWithOrderByPositions(const std::string &normalized_sql, const std::vector<uint64_t> &positions) {
-	return AppendOrderByPositions("SELECT * FROM (" + Trimmed(normalized_sql) + ")", positions);
-}
-
-std::string OrderProbe(const std::string &normalized_sql, const std::vector<uint64_t> &positions) {
-	return AppendOrderByPositions("SELECT * FROM (SELECT * FROM (" + Trimmed(normalized_sql) + ") WHERE ROWNUM <= 1)",
-	                              positions);
+std::string OrderProbe(const std::string &normalized_sql, const std::vector<std::string> &columns) {
+	return OrderedBy("SELECT * FROM (SELECT * FROM (" + Trimmed(normalized_sql) + ") WHERE ROWNUM <= 1)", columns);
 }
 
 namespace {

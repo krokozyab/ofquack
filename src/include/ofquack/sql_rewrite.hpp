@@ -24,8 +24,9 @@ enum class PaginationVerdict {
 //! Decides whether `sql` can be paged. Expects normalised SQL.
 PaginationVerdict ClassifyForPagination(const std::string &normalized_sql, uint64_t fetch_size);
 
-//! An OFFSET no result reaches.
-constexpr uint64_t OFFSET_PAST_ANY_END = 1000000000000000;
+//! Asks for a row past any end there could be. Never longer than a later page of
+//! the same statement, which may be as long as the report takes.
+std::string ProbePastAnyEnd(const std::string &sql);
 
 //! Appends the Oracle 12c row-limiting clause. Only valid when
 //! ClassifyForPagination returned YES.
@@ -49,21 +50,19 @@ bool HasOrderBy(const std::string &normalized_sql);
 //! where a page boundary falls between them does not change the answer.
 std::string AppendOrderByPositions(const std::string &sql, const std::vector<uint64_t> &positions);
 
-//! Wraps a statement so a positional ORDER BY applies to its whole output.
-//! Used when the caller wrote the statement and we may not edit its select list.
-std::string WrapWithOrderBy(const std::string &normalized_sql, size_t column_count);
-
-//! The same wrapper over a chosen subset of 1-based positions, for when some
-//! columns must stay out of the order -- a CLOB cannot be sorted by.
-std::string WrapWithOrderByPositions(const std::string &normalized_sql, const std::vector<uint64_t> &positions);
+//! Wraps a statement so an ORDER BY over these columns, as the report named
+//! them, applies to its whole output. By name, not position: the old model
+//! leaves out a column that is NULL in every row, so a position can point at
+//! another column. Some may be left out on purpose: a CLOB cannot be sorted by.
+std::string WrapWithOrderBy(const std::string &normalized_sql, const std::vector<std::string> &columns);
 
 //! A statement that asks Oracle whether it will order `sql` by these 1-based
-//! positions, without making it do any work: the inner ROWNUM keeps it to one
+//! columns, without making it do any work: the inner ROWNUM keeps it to one
 //! row, and the refusal -- ORA-00932 for a LOB, ORA-00997 for a LONG -- is
 //! raised at compile time regardless of data. There is no function in Oracle
 //! SQL that reports the type of a CLOB column (DUMP and VSIZE both reject
 //! it), so the refusal itself is the only probe there is.
-std::string OrderProbe(const std::string &normalized_sql, const std::vector<uint64_t> &positions);
+std::string OrderProbe(const std::string &normalized_sql, const std::vector<std::string> &columns);
 
 //! How a key value read back from the report is written into the next page's
 //! seek predicate. The report hands every value over as text; what the text

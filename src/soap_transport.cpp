@@ -313,8 +313,7 @@ private:
 	//! the cache may have been refreshed by another query in the meantime.
 	std::string AuthorizationHeader() {
 		if (config.auth == AuthMode::BEARER) {
-			auto cached = TokenCache::Get().Lookup(host);
-			const auto token = cached.Valid() ? cached.access_token : config.token;
+			const auto token = TokenFor(host, config.token);
 			if (token.empty()) {
 				throw AuthenticationError(
 				    "No Oracle Fusion token is available for " + host +
@@ -334,6 +333,14 @@ private:
 		// Checked after the slot, not before. A queue of callers that all passed
 		// the check while the breaker was closed would otherwise run one after
 		// another into an instance that failed on the first of them.
+		// Read after the wait for the slot, during which someone else may have signed in.
+		const auto authorization = AuthorizationHeader();
+		if (!context.subject.empty() && config.auth == AuthMode::BEARER &&
+		    ParseJwtClaims(authorization.substr(std::string("Authorization: Bearer ").size())).subject !=
+		        context.subject) {
+			throw AuthenticationError("Another user has signed in to Oracle Fusion since this catalog was attached. "
+			                          "DETACH it and ATTACH it again");
+		}
 		ProbeRelease probe(*breaker, breaker->RequireClosed(host));
 
 		HttpRequest request;
@@ -346,7 +353,7 @@ private:
 		    "Content-Type: application/soap+xml;charset=UTF-8",
 		    "SOAPAction: #POST",
 		    "User-Agent: ofquack",
-		    AuthorizationHeader(),
+		    authorization,
 		};
 
 		HttpResponse response;

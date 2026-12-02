@@ -90,7 +90,7 @@ struct Scope {
 //! The last token of what stands between a table and its alias: AS OF SCN 100,
 //! PARTITION (p), SAMPLE (1), or several. Includes the alias when there is one.
 size_t LastOfModifier(const std::vector<SqlToken> &tokens, size_t from,
-                      const std::function<bool(const std::string &)> &stops) {
+                      const std::function<bool(size_t)> &stops) {
 	size_t depth = 0;
 	auto last = from;
 	for (size_t i = from; i < tokens.size(); i++) {
@@ -105,7 +105,7 @@ size_t LastOfModifier(const std::vector<SqlToken> &tokens, size_t from,
 		} else if (depth == 0 && (text == "," || text == ";")) {
 			break;
 		} else if (depth == 0 && tokens[i].kind == SqlToken::Kind::WORD && Upper(text) != "FOR" &&
-		           stops(Upper(text))) {
+		           stops(i)) {
 			break;
 		}
 		last = i;
@@ -139,14 +139,33 @@ std::string ApplySecuredViews(const std::string &sql) {
 	// one that can follow a table: PARTITION FOR (x), another.
 	static const std::vector<std::string> ENDS_FROM = {"WHERE", "GROUP",     "ORDER", "HAVING",
 	                                                   "CONNECT", "START", "UNION", "INTERSECT", "MINUS"};
-	// Words after a table that are not its alias. Any other is one, or what stands
-	// between (AS OF, SAMPLE, PIVOT): the caller's alias comes after that.
-	static const std::vector<std::string> NOT_ALIAS = {"JOIN",  "INNER", "LEFT",   "RIGHT", "FULL",   "CROSS",   "NATURAL",
-	                                                   "OUTER", "ON",    "USING",  "FETCH", "OFFSET", "MODEL",   "WINDOW",
-	                                                   "FOR",   "WITH",  "EXCEPT", "QUALIFY"};
+	// Words that join another table, and words that begin another clause. Only
+	// some are reserved, so each can also be an alias; what follows tells.
+	static const std::vector<std::string> JOINS = {"JOIN",    "INNER", "LEFT", "RIGHT", "FULL", "CROSS",
+	                                               "NATURAL", "OUTER", "ON",   "USING"};
+	static const std::vector<std::string> CLAUSES = {"FETCH", "OFFSET", "MODEL", "WINDOW", "QUALIFY", "EXCEPT"};
 
 	const auto tokens = Tokenize(sql);
 	const auto text_at = [&](size_t i) { return i < tokens.size() ? tokens[i].text : std::string(); };
+	//! Whether the word at `i` says that what came before it has no alias.
+	const auto ends_table = [&](size_t i) {
+		if (i >= tokens.size() || tokens[i].kind != SqlToken::Kind::WORD) {
+			return false;
+		}
+		const auto word = Upper(tokens[i].text);
+		if (IsOneOf(word, ENDS_FROM) || word == "FOR" || word == "WITH") {
+			return true;
+		}
+		const bool joins = IsOneOf(word, JOINS);
+		if (!joins && !IsOneOf(word, CLAUSES)) {
+			return false;
+		}
+		// Nothing more, or what can only come after an alias.
+		const auto after = Upper(text_at(i + 1));
+		const bool is_alias = after.empty() || after == "," || after == ")" || after == ";" || after == "FOR" ||
+		                      IsOneOf(after, ENDS_FROM) || (!joins && (IsOneOf(after, JOINS) || IsOneOf(after, CLAUSES)));
+		return !is_alias;
+	};
 	//! Text to put in place of sql[begin, end).
 	struct Edit {
 		size_t begin;
@@ -213,18 +232,16 @@ std::string ApplySecuredViews(const std::string &sql) {
 		auto name = quoted ? "\"" + *view + "\"" : *view;
 		const auto next = i + 1 < tokens.size() ? tokens[i + 1].kind : SqlToken::Kind::OTHER;
 		const auto next_word = Upper(text_at(i + 1));
-		const bool has_alias = next == SqlToken::Kind::QUOTED ||
-		                       (next == SqlToken::Kind::WORD && !IsOneOf(next_word, ENDS_FROM) &&
-		                        !IsOneOf(next_word, NOT_ALIAS));
+		const bool has_alias =
+		    next == SqlToken::Kind::QUOTED || (next == SqlToken::Kind::WORD && !ends_table(i + 1));
 		if (!has_alias && text_at(i + 1) != "@") {
 			name += " " + token.text;
 		}
 		edits.push_back(Edit {token.begin, token.begin + token.text.size(), name});
 		if (IsOneOf(next_word, {"AS", "VERSIONS", "PARTITION", "SUBPARTITION", "SAMPLE"})) {
 			// An alias goes after all of that, unless the caller put one there.
-			const auto last = LastOfModifier(tokens, i + 1, [&](const std::string &stop) {
-				return IsOneOf(stop, ENDS_FROM) || IsOneOf(stop, NOT_ALIAS) ||
-				       IsOneOf(stop, {"PIVOT", "UNPIVOT", "MATCH_RECOGNIZE"});
+			const auto last = LastOfModifier(tokens, i + 1, [&](size_t at) {
+				return ends_table(at) || IsOneOf(Upper(tokens[at].text), {"PIVOT", "UNPIVOT", "MATCH_RECOGNIZE"});
 			});
 			if (!EndsInAlias(tokens, last)) {
 				const auto end = tokens[last].begin + tokens[last].text.size();
