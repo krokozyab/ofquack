@@ -2470,6 +2470,7 @@ void TestAttachedViewMayRepeatRows() {
 	Connection clob(clob_db);
 	CreateSecret(clob);
 	RunQuery(clob, "ATTACH 'fusion' AS v (TYPE oracle_fusion, FETCH_SIZE 2)");
+	RunQuery(clob, "SET fusion_scanner_aggregate_pushdown = false");
 	CHECK(RunQuery(clob, "SELECT count(*) FROM v.main.V")->GetValue(0, 0).GetValue<int64_t>() == 6);
 	CHECK(RunQuery(clob, "SELECT D FROM v.main.V")->RowCount() == 6);
 	// A page the scan's own filter empties is not the end.
@@ -3115,6 +3116,7 @@ void TestEmptyClobIsNotNull() {
 	                                     "<ROW><J>{\"NAME\":\"\",\"JE_HEADER_ID\":2}</J></ROW></DS_ROWS></DATA_DS>");
 	auto catalog = InstallCatalog(attached);
 	Attach(connection);
+	RunQuery(connection, "SET fusion_scanner_aggregate_pushdown = false");
 	auto named = RunQuery(connection, "SELECT count(NAME) FROM fus.main.GL_JE_HEADERS");
 	CHECK(named->GetValue(0, 0).GetValue<int64_t>() == 1);
 }
@@ -3308,6 +3310,7 @@ void TestCountStarReadsOneColumnAndEmitsNone() {
 	CreateSecret(connection);
 	Attach(connection);
 
+	RunQuery(connection, "SET fusion_scanner_aggregate_pushdown = false");
 	auto result = RunQuery(connection, "SELECT count(*) FROM fus.main.GL_JE_HEADERS");
 	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 2);
 	// Oracle needs a select list even when no values are wanted.
@@ -3489,6 +3492,7 @@ void TestNullsSurviveAboveAnAttachedScan() {
 	CHECK(chunk->GetValue(2, 0).GetValue<bool>() == false);
 	CHECK(chunk->GetValue(2, 1).GetValue<bool>() == true);
 
+	RunQuery(connection, "SET fusion_scanner_aggregate_pushdown = false");
 	auto counted = RunQuery(connection, "SELECT count(NAME) FROM fus.main.GL_JE_HEADERS");
 	CHECK(counted->GetValue(0, 0).GetValue<int64_t>() == 1);
 }
@@ -3552,6 +3556,58 @@ void TestJoinKeysReachOracle() {
 	                                "FROM range(2, 400) t(i)) v ON h.JE_HEADER_ID = v.k");
 	CHECK(run->GetValue(0, 0).GetValue<int64_t>() == 1);
 	CHECK(script.executed_sql.back().find("\"JE_HEADER_ID\" BETWEEN 2 AND 399") != std::string::npos);
+}
+
+//! Aggregates Oracle computes as DuckDB would are sent as one statement, and
+//! the groups travel rather than the rows. The rest stay in DuckDB.
+void TestAggregatesAreComputedByFusion() {
+	ResetCache();
+	Script script;
+	auto installed = InstallCatalog(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	Attach(connection);
+	const auto rows = [&](const std::string &body) {
+		script.response = MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + body + "&lt;/ROWSET&gt;"));
+	};
+
+	rows("&lt;ROW&gt;&lt;C0&gt;1174972&lt;/C0&gt;&lt;/ROW&gt;");
+	auto counted = RunQuery(connection, "SELECT count(*) FROM fus.main.GL_JE_HEADERS");
+	CHECK(counted->GetValue(0, 0).GetValue<int64_t>() == 1174972);
+	CHECK(script.executed_sql.back() == "SELECT COUNT(*) C0 FROM \"GL_JE_HEADERS\"");
+
+	rows("&lt;ROW&gt;&lt;C0&gt;Alpha&lt;/C0&gt;&lt;C1&gt;2&lt;/C1&gt;&lt;C2&gt;7&lt;/C2&gt;&lt;C3&gt;12345678901234567890&lt;/C3&gt;&lt;/ROW&gt;");
+	auto grouped = RunQuery(connection, "SELECT NAME, count(*), max(JE_HEADER_ID), sum(JE_HEADER_ID) FROM "
+	                                    "fus.main.GL_JE_HEADERS WHERE JE_HEADER_ID > 0 GROUP BY NAME");
+	CHECK(grouped->RowCount() == 1 && grouped->GetValue(1, 0).GetValue<int64_t>() == 2);
+	CHECK(grouped->GetValue(3, 0).ToString() == "12345678901234567890");
+	bool sent = false;
+	for (const auto &sql : script.executed_sql) {
+		sent = sent || sql.find("SELECT \"NAME\" C0, COUNT(*) C1, MAX(\"JE_HEADER_ID\") C2, TO_CHAR(SUM(\"JE_HEADER_ID\"), "
+		                        "'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''') C3 FROM \"GL_JE_HEADERS\" WHERE "
+		                        "\"JE_HEADER_ID\" > 0 GROUP BY \"NAME\" ORDER BY 1 OFFSET 0 ROWS FETCH NEXT 10000 ROWS ONLY") == 0;
+	}
+	CHECK(sent);
+
+	// DuckDB itself splits AVG into SUM and COUNT, and DISTINCT into a grouping.
+	rows("&lt;ROW&gt;&lt;C0&gt;10&lt;/C0&gt;&lt;C1&gt;4&lt;/C1&gt;&lt;/ROW&gt;");
+	CHECK(RunQuery(connection, "SELECT avg(JE_HEADER_ID) FROM fus.main.GL_JE_HEADERS")->GetValue(0, 0).GetValue<double>() ==
+	      2.5);
+	CHECK(script.executed_sql.back().find("COUNT(\"JE_HEADER_ID\") C1") != std::string::npos);
+
+	// Left in DuckDB: a filter Oracle was not sent, the extreme of text (which
+	// depends on NLS_SORT), and anything at all with the setting off.
+	script.response.clear();
+	for (const auto *query :
+	     {"SELECT count(*) FROM fus.main.GL_JE_HEADERS WHERE NAME > 'B'", "SELECT max(NAME) FROM fus.main.GL_JE_HEADERS"}) {
+		RunQuery(connection, query);
+		CHECK(script.executed_sql.back().find("COUNT(") == std::string::npos &&
+		      script.executed_sql.back().find("MAX(") == std::string::npos);
+	}
+	RunQuery(connection, "SET fusion_scanner_aggregate_pushdown = false");
+	CHECK(RunQuery(connection, "SELECT count(*) FROM fus.main.GL_JE_HEADERS")->GetValue(0, 0).GetValue<int64_t>() == 2);
+	CHECK(script.executed_sql.back().find("COUNT(") == std::string::npos);
 }
 
 void TestFilterPushdownCanBeTurnedOff() {
@@ -3630,6 +3686,7 @@ void TestAttachedCatalogIsReadOnly() {
 	}
 
 	// The connection still works afterwards.
+	RunQuery(connection, "SET fusion_scanner_aggregate_pushdown = false");
 	auto after = RunQuery(connection, "SELECT count(*) FROM fus.main.GL_JE_HEADERS");
 	CHECK(after->GetValue(0, 0).GetValue<int64_t>() == 2);
 }
@@ -4220,6 +4277,7 @@ const TestCase TESTS[] = {
     {"filter pushdown is on by default", TestFilterPushdownIsOnByDefault},
     {"filter pushdown can be turned off", TestFilterPushdownCanBeTurnedOff},
     {"join keys reach oracle", TestJoinKeysReachOracle},
+    {"aggregates are computed by fusion", TestAggregatesAreComputedByFusion},
     {"untranslatable filter is applied by the scan", TestUntranslatableFilterIsAppliedByTheScan},
     {"attached catalog is read-only", TestAttachedCatalogIsReadOnly},
     {"listed but undescribable table is explained", TestListedButUndescribableTableIsExplained},

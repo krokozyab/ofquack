@@ -387,6 +387,16 @@ this when the Fusion scan is the probe side, so `function.cardinality` reports
 `FUSION_TABLE_ROWS_GUESS` (a million): without it the scan estimated one row, became the build
 side, and got no keys.
 
+`OptimizeFusionPlan` (an `OptimizerExtension`, ported from quack-oracle's `PushAggregate`) replaces
+an AGGREGATE over the attached scan, through pass-through projections, with a scan of the
+aggregate as Oracle SQL: `FusionCatalogScanBindData::pushed_sql`, whose columns are `C0..Cn` in
+the AGGREGATE's own types, and a projection at its group index that the `ColumnBindingReplacer`
+points the aggregate's readers at. Only when every filter went to Oracle (`SplitFusionFilters`
+left nothing local), no sample, no join filter. Grouped results page by `ORDER BY 1..groups` in
+pages of `PUSHED_AGGREGATE_PAGE_ROWS` (10,000): each page reruns the grouping, so 500-row pages
+made 14,626 groups take 53 s instead of 8. Sums come back as `TO_CHAR(…, 'TM9')` with the
+decimal point spelled out. Tests that mean the scan itself turn it off.
+
 ## SSO
 
 ```sql

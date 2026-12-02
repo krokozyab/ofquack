@@ -608,6 +608,7 @@ Set with `SET`, read with `current_setting()`. They apply to the session.
 |---|---|---|
 | `fusion_scanner_stable_paging` | `true` | Gives a paged statement an order, so its pages partition the result instead of sampling it. Turning it off is faster and lets pages repeat and skip rows. |
 | `fusion_scanner_filter_pushdown` | `true` | Sends `WHERE` predicates on attached tables to Fusion when they can be written exactly; the scan applies the rest to the rows that come back. `false` filters everything in DuckDB. |
+| `fusion_scanner_aggregate_pushdown` | `true` | Lets Fusion compute `count`, `sum`, `min`, `max` and `GROUP BY` over an attached table when it computes them exactly as DuckDB would, so the groups travel and not the rows. |
 | `fusion_scanner_metadata_page_size` | `2000` | Rows per page when building the table-name index. Column metadata keeps its separate 400-row page size. |
 
 ```sql
@@ -627,6 +628,17 @@ many (integers) as the ranges and lists they fall in. Joined to 300 ids in a
 local table, `GL_JE_HEADERS` (1,174,972 rows on dev1) returned its 300 rows in
 about seven seconds. For DuckDB to do that, an attached table has to look like
 the larger side, so its row count is reported as a million whatever it is.
+
+Aggregates go the same way. `SELECT LOOKUP_TYPE, count(*) FROM
+f.main.FND_LOOKUP_VALUES WHERE LANGUAGE = 'US' GROUP BY LOOKUP_TYPE` runs as one
+`GROUP BY` in Oracle, and its 14,626 groups come back rather than 380,421 rows;
+`count(*)` of `GL_JE_HEADERS` (1,174,972 rows) takes five seconds. Sent:
+`count(*)`, `count(column)`, `sum` of integers and fixed-scale decimals, `min`
+and `max` of numbers and timestamps, and groups of integers, decimals,
+timestamps and `VARCHAR2` (compared byte by byte, checked once). `avg` and
+`count(DISTINCT …)` go too, because DuckDB turns them into those. Everything
+else, and any aggregate over a filter that had to stay in DuckDB, is computed
+in DuckDB as before.
 
 Sent to Oracle: `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `IN` and
 `AND`/`OR` of them on numbers, dates and timestamps; on text only `=`, `<>` and

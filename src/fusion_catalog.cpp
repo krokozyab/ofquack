@@ -5,6 +5,12 @@
 #include "duckdb/catalog/default/default_generator.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/optimizer/column_binding_replacer.hpp"
+#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -291,6 +297,12 @@ struct FusionCatalogScanBindData : public TableFunctionData {
 	string object_name;
 	vector<FusionColumn> columns;
 	optional_ptr<TableCatalogEntry> table_entry;
+	//! Set when the optimizer moved an aggregate into Oracle (PushAggregate): the
+	//! statement whose rows are its groups and results, which `columns` then
+	//! describe in that order. Empty for a scan of the table.
+	string pushed_sql;
+	idx_t pushed_groups = 0;
+	bool pushed_compares_text = false;
 };
 
 struct FusionCatalogScanState : public GlobalTableFunctionState {
@@ -369,9 +381,15 @@ bool KeyKindOf(const LogicalType &type, ofquack::KeyKind &kind) {
 }
 
 //! The statement for the next page, by the scan's paging mode.
+//! Rows per page of an aggregate Oracle computes; see NextPageStatement.
+constexpr idx_t PUSHED_AGGREGATE_PAGE_ROWS = 10000;
+
 string NextPageStatement(const FusionCatalogScanBindData &bind_data, const FusionCatalogScanState &state,
                          idx_t offset) {
-	const auto fetch_size = bind_data.state->options.fetch_size;
+	// An aggregate's rows are its groups, a few bytes each, and every page runs
+	// the whole grouping again: few pages are what is cheap.
+	const auto fetch_size =
+	    bind_data.pushed_sql.empty() ? bind_data.state->options.fetch_size : PUSHED_AGGREGATE_PAGE_ROWS;
 	switch (state.mode) {
 	case FusionCatalogScanState::PagingMode::NONE:
 		return state.base_sql;
@@ -451,8 +469,45 @@ ofquack::ParsedReport FetchCatalogPage(FusionCatalogScanBindData &bind_data, Fus
 	return FetchCatalogStatement(bind_data, state, context, NextPageStatement(bind_data, state, offset));
 }
 
+//! A scan of an aggregate Oracle computes. Its groups are unique, so ordering by
+//! all of them pages it; with none it is one row.
+unique_ptr<GlobalTableFunctionState> InitPushedAggregate(ClientContext &context, FusionCatalogScanBindData &bind_data) {
+	auto state = make_uniq<FusionCatalogScanState>();
+	for (idx_t i = 0; i < bind_data.columns.size(); i++) {
+		state->projection.push_back(i);
+		state->projected_names.push_back(bind_data.columns[i].name);
+		state->projected_types.push_back(bind_data.columns[i].type);
+	}
+	state->chunk_columns = state->projection.size();
+	state->paginate = bind_data.pushed_groups > 0 &&
+	                  ofquack::ClassifyForPagination(bind_data.pushed_sql, PUSHED_AGGREGATE_PAGE_ROWS) ==
+	                      ofquack::PaginationVerdict::YES;
+	state->mode = state->paginate ? FusionCatalogScanState::PagingMode::OFFSET : FusionCatalogScanState::PagingMode::NONE;
+	std::vector<uint64_t> positions;
+	for (idx_t i = 1; state->paginate && i <= bind_data.pushed_groups; i++) {
+		positions.push_back(i);
+	}
+	state->base_sql = ofquack::AppendOrderByPositions(bind_data.pushed_sql, positions);
+	if (state->paginate || bind_data.pushed_compares_text) {
+		RequireBinarySort(bind_data.state->config.endpoint + "\n" + bind_data.state->principal,
+		                  [&](const string &sql) { return FetchCatalogStatement(bind_data, *state, context, sql); });
+	}
+	state->page = FetchCatalogPage(bind_data, *state, context, 0);
+	if (state->page.truncated && !state->paginate) {
+		throw IOException("Oracle Fusion cut the response off after %llu rows (%llu bytes) of an aggregate over %s. "
+		                  "Run SET fusion_scanner_aggregate_pushdown = false to aggregate in DuckDB",
+		                  static_cast<uint64_t>(state->page.rows.size()),
+		                  static_cast<uint64_t>(state->page.truncated_at_bytes), bind_data.object_name);
+	}
+	state->more_pages = state->paginate && !state->page.rows.empty();
+	return std::move(state);
+}
+
 unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind_data = input.bind_data->CastNoConst<FusionCatalogScanBindData>();
+	if (!bind_data.pushed_sql.empty()) {
+		return InitPushedAggregate(context, bind_data);
+	}
 	auto state = make_uniq<FusionCatalogScanState>();
 
 	state->projection = input.column_ids;
@@ -1226,8 +1281,258 @@ bool CatalogColumnsSurviveInvalidationForTesting(ClientContext &context) {
 	return survived;
 }
 
+// ---------------------------------------------------------------------------
+// Aggregates computed by Oracle
+// ---------------------------------------------------------------------------
+//
+// `SELECT g, count(*) FROM f.main.T WHERE ... GROUP BY g` plans as an AGGREGATE
+// over the scan, and the scan reads every row for DuckDB to add up. When Oracle
+// computes the aggregate exactly as DuckDB would, the AGGREGATE and the scan are
+// replaced by a scan of `SELECT g, COUNT(*) FROM T WHERE ... GROUP BY g`, so the
+// groups travel and not the rows. Ported from quack-oracle's PushAggregate.
+//
+// "Exactly as DuckDB would" is narrow on purpose: COUNT(*), COUNT(column), SUM of
+// integers and fixed-scale decimals, MIN and MAX of numbers and timestamps; group
+// keys of integers, decimals, timestamps and VARCHAR2, which Oracle compares by
+// bytes once RequireBinarySort says so. No DISTINCT, FILTER, ORDER BY or GROUPING
+// SETS; every filter of the scan must have gone to Oracle, with none left for
+// DuckDB to apply to rows it would now see as groups; no sample, and no filter a
+// join adds later. Anything else leaves the plan as it was.
+
+namespace {
+
+//! Follows a column binding down through projections that pass columns on
+//! unchanged, to a column of the scan.
+bool ResolveToScanColumn(const vector<LogicalProjection *> &projections, const LogicalGet &get, ColumnBinding binding,
+                         column_t &column) {
+	for (const auto *projection : projections) {
+		if (binding.table_index != projection->table_index) {
+			return false;
+		}
+		const auto &expression = projection->GetExpression(binding);
+		if (expression.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return false;
+		}
+		binding = expression.Cast<BoundColumnRefExpression>().Binding();
+	}
+	if (binding.table_index != get.table_index) {
+		return false;
+	}
+	const auto &column_ids = get.GetColumnIds();
+	const auto position = binding.column_index.GetIndex();
+	if (position >= column_ids.size() || column_ids[position].HasChildren()) {
+		return false;
+	}
+	column = column_ids[position].GetPrimaryIndex();
+	return true;
+}
+
+bool ExactNumber(const LogicalType &type) {
+	return type.IsIntegral() || type.id() == LogicalTypeId::DECIMAL;
+}
+
+void PushAggregate(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &op, ColumnBindingReplacer &replacer) {
+	auto &aggregate = op->Cast<LogicalAggregate>();
+	if (!aggregate.grouping_functions.empty() || aggregate.grouping_sets.size() > 1 ||
+	    (aggregate.grouping_sets.size() == 1 && aggregate.grouping_sets[0].size() != aggregate.groups.size())) {
+		return;
+	}
+	vector<LogicalProjection *> projections;
+	auto *node = aggregate.children[0].get();
+	while (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		projections.push_back(&node->Cast<LogicalProjection>());
+		node = node->children[0].get();
+	}
+	if (node->type != LogicalOperatorType::LOGICAL_GET) {
+		return;
+	}
+	auto &get = node->Cast<LogicalGet>();
+	auto *bind = get.bind_data ? dynamic_cast<FusionCatalogScanBindData *>(get.bind_data.get()) : nullptr;
+	if (!bind || !bind->pushed_sql.empty() || get.extra_info.sample_options ||
+	    (get.dynamic_filters && get.dynamic_filters->HasFilters())) {
+		return;
+	}
+	vector<column_t> scanned;
+	for (const auto &id : get.GetColumnIds()) {
+		if (id.HasChildren()) {
+			return;
+		}
+		scanned.push_back(id.GetPrimaryIndex());
+	}
+	string where;
+	bool compares_text = false;
+	if (get.table_filters.HasFilters() || get.table_filters.HasMultiColumnFilters()) {
+		auto split = SplitFusionFilters(get.table_filters, bind->columns, scanned);
+		if (split.local) {
+			return;
+		}
+		where = std::move(split.where);
+		compares_text = split.compares_text;
+	}
+	const auto resolve = [&](const Expression &expression) -> optional_ptr<const FusionColumn> {
+		column_t column;
+		if (expression.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    !ResolveToScanColumn(projections, get, expression.Cast<BoundColumnRefExpression>().Binding(), column) ||
+		    column >= bind->columns.size() || !bind->columns[column].type_from_dictionary) {
+			return nullptr;
+		}
+		return &bind->columns[column];
+	};
+	vector<FusionColumn> columns;
+	string select_list;
+	string group_list;
+	const auto add = [&](const string &sql, const LogicalType &type) {
+		FusionColumn column;
+		column.name = "C" + std::to_string(columns.size());
+		column.type = type;
+		column.type_from_dictionary = true;
+		select_list += (select_list.empty() ? "" : ", ") + sql + " " + column.name;
+		columns.push_back(std::move(column));
+	};
+	for (const auto &group : aggregate.groups) {
+		const auto column = resolve(*group);
+		if (!column || column->type != group->GetReturnType()) {
+			return;
+		}
+		// Grouping needs only equality: by value for numbers and timestamps, by
+		// bytes for VARCHAR2 (CHAR pads; a double can merge distinct NUMBERs).
+		const auto &type = column->type;
+		const bool text = type.id() == LogicalTypeId::VARCHAR && column->oracle_type_name == "VARCHAR2";
+		if (!ExactNumber(type) && type.id() != LogicalTypeId::TIMESTAMP && !text) {
+			return;
+		}
+		compares_text = compares_text || text;
+		const auto quoted = KeywordHelper::WriteQuotedAndEscaped(column->name, '"');
+		add(quoted, type);
+		group_list += (group_list.empty() ? "" : ", ") + quoted;
+	}
+	for (const auto &expression : aggregate.expressions) {
+		if (expression->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			return;
+		}
+		const auto &call = expression->Cast<BoundAggregateExpression>();
+		if (call.IsDistinct() || call.GetFilter() || call.GetOrderBys() || call.GetChildren().size() > 1) {
+			return;
+		}
+		const auto name = StringUtil::Lower(call.Function().GetName().GetIdentifierName());
+		const auto &wanted = call.GetReturnType();
+		if (name == "count_star" && call.GetChildren().empty()) {
+			add("COUNT(*)", wanted);
+			continue;
+		}
+		if (call.GetChildren().size() != 1) {
+			return;
+		}
+		const auto column = resolve(*call.GetChildren()[0]);
+		if (!column) {
+			return;
+		}
+		const auto quoted = KeywordHelper::WriteQuotedAndEscaped(column->name, '"');
+		const auto &type = column->type;
+		if (name == "count" && wanted == LogicalType::BIGINT && ofquack::IsSortableOracleType(column->oracle_type_name)) {
+			// Not a LOB or LONG, which Oracle does not count the way it counts the rest.
+			add("COUNT(" + quoted + ")", wanted);
+		} else if ((name == "min" || name == "max") && wanted == type &&
+		           (ExactNumber(type) || type.id() == LogicalTypeId::DOUBLE || type.id() == LogicalTypeId::TIMESTAMP)) {
+			// Converting a NUMBER to a double keeps its order, so the extreme is the same.
+			add(StringUtil::Upper(name) + "(" + quoted + ")", wanted);
+		} else if (name == "sum" && ((type.IsIntegral() && wanted == LogicalType::HUGEINT) ||
+		                             (type.id() == LogicalTypeId::DECIMAL &&
+		                              wanted == LogicalType::DECIMAL(38, DecimalType::GetScale(type))))) {
+			// As text: a sum can outgrow what a NUMBER reads back as here, and the
+			// decimal point must not be the session's.
+			add("TO_CHAR(SUM(" + quoted + "), 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''')", wanted);
+		} else {
+			return;
+		}
+	}
+	if (columns.empty()) {
+		return;
+	}
+	auto pushed = make_uniq<FusionCatalogScanBindData>();
+	pushed->state = bind->state;
+	pushed->object_name = bind->object_name;
+	pushed->pushed_sql = "SELECT " + select_list + " FROM " + KeywordHelper::WriteQuotedAndEscaped(bind->object_name, '"') +
+	                     (where.empty() ? "" : " WHERE " + where) + (group_list.empty() ? "" : " GROUP BY " + group_list);
+	pushed->pushed_groups = aggregate.groups.size();
+	pushed->pushed_compares_text = compares_text;
+	vector<LogicalType> types;
+	vector<Identifier> names;
+	for (const auto &column : columns) {
+		types.push_back(column.type);
+		names.emplace_back(column.name);
+	}
+	pushed->columns = std::move(columns);
+
+	BoundTableFunction function(get.function);
+	function.filter_pushdown = false;
+	function.projection_pushdown = false;
+	function.cardinality = nullptr;
+	function.get_table_entry = nullptr;
+	const auto get_index = get.table_index;
+	auto scan = make_uniq<LogicalGet>(get_index, std::move(function), std::move(pushed), types, names);
+	vector<ColumnIndex> ids;
+	for (idx_t index = 0; index < types.size(); index++) {
+		ids.emplace_back(index);
+	}
+	scan->SetColumnIds(std::move(ids));
+
+	// Groups first, then aggregates, read by what read the AGGREGATE.
+	vector<unique_ptr<Expression>> select;
+	for (idx_t index = 0; index < types.size(); index++) {
+		select.push_back(make_uniq<BoundColumnRefExpression>(types[index], ColumnBinding(get_index, ProjectionIndex(index))));
+	}
+	const auto groups = aggregate.groups.size();
+	const auto aggregates = aggregate.expressions.size();
+	const auto aggregate_index = aggregate.aggregate_index;
+	const auto group_index = aggregate.group_index;
+	const auto estimate = aggregate.has_estimated_cardinality ? aggregate.estimated_cardinality : 1;
+	auto projection = make_uniq<LogicalProjection>(group_index, std::move(select));
+	projection->children.push_back(std::move(scan));
+	projection->SetEstimatedCardinality(estimate);
+	op = std::move(projection);
+	for (idx_t index = 0; index < aggregates; index++) {
+		replacer.replacement_bindings.emplace_back(ColumnBinding(aggregate_index, ProjectionIndex(index)),
+		                                           ColumnBinding(group_index, ProjectionIndex(groups + index)));
+	}
+}
+
+void Walk(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &op, ColumnBindingReplacer &replacer) {
+	for (auto &child : op->children) {
+		Walk(input, child, replacer);
+	}
+	if (!replacer.replacement_bindings.empty()) {
+		replacer.VisitOperator(*op);
+	}
+	if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		PushAggregate(input, op, replacer);
+	}
+}
+
+void OptimizeFusionPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	Value enabled;
+	if (!plan || (input.context.TryGetCurrentSetting("fusion_scanner_aggregate_pushdown", enabled) &&
+	              !enabled.IsNull() && !BooleanValue::Get(enabled))) {
+		return;
+	}
+	ColumnBindingReplacer replacer;
+	Walk(input, plan, replacer);
+	if (!replacer.replacement_bindings.empty()) {
+		replacer.VisitOperator(*plan);
+	}
+}
+
+} // namespace
+
 void RegisterFusionCatalog(ExtensionLoader &loader) {
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
+	config.AddExtensionOption("fusion_scanner_aggregate_pushdown",
+	                          "Let Fusion compute COUNT, SUM, MIN, MAX and GROUP BY over an attached table when it "
+	                          "computes them exactly as DuckDB would, so the groups travel and not the rows.",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	OptimizerExtension optimizer;
+	optimizer.optimize_function = OptimizeFusionPlan;
+	OptimizerExtension::Register(config, std::move(optimizer));
 	config.AddExtensionOption("fusion_scanner_filter_pushdown",
 	                          "Send WHERE predicates on an attached Oracle Fusion table to Fusion. What cannot be "
 	                          "written exactly as Oracle SQL is applied by the scan to the rows that come back.",

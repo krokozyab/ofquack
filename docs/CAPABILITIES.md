@@ -73,6 +73,12 @@ the join still filters. Every attached table reports a million rows, a guess
 that makes it the side whose keys are looked up; the dictionary's `NUM_ROWS` is
 not read, so the order of a join between two Fusion tables is not informed.
 
+Aggregates over an attached table run in Oracle when it computes them exactly
+as DuckDB would: `count`, `sum` of exact numbers, `min`/`max` of numbers and
+timestamps, grouped by numbers, timestamps or `VARCHAR2`. The extreme of text
+(it depends on `NLS_SORT`) and a sum of floating-point values stay in DuckDB.
+`SET fusion_scanner_aggregate_pushdown = false` keeps them all there.
+
 ## Not supported
 
 - **WebAssembly.** No process spawning, no sockets, no libcurl.
