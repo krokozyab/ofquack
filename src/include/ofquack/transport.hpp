@@ -11,6 +11,17 @@ namespace ofquack {
 enum class AuthMode {
 	BASIC,  //!< username and password
 	BEARER, //!< a token, from the cache or supplied directly
+	OAUTH,  //!< a token this process requests from an OAuth token endpoint
+};
+
+//! An OAuth 2.0 client of the client credentials grant: for jobs with no person
+//! and no browser. The identity it gets needs the same BI Publisher access as a
+//! user.
+struct OAuthClient {
+	std::string token_endpoint; //!< e.g. https://idcs-<id>.identity.oraclecloud.com/oauth2/v1/token
+	std::string client_id;
+	std::string client_secret;
+	std::string scope; //!< space-delimited; may be empty
 };
 
 //! Everything needed to reach one Fusion instance's BI Publisher report.
@@ -31,6 +42,8 @@ struct FusionConfig {
 	//! Seed token for AuthMode::BEARER. The token cache takes over once it
 	//! holds anything fresher, so this is a starting point, not the truth.
 	std::string token;
+	//! Used by AuthMode::OAUTH.
+	OAuthClient oauth;
 
 	uint64_t connect_timeout_seconds = 30;
 	uint64_t read_timeout_seconds = 120;

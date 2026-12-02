@@ -15,6 +15,9 @@ const char *const SECRET_KEYS[] = {
     "read_timeout", "on_cast_error", "number_mode", "json_report",
 };
 
+//! What an OAuth secret adds.
+const char *const OAUTH_KEYS[] = {"token_endpoint", "client_id", "client_secret", "scope"};
+
 unique_ptr<BaseSecret> CreateFusionSecretFromConfig(ClientContext &, CreateSecretInput &input) {
 	auto secret = make_uniq<KeyValueSecret>(input.scope, input.type, input.provider, input.name);
 	for (const auto &key : SECRET_KEYS) {
@@ -41,6 +44,20 @@ unique_ptr<BaseSecret> CreateFusionSecretFromBrowser(ClientContext &, CreateSecr
 		secret->TrySetValue(key, input);
 	}
 	secret->redact_keys = {"password", "token"};
+	return std::move(secret);
+}
+
+//! An OAuth secret: a client that gets its own tokens, for jobs with no person
+//! to sign in. Creating it asks the endpoint nothing; the first query does.
+unique_ptr<BaseSecret> CreateFusionSecretFromOAuth(ClientContext &, CreateSecretInput &input) {
+	auto secret = make_uniq<KeyValueSecret>(input.scope, input.type, input.provider, input.name);
+	for (const auto &key : SECRET_KEYS) {
+		secret->TrySetValue(key, input);
+	}
+	for (const auto &key : OAUTH_KEYS) {
+		secret->TrySetValue(key, input);
+	}
+	secret->redact_keys = {"password", "token", "client_secret"};
 	return std::move(secret);
 }
 
@@ -92,6 +109,16 @@ void RegisterFusionSecrets(ExtensionLoader &loader) {
 	browser_provider.named_parameters["use_temp_profile"] = LogicalType::BOOLEAN;
 	browser_provider.named_parameters["sso_timeout_seconds"] = LogicalType::UBIGINT;
 	loader.RegisterFunction(std::move(browser_provider));
+
+	CreateSecretFunction oauth_provider;
+	oauth_provider.secret_type = "oracle_fusion";
+	oauth_provider.provider = "oauth";
+	oauth_provider.function = CreateFusionSecretFromOAuth;
+	AddCommonParameters(oauth_provider);
+	for (const auto &key : OAUTH_KEYS) {
+		oauth_provider.named_parameters[key] = LogicalType::VARCHAR;
+	}
+	loader.RegisterFunction(std::move(oauth_provider));
 }
 
 } // namespace duckdb

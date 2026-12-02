@@ -27,6 +27,7 @@
 #include "ofquack/type_inference.hpp"
 #include "ofquack/websocket.hpp"
 #include "ofquack/xml_report.hpp"
+#include "ofquack/oauth.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -1681,6 +1682,17 @@ void TestColumnSplittingATie() {
 	CHECK(!ColumnSplittingATie(page({{{"S", "x"}}}), page({{{"S", "x"}, {"T", ""}}}), {"S"}));
 }
 
+//! The client credentials request, every value form-encoded.
+void TestOAuthTokenForm() {
+	ofquack::OAuthClient client;
+	client.client_id = "app";
+	CHECK(ofquack::OAuthTokenForm(client) == "grant_type=client_credentials&client_id=app");
+	client.client_secret = "s&x=1";
+	client.scope = "urn:opc:resource:a b";
+	CHECK(ofquack::OAuthTokenForm(client) == "grant_type=client_credentials&client_id=app&client_secret=s%26x%3D1"
+	                                         "&scope=urn%3Aopc%3Aresource%3Aa%20b");
+}
+
 void TestJsonReportRefusesDuplicateNames() {
 	for (const std::string rows : {"", "{\"ID\":1,\"ID\":2}"}) {
 		CHECK(Throws([&]() {
@@ -2093,6 +2105,7 @@ struct TestCase {
 const TestCase TESTS[] = {
     {"token for keeps to one person", TestTokenForKeepsToOnePerson},
     {"column splitting a tie", TestColumnSplittingATie},
+    {"oauth token form", TestOAuthTokenForm},
     {"probe past any end is no longer than a page", TestProbePastAnyEndIsNoLongerThanAPage},
     {"json report refuses duplicate names", TestJsonReportRefusesDuplicateNames},
     {"inference keeps numbers that do not fit", TestInferenceKeepsNumbersThatDoNotFit},

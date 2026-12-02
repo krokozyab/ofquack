@@ -42,7 +42,7 @@ A secret is DuckDB's credential store. Without one you would pass the endpoint
 and the password as function arguments, where they would end up in the SQL
 text, in `duckdb_queries()` and in your shell history.
 
-There are two **providers**, which is DuckDB's word for "kind of secret".
+There are three **providers**, which is DuckDB's word for "kind of secret".
 
 #### `PROVIDER config` — username and password (the default)
 
@@ -72,6 +72,37 @@ open a browser; that is [`fusion_scanner_sso_login()`](#fusion_scanner_sso_login
 because `CREATE SECRET` is routinely run from scripts and must not block
 waiting for a person.
 
+#### `PROVIDER oauth` — an application, for jobs with no person
+
+```sql
+CREATE SECRET fusion (
+    TYPE oracle_fusion,
+    PROVIDER oauth,
+    ENDPOINT 'https://fa-xxxx-dev1.fa.ocs.oraclecloud.com',
+    REPORT_PATH '/Custom/Financials/RP_ARB.xdo',
+    TOKEN_ENDPOINT 'https://idcs-<id>.identity.oraclecloud.com/oauth2/v1/token',
+    CLIENT_ID '…',
+    CLIENT_SECRET '…',
+    SCOPE '…'
+);
+```
+
+For schedulers and ETL jobs where nobody can sign in. The extension asks the
+token endpoint for a token with the OAuth 2.0 client credentials grant, sends it
+as `Authorization: Bearer …`, keeps it in memory for the queries that follow,
+and asks for a new one shortly before it expires. When Fusion rejects a token,
+it asks for a new one once and repeats the request.
+
+The client is a confidential application in your identity domain with the
+client credentials grant. Its identity needs the same BI Publisher access as a
+user's: Access SOAP and the right to run the report. `CLIENT_SECRET` is hidden
+from `duckdb_secrets()`; a `PERSISTENT` secret is still written to disk in the
+clear. If the endpoint refuses the client, the query fails with its
+`error: error_description` and nothing is retried.
+
+Not checked on a live instance yet: which `SCOPE` Fusion wants, and whether BI
+Publisher accepts a client credentials token.
+
 #### Parameters
 
 | Parameter | Provider | Meaning |
@@ -89,6 +120,9 @@ waiting for a person.
 | `USERNAME`, `PASSWORD` | config | Fusion credentials, sent as HTTP Basic. |
 | `AUTH` | config | `basic` (default) or `bearer`. |
 | `TOKEN` | config | A JWT you obtained yourself, for `AUTH bearer`. |
+| `TOKEN_ENDPOINT` | oauth | Token endpoint of the identity domain, e.g. `https://idcs-<id>.identity.oraclecloud.com/oauth2/v1/token`. Required. |
+| `CLIENT_ID`, `CLIENT_SECRET` | oauth | The application's credentials. `CLIENT_ID` is required. |
+| `SCOPE` | oauth | Space-delimited scope of the Fusion resource. Part of the metadata cache key. |
 | `SSO_LOGIN_URL` | browser | Where to send the browser. Defaults to the endpoint's host, which is normally right. |
 | `CHROME_PATH` | browser | Path to a Chrome/Edge/Chromium binary, when it is not where we look. |
 | `CHROME_PROFILE_DIR` | browser | Where the browser profile lives. Default `~/.fusion_scanner/chrome-profile`; it is what remembers you between sessions. |

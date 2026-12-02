@@ -42,6 +42,7 @@ set(EXTENSION_SOURCES
         src/proc.cpp
         src/jwt.cpp
         src/token_cache.cpp
+        src/oauth.cpp
         src/websocket.cpp
         src/json_util.cpp
         src/browser_auth.cpp
@@ -125,6 +126,7 @@ if(FUSION_SCANNER_BUILD_TESTS)
                  src/metadata_queries.cpp
                  src/jwt.cpp
                  src/token_cache.cpp
+                 src/oauth.cpp
                  src/json_util.cpp
                  src/websocket.cpp
                  src/browser_auth.cpp

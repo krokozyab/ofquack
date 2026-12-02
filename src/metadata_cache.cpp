@@ -191,6 +191,10 @@ std::string CachePrincipal(const ofquack::FusionConfig &config) {
 	if (config.auth == ofquack::AuthMode::BASIC) {
 		return "basic:" + config.username;
 	}
+	if (config.auth == ofquack::AuthMode::OAUTH) {
+		// The client is the identity; another scope may see other objects.
+		return "oauth:" + config.oauth.client_id + " " + config.oauth.scope + "@" + config.oauth.token_endpoint;
+	}
 	const auto token = ofquack::TokenFor(ofquack::HostOf(config.endpoint), config.token);
 	const auto subject = ofquack::ParseJwtClaims(token).subject;
 	if (subject.empty()) {

@@ -11,6 +11,7 @@
 #endif
 
 #include "ofquack/metadata_cache.hpp"
+#include "ofquack/oauth.hpp"
 #include "ofquack/report_call.hpp"
 #include "ofquack/metadata_fetch.hpp"
 #include "ofquack/metadata_queries.hpp"
@@ -2812,6 +2813,154 @@ void TestConfiguredTokenIsWhatIsSent() {
 #endif
 }
 
+//! An OAuth client gets its token from the endpoint, keeps it for the next
+//! request, and asks once for a new one when Fusion rejects it.
+void TestOAuthTokenIsRequestedKeptAndRenewed() {
+#ifndef _WIN32
+	const int listener = socket(AF_INET, SOCK_STREAM, 0);
+	sockaddr_in address {};
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t length = sizeof(address);
+	CHECK(bind(listener, reinterpret_cast<sockaddr *>(&address), length) == 0 && listen(listener, 8) == 0);
+	CHECK(getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length) == 0);
+	std::mutex lock;
+	std::vector<std::string> paths;
+	std::string token_form;
+	int issued = 0;
+	std::string accepted;
+	bool client_refused = false;
+	bool stop = false;
+	std::thread server([&]() {
+		while (true) {
+			const int client = accept(listener, nullptr, nullptr);
+			std::lock_guard<std::mutex> guard(lock);
+			if (client < 0 || stop) {
+				if (client >= 0) {
+					close(client);
+				}
+				return;
+			}
+			std::string request;
+			char buffer[4096];
+			while (true) {
+				const auto end = request.find("\r\n\r\n");
+				if (end != std::string::npos) {
+					const auto at = request.find("Content-Length: ");
+					const auto size = at == std::string::npos ? 0 : std::stoul(request.substr(at + 16));
+					if (request.size() >= end + 4 + size) {
+						break;
+					}
+				}
+				const auto count = read(client, buffer, sizeof(buffer));
+				if (count <= 0) {
+					break;
+				}
+				request.append(buffer, static_cast<size_t>(count));
+			}
+			const auto path = request.substr(request.find(' ') + 1, request.find(' ', request.find(' ') + 1) - request.find(' ') - 1);
+			paths.push_back(path);
+			std::string status = "200 OK";
+			std::string extra;
+			std::string body;
+			if (path == "/token") {
+				token_form = request.substr(request.find("\r\n\r\n") + 4);
+				if (client_refused) {
+					status = "401 Unauthorized";
+					body = "{\"error\":\"invalid_client\",\"error_description\":\"Client authentication failed\"}";
+				} else {
+					body = "{\"access_token\":\"tok" + std::to_string(++issued) + "\",\"expires_in\":3600}";
+				}
+			} else if (request.find("Authorization: Bearer " + (accepted.empty() ? "tok" + std::to_string(issued) : accepted) +
+			                        "\r\n") == std::string::npos) {
+				status = "401 Unauthorized";
+				extra = "WWW-Authenticate: Bearer\r\n";
+				body = "no";
+			} else {
+				body = MakeSoapResponse(MakeReportXML(TWO_ROWS));
+			}
+			const auto reply = "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: " +
+			                   std::to_string(body.size()) + "\r\n" + extra + "\r\n" + body;
+			CHECK(write(client, reply.c_str(), reply.size()) == static_cast<ssize_t>(reply.size()));
+			close(client);
+		}
+	});
+	const auto base = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+	FusionConfig config;
+	config.endpoint = base + "/soap";
+	config.report_path = "/r.xdo";
+	config.json_report = "false";
+	config.auth = ofquack::AuthMode::OAUTH;
+	config.oauth.token_endpoint = base + "/token";
+	config.oauth.client_id = "app";
+	config.oauth.client_secret = "s&x";
+	config.oauth.scope = "urn:a b";
+	ofquack::TokenCache::Get().Clear();
+	const auto requests = [&](const std::string &path) {
+		std::lock_guard<std::mutex> guard(lock);
+		return std::count(paths.begin(), paths.end(), path);
+	};
+	const auto run = [&]() {
+		return ofquack::CreateSoapTransport(config)->Execute("SELECT 1 FROM DUAL", RequestContext::None());
+	};
+
+	CHECK(run().find("reportBytes") != std::string::npos);
+	CHECK(token_form == "grant_type=client_credentials&client_id=app&client_secret=s%26x&scope=urn%3Aa%20b");
+	// Kept for the next query, whatever transport it uses.
+	run();
+	CHECK(requests("/token") == 1 && requests("/soap") == 2);
+	// Another secret is another client, and does not get that token.
+	auto other = config;
+	other.oauth.client_secret = "other";
+	ofquack::CreateSoapTransport(other)->Execute("SELECT 1 FROM DUAL", RequestContext::None());
+	CHECK(requests("/token") == 2 && requests("/soap") == 3);
+	// Rejected by Fusion: a new token, and the request again.
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		accepted = "tok3";
+	}
+	CHECK(run().find("reportBytes") != std::string::npos);
+	CHECK(requests("/token") == 3 && requests("/soap") == 5);
+	// Only once: a token Fusion never takes is an error, not a loop.
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		accepted = "never";
+	}
+	std::string error;
+	try {
+		run();
+	} catch (const ofquack::TokenExpiredError &rejected) {
+		error = rejected.what();
+	}
+	CHECK(!error.empty() && requests("/token") == 4);
+	// A client the endpoint refuses is not asked again.
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		client_refused = true;
+	}
+	ofquack::ForgetOAuthToken(config.oauth);
+	error.clear();
+	try {
+		run();
+	} catch (const ofquack::AuthenticationError &refused) {
+		error = refused.what();
+	}
+	CHECK(error.find("invalid_client: Client authentication failed") != std::string::npos && requests("/token") == 5);
+	// Its metadata is the client's own.
+	CHECK(duckdb::CachePrincipal(config).rfind("oauth:app urn:a b@", 0) == 0);
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		stop = true;
+	}
+	const int wake = socket(AF_INET, SOCK_STREAM, 0);
+	connect(wake, reinterpret_cast<sockaddr *>(&address), length);
+	server.join();
+	close(wake);
+	close(listener);
+	ofquack::TokenCache::Get().Clear();
+#endif
+}
+
 //! What an attached catalog knows is one person's. Another signing in to the host
 //! must not have theirs kept under the first one's name.
 void TestAttachBelongsToWhoAttachedIt() {
@@ -3910,6 +4059,7 @@ const TestCase TESTS[] = {
     {"empty clob is not null", TestEmptyClobIsNotNull},
     {"declared columns do not narrow the order", TestDeclaredColumnsDoNotNarrowTheOrder},
     {"configured token is what is sent", TestConfiguredTokenIsWhatIsSent},
+    {"oauth token is requested, kept and renewed", TestOAuthTokenIsRequestedKeptAndRenewed},
     {"absent column does not shift the order", TestAbsentColumnDoesNotShiftTheOrder},
     {"request is sent as who attached", TestRequestIsSentAsWhoAttached},
     {"tie on the sortable columns is refused", TestTieOnTheSortableColumnsIsRefused},

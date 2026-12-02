@@ -7,6 +7,7 @@
 #include "ofquack/host_throttle.hpp"
 #include "ofquack/http_curl.hpp"
 #include "ofquack/jwt.hpp"
+#include "ofquack/oauth.hpp"
 #include "ofquack/report_call.hpp"
 #include "ofquack/retry.hpp"
 #include "ofquack/token_cache.hpp"
@@ -141,10 +142,12 @@ bool LooksLikeSignIn(const std::string &location) {
 		    endpoint);
 	}
 
-	if (auth == AuthMode::BEARER) {
+	if (auth != AuthMode::BASIC) {
 		throw TokenExpiredError("Oracle Fusion redirected the request to a sign-in page (" + target +
-		                        "), so the token was not accepted. Sign in again with "
-		                        "SELECT * FROM fusion_scanner_sso_login(force := true)");
+		                        "), so the token was not accepted." +
+		                        (auth == AuthMode::BEARER ? " Sign in again with SELECT * FROM "
+		                                                    "fusion_scanner_sso_login(force := true)"
+		                                                  : " Check that the OAuth client may use BI Publisher"));
 	}
 	throw CredentialsRejectedError(
 	    "Oracle Fusion redirected the request to a sign-in page (" + target +
@@ -191,6 +194,20 @@ public:
 	}
 
 	std::string Execute(const std::string &sql, const RequestContext &context) override {
+		if (config.auth != AuthMode::OAUTH) {
+			return ExecuteOnce(sql, context);
+		}
+		try {
+			return ExecuteOnce(sql, context);
+		} catch (const TokenExpiredError &) {
+			// A token can be revoked before it expires: one new one, one more try.
+			ForgetOAuthToken(config.oauth);
+			return ExecuteOnce(sql, context);
+		}
+	}
+
+private:
+	std::string ExecuteOnce(const std::string &sql, const RequestContext &context) {
 		const auto json_report = JsonReport(context);
 		if (!json_report.empty()) {
 			return ExecuteJsonReport(json_report, config.report_path, [&](ReportCall call, const std::string &path) {
@@ -210,7 +227,6 @@ public:
 		}
 	}
 
-private:
 	std::string Send(ReportCall call, const std::string &sql, const std::string &path, const RequestContext &context) {
 		const auto body = BuildReportCall(call, sql, path);
 		const RetryPolicy policy {config.max_attempts, config.retry_base_ms, config.retry_max_ms, 2.0, 0.2};
@@ -263,6 +279,9 @@ private:
 	//! Whose reports these are. A browser sign-in has no username, and the next
 	//! person may see other reports; a renewed token is still the same person.
 	std::string Principal() {
+		if (config.auth == AuthMode::OAUTH) {
+			return "oauth:" + config.oauth.client_id + "@" + config.oauth.token_endpoint;
+		}
 		const auto header = AuthorizationHeader();
 		if (config.auth == AuthMode::BEARER) {
 			const auto subject = ParseJwtClaims(header.substr(std::string("Authorization: Bearer ").size())).subject;
@@ -312,6 +331,10 @@ private:
 	//! captured once: a long scan can outlive the token it started with, and
 	//! the cache may have been refreshed by another query in the meantime.
 	std::string AuthorizationHeader() {
+		if (config.auth == AuthMode::OAUTH) {
+			return "Authorization: Bearer " + OAuthAccessToken(config.oauth, *client, config.connect_timeout_seconds,
+			                                                   config.read_timeout_seconds);
+		}
 		if (config.auth == AuthMode::BEARER) {
 			const auto token = TokenFor(host, config.token);
 			if (token.empty()) {

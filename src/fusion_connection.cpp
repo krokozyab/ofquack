@@ -221,6 +221,17 @@ void RequireUsableCredentials(const ofquack::FusionConfig &config) {
 		return;
 	}
 
+	if (config.auth == ofquack::AuthMode::OAUTH) {
+		if (config.oauth.token_endpoint.empty() || config.oauth.client_id.empty()) {
+			throw InvalidInputException(
+			    WithErrorCode(ofquack::error_code::CREDENTIALS_MISSING),
+			    StringUtil::Format("The OAuth secret for %s needs TOKEN_ENDPOINT and CLIENT_ID, and usually "
+			                       "CLIENT_SECRET and SCOPE: those of a confidential application in the identity "
+			                       "domain with the client credentials grant.",
+			                       host));
+		}
+		return;
+	}
 	if (!config.token.empty()) {
 		return;
 	}
@@ -262,18 +273,27 @@ ofquack::FusionConfig ResolveFusionConfig(ClientContext &context, const named_ar
 		config.password = SecretString(secret, "password");
 
 		config.token = SecretString(secret, "token");
+		config.oauth.token_endpoint = SecretString(secret, "token_endpoint");
+		config.oauth.client_id = SecretString(secret, "client_id");
+		config.oauth.client_secret = SecretString(secret, "client_secret");
+		config.oauth.scope = SecretString(secret, "scope");
 		// A secret created by the browser provider carries no password, so the
 		// mode follows from what it holds when AUTH is not spelled out.
 		auto auth = StringUtil::Lower(SecretString(secret, "auth"));
 		if (auth.empty()) {
-			auth = entry->secret->GetProvider() == "browser" || !config.token.empty() ? "bearer" : "basic";
+			const auto provider = entry->secret->GetProvider();
+			auth = provider == "oauth" ? "oauth"
+			       : provider == "browser" || !config.token.empty() ? "bearer"
+			                                                        : "basic";
 		}
-		if (auth == "bearer" || auth == "browser") {
+		if (auth == "oauth") {
+			config.auth = ofquack::AuthMode::OAUTH;
+		} else if (auth == "bearer" || auth == "browser") {
 			config.auth = ofquack::AuthMode::BEARER;
 		} else if (auth == "basic") {
 			config.auth = ofquack::AuthMode::BASIC;
 		} else {
-			throw BinderException("Unknown AUTH '%s' in secret '%s'; expected 'basic', 'bearer' or 'browser'", auth,
+			throw BinderException("Unknown AUTH '%s' in secret '%s'; expected 'basic', 'bearer', 'browser' or 'oauth'", auth,
 			                      entry->secret->GetName());
 		}
 
