@@ -83,7 +83,7 @@ CREATE SECRET fusion (
     TOKEN_ENDPOINT 'https://idcs-<id>.identity.oraclecloud.com/oauth2/v1/token',
     CLIENT_ID '…',
     CLIENT_SECRET '…',
-    SCOPE '…'
+    OAUTH_SCOPE '…'
 );
 ```
 
@@ -98,9 +98,10 @@ client credentials grant. Its identity needs the same BI Publisher access as a
 user's: Access SOAP and the right to run the report. `CLIENT_SECRET` is hidden
 from `duckdb_secrets()`; a `PERSISTENT` secret is still written to disk in the
 clear. If the endpoint refuses the client, the query fails with its
-`error: error_description` and nothing is retried.
+`error: error_description` and nothing is retried. `TOKEN_ENDPOINT` must be
+`https` (or this machine): the request carries the client secret.
 
-Not checked on a live instance yet: which `SCOPE` Fusion wants, and whether BI
+Not checked on a live instance yet: which `OAUTH_SCOPE` Fusion wants, and whether BI
 Publisher accepts a client credentials token.
 
 #### Parameters
@@ -122,7 +123,8 @@ Publisher accepts a client credentials token.
 | `TOKEN` | config | A JWT you obtained yourself, for `AUTH bearer`. |
 | `TOKEN_ENDPOINT` | oauth | Token endpoint of the identity domain, e.g. `https://idcs-<id>.identity.oraclecloud.com/oauth2/v1/token`. Required. |
 | `CLIENT_ID`, `CLIENT_SECRET` | oauth | The application's credentials. `CLIENT_ID` is required. |
-| `SCOPE` | oauth | Space-delimited scope of the Fusion resource. Part of the metadata cache key. |
+| `OAUTH_SCOPE` | oauth | Space-delimited scope of the Fusion resource. Part of the metadata cache key. Not `SCOPE`: `CREATE SECRET` keeps that for the URL prefix the secret applies to. |
+| `CLIENT_AUTH` | oauth | `post` (default) sends the client id and secret in the form, `basic` in an HTTP Basic header, as identity domains also accept. |
 | `SSO_LOGIN_URL` | browser | Where to send the browser. Defaults to the endpoint's host, which is normally right. |
 | `CHROME_PATH` | browser | Path to a Chrome/Edge/Chromium binary, when it is not where we look. |
 | `CHROME_PROFILE_DIR` | browser | Where the browser profile lives. Default `~/.fusion_scanner/chrome-profile`; it is what remembers you between sessions. |

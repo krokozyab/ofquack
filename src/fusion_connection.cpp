@@ -226,8 +226,8 @@ void RequireUsableCredentials(const ofquack::FusionConfig &config) {
 			throw InvalidInputException(
 			    WithErrorCode(ofquack::error_code::CREDENTIALS_MISSING),
 			    StringUtil::Format("The OAuth secret for %s needs TOKEN_ENDPOINT and CLIENT_ID, and usually "
-			                       "CLIENT_SECRET and SCOPE: those of a confidential application in the identity "
-			                       "domain with the client credentials grant.",
+			                       "CLIENT_SECRET and OAUTH_SCOPE: those of a confidential application in the "
+			                       "identity domain with the client credentials grant.",
 			                       host));
 		}
 		return;
@@ -276,7 +276,15 @@ ofquack::FusionConfig ResolveFusionConfig(ClientContext &context, const named_ar
 		config.oauth.token_endpoint = SecretString(secret, "token_endpoint");
 		config.oauth.client_id = SecretString(secret, "client_id");
 		config.oauth.client_secret = SecretString(secret, "client_secret");
-		config.oauth.scope = SecretString(secret, "scope");
+		config.oauth.scope = SecretString(secret, "oauth_scope");
+		const auto client_auth = StringUtil::Lower(SecretString(secret, "client_auth"));
+		if (!client_auth.empty()) {
+			if (client_auth != "post" && client_auth != "basic") {
+				throw BinderException("Unknown CLIENT_AUTH '%s' in secret '%s'; expected 'post' or 'basic'",
+				                      client_auth, entry->secret->GetName());
+			}
+			config.oauth.client_auth = client_auth;
+		}
 		// A secret created by the browser provider carries no password, so the
 		// mode follows from what it holds when AUTH is not spelled out.
 		auto auth = StringUtil::Lower(SecretString(secret, "auth"));

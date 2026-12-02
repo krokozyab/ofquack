@@ -419,7 +419,7 @@ collecting a real token, which needs a real Fusion instance.
 
 ```sql
 CREATE SECRET fusion (TYPE oracle_fusion, PROVIDER oauth, ENDPOINT …, REPORT_PATH …,
-                      TOKEN_ENDPOINT …, CLIENT_ID …, CLIENT_SECRET …, SCOPE …);
+                      TOKEN_ENDPOINT …, CLIENT_ID …, CLIENT_SECRET …, OAUTH_SCOPE …);
 ```
 
 For jobs with no person to sign in: `AuthMode::OAUTH`, the client credentials grant, ported from
@@ -436,10 +436,14 @@ layer 2: it knows libcurl and `TokenCache`, nothing of DuckDB.
 - `CachePrincipal` is `oauth:<client> <scope>@<endpoint>`: the client is the identity whose
   dictionary is cached.
 - `CLIENT_SECRET` is in the secret's `redact_keys`.
+- The scope is `OAUTH_SCOPE`, **not** `SCOPE`: `CREATE SECRET` takes `SCOPE` as the secret's own
+  URL prefix and never passes it to the provider.
+- `CLIENT_AUTH 'basic'` moves the id and secret into an HTTP Basic header. A token endpoint that
+  is neither https nor loopback is refused before anything is sent.
 
 **Not verified live**: no OAuth application exists on dev1, so the scope Fusion needs and whether
 BI Publisher accepts a client credentials token are unknown. Deferred from the JDBC driver:
-provider classes, client auth by Basic header, extra form parameters.
+provider classes and extra form parameters.
 
 ## Still outstanding
 

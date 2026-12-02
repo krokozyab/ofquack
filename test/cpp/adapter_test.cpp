@@ -229,7 +229,7 @@ public:
 
 	std::string Execute(const std::string &sql, const RequestContext &context) override {
 		script.executed_sql.push_back(sql);
-		script.subjects.push_back(context.subject);
+		script.subjects.push_back(context.principal);
 		if (AsksForALaterPage(sql)) {
 			return MakeSoapResponse(MakeReportXML("&lt;ROWSET/&gt;"));
 		}
@@ -2263,7 +2263,7 @@ public:
 
 	std::string Execute(const std::string &sql, const RequestContext &context) override {
 		script.executed_sql.push_back(sql);
-		script.subjects.push_back(context.subject);
+		script.subjects.push_back(context.principal);
 		if (AsksForALaterPage(sql)) {
 			return MakeSoapResponse(MakeReportXML("&lt;ROWSET/&gt;"));
 		}
@@ -2469,8 +2469,8 @@ void TestAttachedViewMayRepeatRows() {
 	CHECK(RunQuery(clob, "SELECT count(*) FROM v.main.V")->GetValue(0, 0).GetValue<int64_t>() == 6);
 	CHECK(RunQuery(clob, "SELECT D FROM v.main.V")->RowCount() == 6);
 	transport->tied = true;
-	CHECK(clob.Query("SELECT N, D FROM v.main.V")->GetError().find("differ in D") != std::string::npos);
-	CHECK(clob.Query("SELECT D FROM v.main.V")->GetError().find("differ in D") != std::string::npos);
+	CHECK(clob.Query("SELECT N, D FROM v.main.V")->GetError().find("and D is not") != std::string::npos);
+	CHECK(clob.Query("SELECT D FROM v.main.V")->GetError().find("and D is not") != std::string::npos);
 	// Nor is a view paged by its columns where Oracle sorts text linguistically.
 	duckdb::SkipSortCheckForTesting(false);
 	transport->german = true;
@@ -2576,11 +2576,16 @@ void TestTieOnTheSortableColumnsIsRefused() {
 	Connection connection(db);
 	CreateSecret(connection);
 	auto result = connection.Query("SELECT * FROM oracle_fusion_query('SELECT STATUS, TEXT FROM T', fetch_size := 2)");
-	CHECK(result->HasError() && result->GetError().find("differ in TEXT") != std::string::npos);
+	CHECK(result->HasError() && result->GetError().find("and TEXT is not") != std::string::npos);
+	// Equal rows do not prove it: the one lost is not among those seen.
+	auto same = connection.Query("SELECT * FROM oracle_fusion_query('SELECT STATUS, TEXT FROM SAME', fetch_size := 2)");
+	CHECK(same->HasError() && same->GetError().find("and TEXT is not") != std::string::npos);
+	// A collation of its own can tie what differs byte by byte.
+	auto collated = connection.Query(
+	    "SELECT * FROM oracle_fusion_query('SELECT STATUS COLLATE BINARY_CI S FROM T', fetch_size := 2)");
+	CHECK(collated->HasError() && collated->GetError().find("COLLATE") != std::string::npos);
 	// Rows equal in every column are interchangeable, and read as they are.
 	CHECK(RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT STATUS FROM T', fetch_size := 2)")->RowCount() == 4);
-	CHECK(RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT STATUS, TEXT FROM SAME', fetch_size := 2)")
-	          ->RowCount() == 4);
 }
 
 //! The JSON model lists every column and names them as Oracle does, so its
@@ -2736,13 +2741,16 @@ void TestOneResultIsOnePersons() {
 	RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT NAME, CODE FROM T', secret := 'sso')");
 	CHECK(!script.subjects.empty());
 	for (const auto &subject : script.subjects) {
-		CHECK(subject == "ann");
-	}
-	ResetCache();
+		CHECK(subject == "bearer:ann");
+	}	ResetCache();
 	Script dictionary;
 	auto catalog = InstallCatalog(dictionary);
 	RunQuery(connection, "SELECT count(*) FROM oracle_fusion_tables(secret := 'sso')");
-	CHECK(!dictionary.subjects.empty() && dictionary.subjects.back() == "ann");
+	CHECK(!dictionary.subjects.empty() && dictionary.subjects.back() == "bearer:ann");
+	// A token that does not say whose it is pins the result to itself.
+	tokens.Store("sso.example.com", "opaque-c", "", 3600);
+	RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT NAME, CODE FROM T', secret := 'sso')");
+	CHECK(dictionary.subjects.back() == ofquack::TokenPrincipal("opaque-c"));
 	tokens.Clear();
 }
 
@@ -2760,8 +2768,18 @@ void TestRequestIsSentAsWhoAttached() {
 	             "x." + base64_encode(reinterpret_cast<const unsigned char *>(payload.c_str()), payload.size()) + ".y", "",
 	             3600);
 	RequestContext context;
-	context.subject = "ann";
+	context.principal = "bearer:ann";
 	std::string error;
+	try {
+		ofquack::CreateSoapTransport(config)->Execute("SELECT 1 FROM DUAL", context);
+	} catch (const ofquack::AuthenticationError &refused) {
+		error = refused.what();
+	}
+	CHECK(error.find("Another user") != std::string::npos);
+	// Nor with tokens that do not say whose they are.
+	tokens.Store(ofquack::HostOf(config.endpoint), "opaque-b", "", 3600);
+	context.principal = ofquack::TokenPrincipal("opaque-a");
+	error.clear();
 	try {
 		ofquack::CreateSoapTransport(config)->Execute("SELECT 1 FROM DUAL", context);
 	} catch (const ofquack::AuthenticationError &refused) {
@@ -2813,6 +2831,23 @@ void TestConfiguredTokenIsWhatIsSent() {
 #endif
 }
 
+//! CREATE SECRET keeps SCOPE for itself, as the URL prefix the secret applies
+//! to; the OAuth scope needs a name of its own to reach the client.
+void TestOAuthSecretReachesTheClient() {
+	Script script;
+	script.response = MakeSoapResponse(MakeReportXML(TWO_ROWS));
+	auto installed = InstallFake(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	RunQuery(connection, "CREATE SECRET oa (TYPE oracle_fusion, PROVIDER oauth, ENDPOINT 'https://oa.example.com', "
+	                     "REPORT_PATH '/r.xdo', TOKEN_ENDPOINT 'https://idcs.example.com/oauth2/v1/token', "
+	                     "CLIENT_ID 'app', CLIENT_SECRET 's', OAUTH_SCOPE 'urn:x', CLIENT_AUTH 'basic')");
+	RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT NAME, CODE FROM T', fetch_size := 0)");
+	const auto &config = script.configs.back();
+	CHECK(config.auth == ofquack::AuthMode::OAUTH && config.oauth.scope == "urn:x" &&
+	      config.oauth.client_auth == "basic" && config.oauth.client_id == "app");
+}
+
 //! An OAuth client gets its token from the endpoint, keeps it for the next
 //! request, and asks once for a new one when Fusion rejects it.
 void TestOAuthTokenIsRequestedKeptAndRenewed() {
@@ -2827,6 +2862,7 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 	std::mutex lock;
 	std::vector<std::string> paths;
 	std::string token_form;
+	std::string token_request;
 	int issued = 0;
 	std::string accepted;
 	bool client_refused = false;
@@ -2865,6 +2901,7 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 			std::string body;
 			if (path == "/token") {
 				token_form = request.substr(request.find("\r\n\r\n") + 4);
+				token_request = request;
 				if (client_refused) {
 					status = "401 Unauthorized";
 					body = "{\"error\":\"invalid_client\",\"error_description\":\"Client authentication failed\"}";
@@ -2933,6 +2970,20 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 		error = rejected.what();
 	}
 	CHECK(!error.empty() && requests("/token") == 4);
+	// The id and secret in a Basic header instead of the form.
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		accepted.clear();
+	}
+	auto basic = config;
+	basic.oauth.client_auth = "basic";
+	basic.oauth.client_secret = "b&s";
+	ofquack::CreateSoapTransport(basic)->Execute("SELECT 1 FROM DUAL", RequestContext::None());
+	const std::string pair = "app:b%26s";
+	CHECK(token_request.find("Authorization: Basic " +
+	                         base64_encode(reinterpret_cast<const unsigned char *>(pair.c_str()), pair.size()) +
+	                         "\r\n") != std::string::npos);
+	CHECK(token_form == "grant_type=client_credentials&scope=urn%3Aa%20b" && requests("/token") == 5);
 	// A client the endpoint refuses is not asked again.
 	{
 		std::lock_guard<std::mutex> guard(lock);
@@ -2945,7 +2996,17 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 	} catch (const ofquack::AuthenticationError &refused) {
 		error = refused.what();
 	}
-	CHECK(error.find("invalid_client: Client authentication failed") != std::string::npos && requests("/token") == 5);
+	CHECK(error.find("invalid_client: Client authentication failed") != std::string::npos && requests("/token") == 6);
+	// The secret never goes out unencrypted, other than to this machine.
+	auto plain = config;
+	plain.oauth.token_endpoint = "http://idcs.example.com/token";
+	error.clear();
+	try {
+		ofquack::CreateSoapTransport(plain)->Execute("SELECT 1 FROM DUAL", RequestContext::None());
+	} catch (const ofquack::AuthenticationError &refused) {
+		error = refused.what();
+	}
+	CHECK(error.find("is not https") != std::string::npos && requests("/token") == 6);
 	// Its metadata is the client's own.
 	CHECK(duckdb::CachePrincipal(config).rfind("oauth:app urn:a b@", 0) == 0);
 	{
@@ -2979,7 +3040,7 @@ void TestAttachBelongsToWhoAttachedIt() {
 	CreateBrowserSecret(connection, "sso");
 	RunQuery(connection, "ATTACH 'sso' AS fus (TYPE oracle_fusion)");
 	RunQuery(connection, "SELECT NAME FROM fus.main.GL_JE_HEADERS");
-	CHECK(!script.subjects.empty() && script.subjects.back() == "ann");
+	CHECK(!script.subjects.empty() && script.subjects.back() == "bearer:ann");
 	const auto listed = "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'fus'";
 	CHECK(RunQuery(connection, listed)->GetValue(0, 0).GetValue<int64_t>() > 0);
 	// A renewed token is still the same person.
@@ -4060,6 +4121,7 @@ const TestCase TESTS[] = {
     {"declared columns do not narrow the order", TestDeclaredColumnsDoNotNarrowTheOrder},
     {"configured token is what is sent", TestConfiguredTokenIsWhatIsSent},
     {"oauth token is requested, kept and renewed", TestOAuthTokenIsRequestedKeptAndRenewed},
+    {"oauth secret reaches the client", TestOAuthSecretReachesTheClient},
     {"absent column does not shift the order", TestAbsentColumnDoesNotShiftTheOrder},
     {"request is sent as who attached", TestRequestIsSentAsWhoAttached},
     {"tie on the sortable columns is refused", TestTieOnTheSortableColumnsIsRefused},

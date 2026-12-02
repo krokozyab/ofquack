@@ -63,4 +63,8 @@ public:
 //! and is sent as it is: a sign-in in the browser may carry other rights.
 std::string TokenFor(const std::string &host, const std::string &configured);
 
+//! Whose a bearer token is: "bearer:<sub>", or "token:<hash>" for one that does
+//! not say, which is then no one else's. Empty for no token.
+std::string TokenPrincipal(const std::string &token);
+
 } // namespace ofquack

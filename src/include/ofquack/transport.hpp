@@ -22,6 +22,9 @@ struct OAuthClient {
 	std::string client_id;
 	std::string client_secret;
 	std::string scope; //!< space-delimited; may be empty
+	//! How the client authenticates to the endpoint: "post" puts its id and
+	//! secret in the form, "basic" in an HTTP Basic header (RFC 6749 2.3.1).
+	std::string client_auth = "post";
 };
 
 //! Everything needed to reach one Fusion instance's BI Publisher report.
@@ -72,8 +75,9 @@ struct RequestContext {
 	//! Copies share it; null decides again for every request.
 	std::shared_ptr<ScanSession> session = std::make_shared<ScanSession>();
 
-	//! Whose token a bearer request must carry; empty means whoever is signed in.
-	std::string subject;
+	//! Whose token a bearer request must carry, as TokenPrincipal says; empty
+	//! means whoever is signed in.
+	std::string principal;
 
 	//! Shared no-op context, for call sites with nothing to cancel.
 	static const RequestContext &None();

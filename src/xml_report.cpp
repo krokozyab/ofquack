@@ -634,17 +634,13 @@ std::optional<std::string> ColumnSplittingATie(const ParsedReport &before, const
 	if (!tied(after, after.rows.front())) {
 		return std::nullopt;
 	}
+	// Equal rows do not make it safe: a, a, b tied, read as a, a then a again,
+	// looks like equal rows and has lost b. Only a column the order covers
+	// can tell the rows of a tie apart, so any other column is the risk.
 	for (const auto *page : {&before, &after}) {
-		for (const auto &row : page->rows) {
-			if (!tied(*page, row)) {
-				continue;
-			}
-			for (const auto *named : {&before, &after}) {
-				for (const auto &column : named->columns) {
-					if (value(*page, row, column) != value(before, edge, column)) {
-						return column;
-					}
-				}
+		for (const auto &column : page->columns) {
+			if (std::find(order.begin(), order.end(), column) == order.end()) {
+				return column;
 			}
 		}
 	}

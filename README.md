@@ -163,7 +163,7 @@ however your organisation requires, and the token is kept in memory for the
 session. See [SSO](docs/SSO.md).
 
 **A job with nobody to sign in** — `PROVIDER oauth` with `TOKEN_ENDPOINT`,
-`CLIENT_ID`, `CLIENT_SECRET` and `SCOPE` of an application in your identity
+`CLIENT_ID`, `CLIENT_SECRET` and `OAUTH_SCOPE` of an application in your identity
 domain gets its own tokens with the client credentials grant and renews them.
 See [the reference](docs/REFERENCE.md#provider-oauth--an-application-for-jobs-with-no-person).
 

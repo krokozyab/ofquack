@@ -16,7 +16,9 @@ const char *const SECRET_KEYS[] = {
 };
 
 //! What an OAuth secret adds.
-const char *const OAUTH_KEYS[] = {"token_endpoint", "client_id", "client_secret", "scope"};
+//! Not SCOPE: CREATE SECRET takes that as the secret's own scope, the URL prefix
+//! it applies to, and never hands it to the provider.
+const char *const OAUTH_KEYS[] = {"token_endpoint", "client_id", "client_secret", "oauth_scope", "client_auth"};
 
 unique_ptr<BaseSecret> CreateFusionSecretFromConfig(ClientContext &, CreateSecretInput &input) {
 	auto secret = make_uniq<KeyValueSecret>(input.scope, input.type, input.provider, input.name);

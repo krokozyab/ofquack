@@ -642,9 +642,9 @@ void FusionCatalogScan(ClientContext &context, TableFunctionInput &data, DataChu
 			                  static_cast<uint64_t>(state.rows_emitted), bind_data.object_name);
 		}
 		if (const auto column = ofquack::ColumnSplittingATie(state.page, fetched, state.order_columns)) {
-			throw IOException("Rows of %s at a page boundary are equal in every column the order can use and differ "
-			                  "in %s, so their order is not fixed and the pages could repeat one and lose another.\n"
-			                  "Read it in one request with fetch_size := 0",
+			throw IOException("Rows of %s at a page boundary tie on every column the order can use, and %s is not "
+			                  "one of them, so their order is not fixed and the pages could repeat one and lose "
+			                  "another.\nRead it in one request with fetch_size := 0",
 			                  bind_data.object_name, *column);
 		}
 		state.page = std::move(fetched);

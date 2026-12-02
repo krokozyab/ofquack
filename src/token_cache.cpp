@@ -120,4 +120,12 @@ std::string TokenFor(const std::string &host, const std::string &configured) {
 	return configured.empty() ? TokenCache::Get().Lookup(host).access_token : configured;
 }
 
+std::string TokenPrincipal(const std::string &token) {
+	if (token.empty()) {
+		return {};
+	}
+	const auto subject = ParseJwtClaims(token).subject;
+	return subject.empty() ? "token:" + std::to_string(std::hash<std::string>()(token)) : "bearer:" + subject;
+}
+
 } // namespace ofquack

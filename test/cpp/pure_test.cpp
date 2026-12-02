@@ -1674,12 +1674,12 @@ void TestColumnSplittingATie() {
 	CHECK(!ColumnSplittingATie(a, page({{{"S", "y"}, {"T", "c"}}}), {"S"}));
 	CHECK(!ColumnSplittingATie(a, page({{{"S", "x"}, {"T", "c"}}}), {"S", "T"}));
 	CHECK(!ColumnSplittingATie(a, page({{{"S", "x"}, {"T", "c"}}}), {}));
-	// Equal rows are interchangeable; one more tied row that is not, is not.
-	const auto same = page({{{"S", "x"}, {"T", "b"}}, {{"S", "x"}, {"T", "b"}}});
-	CHECK(!ColumnSplittingATie(same, page({{{"S", "x"}, {"T", "b"}}}), {"S"}));
-	CHECK(ColumnSplittingATie(a, page({{{"S", "x"}, {"T", "b"}}}), {"S"}) == std::optional<std::string>("T"));
-	// Absent and empty are both NULL in the old model.
-	CHECK(!ColumnSplittingATie(page({{{"S", "x"}}}), page({{{"S", "x"}, {"T", ""}}}), {"S"}));
+	// Equal rows are no proof: a, a, b tied may be read as a, a and a again.
+	const auto same = page({{{"S", "x"}, {"T", "a"}}, {{"S", "x"}, {"T", "a"}}});
+	CHECK(ColumnSplittingATie(same, page({{{"S", "x"}, {"T", "a"}}}), {"S"}) == std::optional<std::string>("T"));
+	// Absent and empty are both NULL in the old model, so these tie.
+	CHECK(ColumnSplittingATie(page({{{"S", "x"}}}), page({{{"S", "y"}, {"T", ""}}}), {"T"}) ==
+	      std::optional<std::string>("S"));
 }
 
 //! The client credentials request, every value form-encoded.
@@ -1691,6 +1691,10 @@ void TestOAuthTokenForm() {
 	client.scope = "urn:opc:resource:a b";
 	CHECK(ofquack::OAuthTokenForm(client) == "grant_type=client_credentials&client_id=app&client_secret=s%26x%3D1"
 	                                         "&scope=urn%3Aopc%3Aresource%3Aa%20b");
+	// In a header instead, each part form-encoded first (RFC 6749 2.3.1).
+	client.client_auth = "basic";
+	CHECK(ofquack::OAuthTokenForm(client) == "grant_type=client_credentials&scope=urn%3Aopc%3Aresource%3Aa%20b");
+	CHECK(ofquack::OAuthBasicHeader(client) == "Authorization: Basic YXBwOnMlMjZ4JTNEMQ==");
 }
 
 void TestJsonReportRefusesDuplicateNames() {

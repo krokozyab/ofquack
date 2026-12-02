@@ -330,10 +330,10 @@ private:
 	//! For bearer auth the live token is read fresh each time rather than being
 	//! captured once: a long scan can outlive the token it started with, and
 	//! the cache may have been refreshed by another query in the meantime.
-	std::string AuthorizationHeader() {
+	std::string AuthorizationHeader(const RequestContext &context = RequestContext::None()) {
 		if (config.auth == AuthMode::OAUTH) {
 			return "Authorization: Bearer " + OAuthAccessToken(config.oauth, *client, config.connect_timeout_seconds,
-			                                                   config.read_timeout_seconds);
+			                                                   config.read_timeout_seconds, context.is_cancelled);
 		}
 		if (config.auth == AuthMode::BEARER) {
 			const auto token = TokenFor(host, config.token);
@@ -357,10 +357,9 @@ private:
 		// the check while the breaker was closed would otherwise run one after
 		// another into an instance that failed on the first of them.
 		// Read after the wait for the slot, during which someone else may have signed in.
-		const auto authorization = AuthorizationHeader();
-		if (!context.subject.empty() && config.auth == AuthMode::BEARER &&
-		    ParseJwtClaims(authorization.substr(std::string("Authorization: Bearer ").size())).subject !=
-		        context.subject) {
+		const auto authorization = AuthorizationHeader(context);
+		if (!context.principal.empty() && config.auth == AuthMode::BEARER &&
+		    TokenPrincipal(authorization.substr(std::string("Authorization: Bearer ").size())) != context.principal) {
 			throw AuthenticationError("Another user has signed in to Oracle Fusion since this catalog was attached. "
 			                          "DETACH it and ATTACH it again");
 		}

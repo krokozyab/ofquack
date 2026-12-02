@@ -196,13 +196,7 @@ std::string CachePrincipal(const ofquack::FusionConfig &config) {
 		return "oauth:" + config.oauth.client_id + " " + config.oauth.scope + "@" + config.oauth.token_endpoint;
 	}
 	const auto token = ofquack::TokenFor(ofquack::HostOf(config.endpoint), config.token);
-	const auto subject = ofquack::ParseJwtClaims(token).subject;
-	if (subject.empty()) {
-		// A token that does not say whose it is still belongs to someone, and
-		// is not shared with whoever holds another such token.
-		return token.empty() ? std::string() : "token:" + std::to_string(std::hash<std::string>()(token));
-	}
-	return "bearer:" + subject;
+	return ofquack::TokenPrincipal(token);
 }
 
 namespace {
@@ -243,8 +237,9 @@ void RequireBinarySort(const std::string &key, const std::function<ofquack::Pars
 }
 
 void PinTo(ofquack::RequestContext &request, const std::string &principal) {
-	if (principal.rfind("bearer:", 0) == 0) {
-		request.subject = principal.substr(7);
+	// Only a token can change hands; a password or an OAuth client cannot.
+	if (principal.rfind("bearer:", 0) == 0 || principal.rfind("token:", 0) == 0) {
+		request.principal = principal;
 	}
 }
 

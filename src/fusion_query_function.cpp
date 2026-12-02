@@ -263,9 +263,10 @@ std::vector<string> SortableColumns(const FusionQueryBindData &bind_data, Client
 //! equal in every column. See ColumnSplittingATie.
 void RefuseTieAtBoundary(const FusionQueryGlobalState &state, const ofquack::ParsedReport &next) {
 	if (const auto column = ofquack::ColumnSplittingATie(state.page, next, state.order_columns)) {
-		throw IOException("Rows at a page boundary are equal in every column the order can use and differ in %s, "
-		                  "so their order is not fixed and the pages could repeat one and lose another.\nGive the "
-		                  "statement an ORDER BY over a unique key, or fetch it in one request with fetch_size := 0.",
+		throw IOException("Rows at a page boundary tie on every column the order can use, and %s is not one of "
+		                  "them, so their order is not fixed and the pages could repeat one and lose another.\nGive "
+		                  "the statement an ORDER BY over a unique key, or fetch it in one request with "
+		                  "fetch_size := 0.",
 		                  *column);
 	}
 }
@@ -483,6 +484,12 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 		// rather than sample it -- including the first, which was fetched
 		// before the ordering was known. Nothing has been emitted yet, so
 		// replacing it is free apart from the request.
+		if (ofquack::FindKeyword(bind_data.sql, "COLLATE") != string::npos) {
+			// A collation of its own can tie rows that differ byte by byte.
+			throw IOException("The statement sets a collation with COLLATE, under which rows that differ can sort "
+			                  "as equal, so pages cut from an order the scan chose could repeat or lose rows.\nGive "
+			                  "it an ORDER BY over a unique key, or fetch it in one request with fetch_size := 0.");
+		}
 		RequireBinarySort(bind_data.config.endpoint + "\n" + bind_data.principal, [&](const string &sql) {
 			return ParseResponseOrThrow(ExecuteOrThrow(bind_data, sql, context), sql);
 		});

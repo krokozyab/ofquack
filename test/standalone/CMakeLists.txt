@@ -37,6 +37,7 @@ add_executable(fusion_scanner_pure_test
         ${OFQUACK_ROOT}/src/host_throttle.cpp
         ${OFQUACK_ROOT}/src/jwt.cpp
         ${OFQUACK_ROOT}/src/token_cache.cpp
+        ${OFQUACK_ROOT}/src/oauth.cpp
         ${OFQUACK_ROOT}/src/json_util.cpp
         ${OFQUACK_ROOT}/src/websocket.cpp
         ${OFQUACK_ROOT}/src/browser_auth.cpp

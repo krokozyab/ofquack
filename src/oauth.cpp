@@ -1,6 +1,8 @@
 #include "ofquack/oauth.hpp"
 
+#include "base64.h"
 #include "ofquack/errors.hpp"
+#include "ofquack/host_throttle.hpp"
 #include "ofquack/json_util.hpp"
 #include "ofquack/token_cache.hpp"
 
@@ -44,10 +46,17 @@ std::string Described(const std::string &body) {
 
 } // namespace
 
+static bool ByHeader(const OAuthClient &client) {
+	return client.client_auth == "basic";
+}
+
 std::string OAuthTokenForm(const OAuthClient &client) {
-	auto form = "grant_type=client_credentials&client_id=" + FormEncoded(client.client_id);
-	if (!client.client_secret.empty()) {
-		form += "&client_secret=" + FormEncoded(client.client_secret);
+	std::string form = "grant_type=client_credentials";
+	if (!ByHeader(client)) {
+		form += "&client_id=" + FormEncoded(client.client_id);
+		if (!client.client_secret.empty()) {
+			form += "&client_secret=" + FormEncoded(client.client_secret);
+		}
 	}
 	if (!client.scope.empty()) {
 		form += "&scope=" + FormEncoded(client.scope);
@@ -55,18 +64,34 @@ std::string OAuthTokenForm(const OAuthClient &client) {
 	return form;
 }
 
+std::string OAuthBasicHeader(const OAuthClient &client) {
+	// RFC 6749 2.3.1: each part form-encoded before they are joined.
+	const auto pair = FormEncoded(client.client_id) + ":" + FormEncoded(client.client_secret);
+	return "Authorization: Basic " + base64_encode(reinterpret_cast<const unsigned char *>(pair.c_str()), pair.size());
+}
+
 std::string OAuthAccessToken(const OAuthClient &client, HttpClient &http, uint64_t connect_timeout_seconds,
-                             uint64_t read_timeout_seconds) {
+                             uint64_t read_timeout_seconds, const std::function<bool()> &is_cancelled) {
 	auto &cache = TokenCache::Get();
 	const auto key = CacheKey(client);
 	const auto held = cache.Lookup(key);
 	if (held.Valid()) {
 		return held.access_token;
 	}
+	const auto host = HostOf(client.token_endpoint);
+	const auto bare = host.substr(0, host.find(':'));
+	if (client.token_endpoint.rfind("https://", 0) != 0 && bare != "127.0.0.1" && bare != "localhost") {
+		throw AuthenticationError("TOKEN_ENDPOINT " + client.token_endpoint +
+		                          " is not https, and the request would carry the client secret in the clear");
+	}
 	HttpRequest request;
 	request.url = client.token_endpoint;
+	request.is_cancelled = is_cancelled;
 	request.body = OAuthTokenForm(client);
 	request.headers = {"Content-Type: application/x-www-form-urlencoded", "Accept: application/json"};
+	if (ByHeader(client)) {
+		request.headers.push_back(OAuthBasicHeader(client));
+	}
 	request.connect_timeout_seconds = connect_timeout_seconds;
 	request.read_timeout_seconds = read_timeout_seconds;
 	const auto response = http.Post(request);

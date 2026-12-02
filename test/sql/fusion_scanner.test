@@ -49,7 +49,7 @@ true
 statement ok
 CREATE SECRET oa (TYPE oracle_fusion, PROVIDER oauth, ENDPOINT 'https://oa.example.com/x?WSDL',
                   REPORT_PATH '/r.xdo', TOKEN_ENDPOINT 'https://idcs.example.com/oauth2/v1/token',
-                  CLIENT_ID 'app', CLIENT_SECRET 'oauth-hunter2', SCOPE 'urn:x');
+                  CLIENT_ID 'app', CLIENT_SECRET 'oauth-hunter2', OAUTH_SCOPE 'urn:x');
 
 query I
 SELECT secret_string LIKE '%oauth-hunter2%' FROM duckdb_secrets() WHERE name = 'oa';
