@@ -103,9 +103,10 @@ rows of the union would report every complete listing as short.
 database, because it has to work for an in-memory session, must not appear in
 your catalog, and is shared between connections.
 
-Rows are keyed by endpoint + report path + authenticated principal, so a
-development and a production instance — or two users with different metadata
-visibility — never share metadata.
+Rows are keyed by endpoint + report path + authenticated principal (the user,
+or an OAuth client with its scope and token endpoint), so a development and a
+production instance — or two users with different metadata visibility — never
+share metadata.
 
 Nothing expires by age. Only Oracle changes a Fusion dictionary, on its
 unannounced quarterly update, so an age limit mostly discarded work that was

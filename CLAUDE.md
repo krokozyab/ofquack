@@ -73,7 +73,8 @@ The request pipeline:
 
 1. `BuildEnvelope` — SOAP `runReport` envelope, user SQL as CDATA in the `p_sql` parameter,
    `sizeOfDataChunkDownload=-1` (BI Publisher's own chunking is unused; paging rewrites the SQL).
-2. `SoapTransport::Execute` — libcurl POST with Basic auth (base64 from vendored `src/base64.cpp`).
+2. `SoapTransport::Execute` — libcurl POST with Basic auth (base64 from vendored `src/base64.cpp`),
+   or a bearer token from SSO, the secret's `TOKEN` or an OAuth client.
 3. `ExtractReportXML` — tinyxml2 walk to find `<reportBytes>` by *local* name (prefixes are
    stripped everywhere, since Fusion's prefixes vary), then base64-decode.
 4. `ParseRows` — the decoded payload contains `<RESULT>` elements whose *text content* is another
@@ -413,6 +414,32 @@ minimal. Do not reuse it for anything else.
 `/json/list` answers, the handshake completes, the collection script runs and reports `waiting`,
 the timeout fires with a usable message, and the process is cleaned up. **Not** verified:
 collecting a real token, which needs a real Fusion instance.
+
+## OAuth
+
+```sql
+CREATE SECRET fusion (TYPE oracle_fusion, PROVIDER oauth, ENDPOINT …, REPORT_PATH …,
+                      TOKEN_ENDPOINT …, CLIENT_ID …, CLIENT_SECRET …, SCOPE …);
+```
+
+For jobs with no person to sign in: `AuthMode::OAUTH`, the client credentials grant, ported from
+the JDBC driver's minimum (`OAuthProvider.kt`, `auth/OAuthTokens.kt`). `src/oauth.cpp` is
+layer 2: it knows libcurl and `TokenCache`, nothing of DuckDB.
+
+- The token is held in `TokenCache` under a key of its own (endpoint, client, scope and a hash
+  of the secret), never on disk. A client with another secret must not get a token this one
+  obtained.
+- `SoapTransport::Execute` asks for a new token **once** when Fusion rejects one
+  (`TokenExpiredError`) and repeats the request; a token can be revoked before it expires.
+- A 4xx from the token endpoint is an `AuthenticationError`, never retried; 429 and 5xx are
+  `RetryableError`, retried by the same loop as the SOAP call.
+- `CachePrincipal` is `oauth:<client> <scope>@<endpoint>`: the client is the identity whose
+  dictionary is cached.
+- `CLIENT_SECRET` is in the secret's `redact_keys`.
+
+**Not verified live**: no OAuth application exists on dev1, so the scope Fusion needs and whether
+BI Publisher accepts a client credentials token are unknown. Deferred from the JDBC driver:
+provider classes, client auth by Basic header, extra form parameters.
 
 ## Still outstanding
 

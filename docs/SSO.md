@@ -36,6 +36,9 @@ There is no client secret, no registered OAuth application and no password
 anywhere in this process. The anti-CSRF step is what stops any other site from
 collecting a token the same way.
 
+For a scheduled job with nobody to sign in, use an OAuth application instead:
+`PROVIDER oauth`, described in [the reference](REFERENCE.md#provider-oauth--an-application-for-jobs-with-no-person).
+
 ## What is stored, and where
 
 | Thing | Where | Survives a restart |

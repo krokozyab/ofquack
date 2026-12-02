@@ -112,6 +112,12 @@ run the report. Neither check restricts *which rows* the report returns.
   temporary secret (the default) is not written at all.
 - SSO tokens are kept in memory only. The browser profile at
   `~/.fusion_scanner/chrome-profile` does persist, and holds the session cookie.
+- OAuth tokens (`PROVIDER oauth`) are kept in memory only too, and requested
+  again when they expire. `CLIENT_SECRET` is hidden from `duckdb_secrets()`
+  the way a password is, and a `PERSISTENT` secret writes it to disk in the
+  clear the way it does a password. Whether BI Publisher accepts a client
+  credentials token, and which `SCOPE` it needs, has not been checked on a live
+  instance.
 - JWT signatures are not verified. Fusion authenticates a token when it is
   used; the extension only reads the expiry to know when to ask for another.
 
