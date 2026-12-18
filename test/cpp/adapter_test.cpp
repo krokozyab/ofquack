@@ -1772,9 +1772,20 @@ void TestDeclaredColumns() {
 	CHECK(overridden->types[0] == duckdb::LogicalType::VARCHAR);
 	CHECK(overridden->GetValue(0, 0).ToString() == "42");
 
-	// A name the report did not return would be a column of nothing but NULLs,
-	// which is indistinguishable from a column of NULL data. Refused while there
-	// is a page to check against.
+	// The old report leaves out a column that is NULL in every row it sent, so
+	// a name it did not return may be just that: a column of NULLs.
+	Script sparse;
+	sparse.response = with_rows.response;
+	auto sparse_installed = InstallFake(sparse);
+	auto all_null = RunQuery(connection, "SELECT * FROM oracle_fusion_query('SELECT ID, NOTE FROM T', fetch_size := 0, "
+	                                     "columns := {'ID': 'BIGINT', 'NOTE': 'VARCHAR'})");
+	CHECK(all_null->RowCount() == 1 && all_null->GetValue(1, 0).IsNull());
+
+	// The JSON model lists every column, so there a name it lacks is misspelt.
+	Script json;
+	json.response = MakeSoapResponse("<DATA_DS><DS_COLS><ROW><C>{\"ID\":null}</C></ROW></DS_COLS><DS_ROWS><ROW><J>"
+	                                 "{\"ID\":42}</J></ROW></DS_ROWS></DATA_DS>");
+	auto json_installed = InstallFake(json);
 	auto misspelt = connection.Query("SELECT * FROM oracle_fusion_query('SELECT ID FROM T', fetch_size := 0, "
 	                                 "columns := {'IDD': 'BIGINT'})");
 	CHECK(misspelt->HasError());
@@ -2706,6 +2717,9 @@ void TestLinguisticSortIsRefused() {
 		std::string Execute(const std::string &sql, const RequestContext &) override {
 			if (sql.find("nls_session_parameters") != std::string::npos) {
 				asked++;
+				if (sort.empty()) {
+					return MakeSoapResponse(MakeReportXML("&lt;ROWSET/&gt;"));
+				}
 				return MakeSoapResponse(MakeReportXML(
 				    "&lt;ROWSET&gt;&lt;ROW&gt;&lt;PARAMETER&gt;NLS_SORT&lt;/PARAMETER&gt;&lt;VALUE&gt;" + sort +
 				    "&lt;/VALUE&gt;&lt;/ROW&gt;&lt;ROW&gt;&lt;PARAMETER&gt;NLS_COMP&lt;/PARAMETER&gt;&lt;VALUE&gt;BINARY&lt;/VALUE&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
@@ -2728,10 +2742,14 @@ void TestLinguisticSortIsRefused() {
 	const auto query = "SELECT * FROM oracle_fusion_query('SELECT N FROM T', fetch_size := 2)";
 	auto refused = connection.Query(query);
 	CHECK(refused->HasError() && refused->GetError().find("NLS_SORT=GERMAN") != std::string::npos);
+	// No answer at all (no rows to read) is not taken for BINARY.
+	transport->sort.clear();
+	auto unconfirmed = connection.Query(query);
+	CHECK(unconfirmed->HasError() && unconfirmed->GetError().find("Could not confirm") != std::string::npos);
 	transport->sort = "BINARY";
 	CHECK(RunQuery(connection, query)->RowCount() == 3);
 	CHECK(RunQuery(connection, query)->RowCount() == 3);
-	CHECK(transport->asked == 2);
+	CHECK(transport->asked == 3);
 	duckdb::SkipSortCheckForTesting(true);
 }
 
@@ -2878,6 +2896,8 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 	int issued = 0;
 	std::string accepted;
 	bool client_refused = false;
+	bool bare_401 = false;
+	bool lost_connection_once = false;
 	bool stop = false;
 	std::thread server([&]() {
 		while (true) {
@@ -2923,8 +2943,13 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 			} else if (request.find("Authorization: Bearer " + (accepted.empty() ? "tok" + std::to_string(issued) : accepted) +
 			                        "\r\n") == std::string::npos) {
 				status = "401 Unauthorized";
-				extra = "WWW-Authenticate: Bearer\r\n";
+				extra = bare_401 ? "" : "WWW-Authenticate: Bearer\r\n";
 				body = "no";
+			} else if (request.find("LOST_CONNECTION") != std::string::npos && !lost_connection_once) {
+				lost_connection_once = true;
+				status = "500 Internal Server Error";
+				body = "<env:Envelope><env:Body><env:Fault><env:Reason><env:Text>ORA-03113: end-of-file on "
+				       "communication channel</env:Text></env:Reason></env:Fault></env:Body></env:Envelope>";
 			} else {
 				body = MakeSoapResponse(MakeReportXML(TWO_ROWS));
 			}
@@ -2963,10 +2988,12 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 	other.oauth.client_secret = "other";
 	ofquack::CreateSoapTransport(other)->Execute("SELECT 1 FROM DUAL", RequestContext::None());
 	CHECK(requests("/token") == 2 && requests("/soap") == 3);
-	// Rejected by Fusion: a new token, and the request again.
+	// Rejected by Fusion: a new token, and the request again -- also when the
+	// 401 does not say Bearer, since a token is all that was sent.
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		accepted = "tok3";
+		bare_401 = true;
 	}
 	CHECK(run().find("reportBytes") != std::string::npos);
 	CHECK(requests("/token") == 3 && requests("/soap") == 5);
@@ -2982,6 +3009,19 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 		error = rejected.what();
 	}
 	CHECK(!error.empty() && requests("/token") == 4);
+	// A connection Oracle lost is sent again, not reported as a bad statement.
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		accepted.clear();
+		bare_401 = false;
+	}
+	auto quick = config;
+	quick.retry_base_ms = 1;
+	const auto soap_before = requests("/soap");
+	CHECK(ofquack::CreateSoapTransport(quick)
+	          ->Execute("SELECT 'LOST_CONNECTION' FROM DUAL", RequestContext::None())
+	          .find("reportBytes") != std::string::npos);
+	CHECK(requests("/soap") >= soap_before + 2);
 	// The id and secret in a Basic header instead of the form.
 	{
 		std::lock_guard<std::mutex> guard(lock);
@@ -4329,6 +4369,43 @@ void TestRodsWithoutBossTokenSaysHowToSignIn() {
 	CHECK(script.executed_sql.empty());
 }
 
+
+//! Text compares as DuckDB does only for VARCHAR2: CHAR pads, a NUMBER read as
+//! text converts the literal, a LOB refuses =. Those stay with the scan.
+void TestTextFiltersGoOnlyToVarchar2() {
+	const auto split_for = [](const char *oracle_type) {
+		duckdb::TableFilterSet filters;
+		filters.PushFilter(duckdb::ProjectionIndex(0), duckdb::ExpressionFilter::CreateComparisonFilter(
+		                                                   duckdb::ExpressionType::COMPARE_EQUAL, duckdb::Value("A")));
+		duckdb::vector<duckdb::FusionColumn> columns = {{"FLAG", duckdb::LogicalType::VARCHAR, oracle_type, true}};
+		duckdb::vector<duckdb::column_t> scanned = {0};
+		return duckdb::SplitFusionFilters(filters, columns, scanned);
+	};
+	for (const auto *type : {"CHAR", "NCHAR", "NUMBER", "CLOB"}) {
+		const auto split = split_for(type);
+		CHECK(split.where.empty() && split.local);
+	}
+	const auto sent = split_for("VARCHAR2");
+	CHECK(sent.where == "\"FLAG\" = 'A'" && !sent.local);
+}
+
+
+//! IS NOT DISTINCT FROM matches NULL to NULL; key ranges sent to Oracle would
+//! drop those rows, so the keys stay with DuckDB.
+void TestNullMatchingJoinSendsNoKeys() {
+	ResetCache();
+	Script script;
+	auto installed = InstallCatalog(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	Attach(connection);
+	RunQuery(connection, "SELECT count(*) FROM fus.main.GL_JE_HEADERS h JOIN (SELECT 2 + i * 100 AS k FROM range(300) "
+	                     "t(i) UNION ALL SELECT NULL) v ON h.JE_HEADER_ID IS NOT DISTINCT FROM v.k");
+	CHECK(script.executed_sql.back().find("IN (2, 102") == std::string::npos);
+	CHECK(script.executed_sql.back().find("BETWEEN") == std::string::npos);
+}
+
 struct TestCase {
 	const char *name;
 	void (*run)();
@@ -4462,6 +4539,8 @@ const TestCase TESTS[] = {
     {"rods pages by key", TestRodsPagesByKey},
     {"rods without boss token says how to sign in", TestRodsWithoutBossTokenSaysHowToSignIn},
     {"rods repeated key is an error", TestRodsRepeatedKeyIsAnError},
+    {"text filters go only to varchar2", TestTextFiltersGoOnlyToVarchar2},
+    {"null matching join sends no keys", TestNullMatchingJoinSendsNoKeys},
 };
 
 } // namespace

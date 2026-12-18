@@ -157,6 +157,11 @@ int TypePriority(const std::string &type) {
 
 } // namespace
 
+bool IsNumericTableId(const std::string &table_id) {
+	return !table_id.empty() &&
+	       std::all_of(table_id.begin(), table_id.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)); });
+}
+
 ParsedReport RunMetadataQuery(FusionTransport &transport, const RequestContext &context, const std::string &sql) {
 	return QueryReport(transport, context, sql);
 }
@@ -301,7 +306,8 @@ std::vector<ColumnInfo> FetchColumnsOfTables(FusionTransport &transport, const R
 	std::unordered_map<std::string, std::string> name_by_id;
 	std::vector<std::string> ids;
 	for (const auto &table : tables) {
-		if (!table.table_id.empty()) {
+		// The statement drops any other id; a batch of only those would be IN ().
+		if (IsNumericTableId(table.table_id)) {
 			name_by_id.emplace(table.table_id, table.name);
 			ids.push_back(table.table_id);
 		}

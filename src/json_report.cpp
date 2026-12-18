@@ -331,7 +331,11 @@ bool IsJsonReport(const std::string &payload) {
 ParsedReport ParseJsonReport(const std::string &payload) {
 	ParsedReport report;
 	report.empty_is_text = true;
-	Cursor cursor(payload, AfterRootTag(payload));
+	const auto start = AfterRootTag(payload);
+	if (start == std::string::npos) {
+		throw std::runtime_error("Malformed JSON report: no DATA_DS element");
+	}
+	Cursor cursor(payload, start);
 	try {
 		if (EnterDataSet(cursor, "DS_COLS")) {
 			while (EnterRow(cursor, "DS_COLS")) {
@@ -414,6 +418,10 @@ std::vector<std::optional<std::string>> ReadJsonArray(const std::string &text) {
 			cursor.SkipSpace();
 			const char c = cursor.Next();
 			if (c == ']') {
+				cursor.SkipSpace();
+				if (!cursor.StartsWithEnd()) {
+					cursor.Fail("the end of the array");
+				}
 				return values;
 			}
 			if (c != ',') {

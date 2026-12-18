@@ -27,6 +27,9 @@ struct ColumnInfo {
 	std::string remarks;
 };
 
+//! Whether a TABLE_ID can go into the columns statement, which drops any other.
+bool IsNumericTableId(const std::string &table_id);
+
 //! Runs one dictionary statement and returns its rows, its failures made readable.
 ParsedReport RunMetadataQuery(FusionTransport &transport, const RequestContext &context, const std::string &sql);
 

@@ -2,6 +2,7 @@
 
 #include "ofquack/errors.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -154,6 +155,10 @@ ChildProcess::ChildProcess(const std::string &executable, const std::vector<std:
 	posix_spawn_file_actions_addopen(&files, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
 	posix_spawnattr_t attributes;
 	posix_spawnattr_init(&attributes);
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+	// Only 0, 1 and 2 reach the browser, not DuckDB's database files and sockets.
+	posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+#endif
 #ifdef __APPLE__
 	// Chrome wakes its updater, which updates Chrome.app. Charged to an
 	// unsigned host started by launchd -- a daemon -- that is "modifying apps",
@@ -183,13 +188,17 @@ bool ChildProcess::IsRunning() {
 		return false;
 	}
 	int status = 0;
-	const pid_t result = waitpid(impl->pid, &status, WNOHANG);
-	if (result == impl->pid) {
+	pid_t result;
+	do {
+		result = waitpid(impl->pid, &status, WNOHANG);
+	} while (result < 0 && errno == EINTR);
+	if (result == impl->pid || result < 0) {
+		// Gone, or (ECHILD) reaped elsewhere: either way the pid is no longer
+		// ours, and a later kill could reach whoever was given it next.
 		impl->reaped = true;
 		return false;
 	}
-	// A negative result means the child is gone and already reaped.
-	return result == 0;
+	return true;
 }
 
 void ChildProcess::Terminate() {
@@ -206,7 +215,8 @@ void ChildProcess::Terminate() {
 	}
 	kill(impl->pid, SIGKILL);
 	int status = 0;
-	waitpid(impl->pid, &status, 0);
+	while (waitpid(impl->pid, &status, 0) < 0 && errno == EINTR) {
+	}
 	impl->reaped = true;
 }
 

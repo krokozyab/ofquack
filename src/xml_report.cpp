@@ -478,7 +478,13 @@ std::string ExtractReportXML(const std::string &soap_xml) {
 	// string_view overloads under C++17, so a bare const char* is ambiguous.
 	// std::string is the overload that was selected before this target left
 	// C++11, so decoding behaviour is unchanged.
-	return base64_decode(std::string(report_bytes->GetText()));
+	// Whitespace in the element is wrapping, not data; and a length the decoder
+	// cannot take is a damaged response, reported like any other.
+	try {
+		return base64_decode(std::string(report_bytes->GetText()), true);
+	} catch (const std::logic_error &error) {
+		throw std::runtime_error(std::string("The report's reportBytes are not base64: ") + error.what());
+	}
 }
 
 std::optional<std::string> SoapElementText(const std::string &soap_xml, const std::string &local_name) {

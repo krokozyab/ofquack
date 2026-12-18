@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 
 namespace ofquack {
 
@@ -40,8 +41,20 @@ DictionaryColumnType MapOracleType(const std::string &type_name, int64_t precisi
 		return {true, InferredType::VARCHAR, 0};
 	}
 
-	if (type == "NUMBER" || type == "FLOAT" || type == "INTEGER" || type == "BINARY_DOUBLE" ||
-	    type == "BINARY_FLOAT" || type == "N") {
+	if (type == "BINARY_DOUBLE" || type == "BINARY_FLOAT") {
+		// Binary floating point already: a double holds it, and DECIMAL would
+		// lose its range. TEXT still means text.
+		return number_mode == NumberMode::TEXT ? DictionaryColumnType {true, InferredType::VARCHAR, 0, false}
+		                                       : DictionaryColumnType {true, InferredType::DOUBLE, 0, true};
+	}
+	// FLOAT(p) gives p in bits, not digits, and a fraction at any p; a scale
+	// beyond what DECIMAL holds, or a negative one, is no DECIMAL(38, s) either.
+	const bool undeclared = type == "FLOAT" || scale < 0 || scale > 38 || precision > 38;
+	if (type == "NUMBER" || type == "FLOAT" || type == "INTEGER" || type == "N") {
+		if (undeclared) {
+			precision = 0;
+			scale = 0;
+		}
 		if (scale == 0 && precision >= 1 && precision <= 9) {
 			return {true, InferredType::INTEGER, 0};
 		}
@@ -73,6 +86,18 @@ DictionaryColumnType MapOracleType(const std::string &type_name, int64_t precisi
 
 	// Oracle's DATE carries a time of day, so TIMESTAMP is the honest mapping;
 	// DATE would silently truncate it.
+	if (type.find("TIME ZONE") != std::string::npos) {
+		// An offset or a zone a naive TIMESTAMP would drop, and comparisons and
+		// groups that would differ from Oracle's: left to inference.
+		return {};
+	}
+	if (StartsWith(type, "TIMESTAMP(")) {
+		// Finer than a microsecond is finer than DuckDB's TIMESTAMP.
+		const auto digits = std::atoi(type.c_str() + 10);
+		if (digits > 6) {
+			return {};
+		}
+	}
 	if (type == "DATE" || type == "D" || type == "T" || StartsWith(type, "TIMESTAMP")) {
 		return {true, InferredType::TIMESTAMP, 0};
 	}

@@ -97,7 +97,7 @@ std::string OAuthAccessToken(const OAuthClient &client, HttpClient &http, uint64
 	const auto response = http.Post(request);
 	const auto failed = "The OAuth token request to " + client.token_endpoint + " failed (HTTP " +
 	                    std::to_string(response.status_code) + "): " + Described(response.body);
-	if (response.status_code == 429 || response.status_code >= 500) {
+	if (response.status_code == 408 || response.status_code == 429 || response.status_code >= 500) {
 		throw RetryableError(failed);
 	}
 	if (response.status_code < 200 || response.status_code >= 300) {

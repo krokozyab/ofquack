@@ -232,20 +232,30 @@ void RequireBinarySort(const std::string &key, const std::function<ofquack::Pars
 	}
 	const auto answer =
 	    run("SELECT parameter, value FROM nls_session_parameters WHERE parameter IN ('NLS_SORT', 'NLS_COMP')");
+	size_t confirmed = 0;
 	for (const auto &row : answer.rows) {
 		const auto parameter = row.find("PARAMETER");
 		const auto value = row.find("VALUE");
-		if (parameter != row.end() && (value == row.end() || value->second != "BINARY")) {
+		if (parameter != row.end() && value != row.end() && value->second == "BINARY") {
+			confirmed++;
+			continue;
+		}
+		if (parameter != row.end()) {
 			throw IOException("Oracle Fusion compares text here by %s=%s, under which rows that differ can sort as "
 			                  "equal, so pages cut from an order the scan chose could repeat or lose rows.\nGive the "
 			                  "statement an ORDER BY of its own, or fetch it in one request with fetch_size := 0.",
 			                  parameter->second, value == row.end() ? string("NULL") : value->second);
 		}
 	}
-	if (answer.rows.size() == 2) {
-		std::lock_guard<std::mutex> guard(checks.lock);
-		checks.binary.insert(key);
+	// An answer that does not say BINARY for both is no answer: assuming it
+	// would page by an order that may tie rows that differ.
+	if (confirmed != 2) {
+		throw IOException("Could not confirm that Oracle Fusion compares text byte by byte (NLS_SORT and NLS_COMP), "
+		                  "which paging by an order the scan chose needs.\nGive the statement an ORDER BY of its own, "
+		                  "or fetch it in one request with fetch_size := 0.");
 	}
+	std::lock_guard<std::mutex> guard(checks.lock);
+	checks.binary.insert(key);
 }
 
 void PinTo(ofquack::RequestContext &request, const std::string &principal) {

@@ -147,9 +147,11 @@ std::string ColumnsByTableIds(const std::string &schema, const std::vector<std::
 	    << " c.description AS REMARKS,"
 	    << " c.table_id AS TABLE_ID"
 	    << " FROM FND_COLUMNS c"
-	    << " JOIN FND_TABLES t ON c.table_id = t.table_id"
+	    << " JOIN FND_TABLES t ON c.table_id = t.table_id AND c.application_id = t.application_id"
 	    << " WHERE c.table_id IN (" << JoinNumeric(table_ids) << ")"
-	    << " ORDER BY c.table_id, COALESCE(c.column_sequence, c.column_id)";
+	    // Unique to the end: pages cut by OFFSET would repeat or skip a column
+	    // that ties with its neighbour, and the result is cached for good.
+	    << " ORDER BY c.table_id, COALESCE(c.column_sequence, c.column_id), c.application_id, c.column_id";
 	return oss.str();
 }
 
@@ -232,12 +234,15 @@ std::string Indexes(const std::string &schema, const std::string &table_name, bo
 	    << " NULL AS CARDINALITY, NULL AS PAGES, NULL AS FILTER_CONDITION"
 	    << " FROM all_indexes idx"
 	    << " JOIN all_ind_columns ic ON ic.index_owner = idx.owner AND ic.index_name = idx.index_name"
-	    << " WHERE idx.owner = '" << QuoteLiteral(Upper(schema)) << "'"
+	    // The table's owner: an index can belong to another schema.
+	    << " WHERE idx.table_owner = '" << QuoteLiteral(Upper(schema)) << "'"
 	    // Bare column, upper-cased value: Oracle stores dictionary object names in
 	    // upper case, and wrapping the column loses the index on it.
 	    << " AND idx.table_name = '" << QuoteLiteral(Upper(table_name)) << "'";
 	if (unique_only) {
-		oss << " AND idx.uniqueness = 'UNIQUE'";
+		// Plain usable indexes only: a function-based or descending one lists a
+		// hidden SYS_NC column no statement can name.
+		oss << " AND idx.uniqueness = 'UNIQUE' AND idx.index_type = 'NORMAL' AND idx.status = 'VALID'";
 	}
 	oss << " ORDER BY idx.index_name, ic.column_position";
 	return oss.str();

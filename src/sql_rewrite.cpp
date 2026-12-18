@@ -2,6 +2,7 @@
 
 #include "ofquack/sql_text.hpp"
 
+#include <cctype>
 #include <cstdint>
 #include <vector>
 
@@ -32,7 +33,7 @@ namespace {
 //! report's bind variable, where it would land in the middle of the rewrite.
 std::string Trimmed(const std::string &sql) {
 	auto statement = sql;
-	while (!statement.empty() && (statement.back() == ';' || statement.back() == ' ')) {
+	while (!statement.empty() && (statement.back() == ';' || std::isspace(static_cast<unsigned char>(statement.back())))) {
 		statement.pop_back();
 	}
 	return statement;
@@ -65,6 +66,12 @@ bool HasOrderBy(const std::string &normalized_sql) {
 		if (by != std::string::npos && text.find_first_not_of(" \t\r\n", after) == by) {
 			return true;
 		}
+		// ORDER SIBLINGS BY orders a hierarchical query as the caller wants.
+		const auto siblings = FindKeyword(text, "SIBLINGS", after);
+		if (siblings != std::string::npos && text.find_first_not_of(" \t\r\n", after) == siblings && by != std::string::npos &&
+		    text.find_first_not_of(" \t\r\n", siblings + 8) == by) {
+			return true;
+		}
 		at = after;
 	}
 }
@@ -95,7 +102,7 @@ std::string OrderedBy(const std::string &sql, const std::vector<std::string> &te
 
 } // namespace
 
-std::string QuotedXmlgenColumn(const std::string &reported) {
+std::string DecodeXmlgenName(const std::string &reported) {
 	std::string name;
 	for (size_t i = 0; i < reported.size(); i++) {
 		if (reported.compare(i, 2, "_x") == 0 && i + 7 <= reported.size() && reported[i + 6] == '_' &&
@@ -113,10 +120,19 @@ std::string QuotedXmlgenColumn(const std::string &reported) {
 			}
 			i += 6;
 		} else {
-			name += reported[i] == '"' ? std::string("\"\"") : std::string(1, reported[i]);
+			name += reported[i];
 		}
 	}
-	return "\"" + name + "\"";
+	return name;
+}
+
+std::string QuotedXmlgenColumn(const std::string &reported) {
+	std::string quoted = "\"";
+	// A decoded _x0022_ is a quote like any other and is doubled too.
+	for (const char c : DecodeXmlgenName(reported)) {
+		quoted += c == '"' ? std::string("\"\"") : std::string(1, c);
+	}
+	return quoted + "\"";
 }
 
 std::string WrapWithOrderBy(const std::string &normalized_sql, const std::vector<std::string> &terms) {

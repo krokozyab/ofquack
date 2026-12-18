@@ -213,7 +213,7 @@ LogicalType DictionaryLogicalType(const ofquack::ColumnInfo &column, ofquack::Nu
 
 unique_ptr<FunctionData> ColumnsBind(ClientContext &context, TableFunctionBindInput &input,
                                      vector<LogicalType> &return_types, vector<Identifier> &names) {
-	const auto table_name = input.inputs[0].GetValue<string>();
+	const auto table_name = input.inputs[0].IsNull() ? string() : input.inputs[0].GetValue<string>();
 	if (table_name.empty()) {
 		throw BinderException("oracle_fusion_columns requires a table name");
 	}
@@ -474,6 +474,14 @@ unique_ptr<FunctionData> CacheWarmBind(ClientContext &context, TableFunctionBind
 				}
 				if (view_updates.size() >= ofquack::metadata::COLUMN_BATCH_SIZE && !flush_views()) {
 					throw IOException("Oracle Fusion returned view metadata, but the metadata cache could not store it");
+				}
+				continue;
+			}
+			if (!ofquack::IsNumericTableId(table.table_id)) {
+				// Not asked about, so not known to have no columns: no marker.
+				failed++;
+				if (first_error.empty()) {
+					first_error = table.name + ": its TABLE_ID '" + table.table_id + "' is not a number";
 				}
 				continue;
 			}

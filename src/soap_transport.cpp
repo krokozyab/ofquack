@@ -71,12 +71,15 @@ void SleepRespectingCancellation(uint64_t delay_ms, const RequestContext &contex
 //! repeating it can lock the account, while an expired bearer token is worth
 //! one more attempt after a refresh. Fusion also reports a JWT that lacks the
 //! SOAP privilege as a 500 with a specific message rather than as a 401.
-[[noreturn]] void ThrowForStatus(const HttpResponse &response, const std::string &url) {
+[[noreturn]] void ThrowForStatus(const HttpResponse &response, const std::string &url, AuthMode auth) {
 	const auto described = DescribeFailure(response.body);
 	const auto suffix = described.empty() ? std::string() : ": " + described;
 
 	if (response.status_code == 401 || response.status_code == 403) {
-		if (StartsWithIgnoringCase(response.www_authenticate, "Bearer")) {
+		// A token was sent, so a 401 is about the token whatever the header
+		// says; an OAuth client gets a new one only on this error.
+		if (StartsWithIgnoringCase(response.www_authenticate, "Bearer") ||
+		    (response.status_code == 401 && auth != AuthMode::BASIC)) {
 			throw TokenExpiredError("Oracle Fusion rejected the bearer token" + suffix);
 		}
 		throw CredentialsRejectedError("Oracle Fusion rejected the credentials (HTTP " +
@@ -87,7 +90,15 @@ void SleepRespectingCancellation(uint64_t delay_ms, const RequestContext &contex
 	    response.body.find("Access denied. Check \"Access SOAP\" privilege") != std::string::npos) {
 		throw TokenExpiredError("The Oracle Fusion token lacks the Access SOAP privilege" + suffix);
 	}
-	if (!ExtractOracleErrors(response.body).empty()) {
+	const auto oracle_errors = ExtractOracleErrors(response.body);
+	for (const auto *transient : {"ORA-03113", "ORA-03114", "ORA-12170", "ORA-12514", "ORA-12541", "ORA-01555"}) {
+		// The connection or the snapshot gave way, not the statement: a read
+		// sent again can succeed.
+		if (response.body.find(transient) != std::string::npos) {
+			throw RetryableError("Oracle Fusion failed the request" + suffix);
+		}
+	}
+	if (!oracle_errors.empty()) {
 		throw QueryRejectedError("Oracle Fusion rejected the request" + suffix);
 	}
 	for (const auto *phrase : {"Report definition not found", "is not pointing to a report"}) {
@@ -191,11 +202,24 @@ public:
 	}
 
 	void ResetSession() override {
+		std::lock_guard<std::mutex> guard(client_lock);
 		HostThrottle::Slot slot(*throttle);
 		client = std::make_unique<HttpClient>();
 	}
 
 	std::string Execute(const std::string &sql, const RequestContext &context) override {
+		if (config.auth == AuthMode::BEARER) {
+			try {
+				return ExecuteOnce(sql, context);
+			} catch (const TokenExpiredError &) {
+				// A revoked token would otherwise stay cached, and a sign-in without
+				// force := true would hand the same dead one back.
+				if (config.token.empty()) {
+					TokenCache::Get().Forget(host);
+				}
+				throw;
+			}
+		}
 		if (config.auth != AuthMode::OAUTH) {
 			return ExecuteOnce(sql, context);
 		}
@@ -224,9 +248,31 @@ public:
 		request.is_cancelled = context.is_cancelled;
 		request.headers = {"Content-Type: application/json", "Accept: application/json", "User-Agent: ofquack",
 		                   "Authorization: Bearer " + token.access_token};
-		// Its own client: BI Publisher's session cookie is no business of BOSS's.
-		HttpClient rods_client;
-		const auto response = rods_client.Post(request);
+		const RetryPolicy policy {config.max_attempts, config.retry_base_ms, config.retry_max_ms, 2.0, 0.2};
+		return ExecuteWithRetry(
+		    policy,
+		    [&]() {
+			    ThrowIfCancelled(context);
+			    HttpResponse response;
+			    {
+				    // Its own handle, kept between pages: BI Publisher's session
+				    // cookie is no business of BOSS's.
+				    std::lock_guard<std::mutex> guard(rods_client_lock);
+				    response = rods_client->Post(request);
+			    }
+			    return RodsAnswer(response);
+		    },
+		    [&](uint64_t delay_ms) { SleepRespectingCancellation(delay_ms, context); },
+		    [this]() {
+			    std::uniform_real_distribution<double> distribution(0.0, 1.0);
+			    std::lock_guard<std::mutex> guard(random_lock);
+			    return distribution(random_engine);
+		    });
+	}
+
+	//! The body of a 200, or the error the status means; 429, 502 and 503 are
+	//! retried like any transient failure.
+	std::string RodsAnswer(const HttpResponse &response) {
 		const auto status = response.status_code;
 		if (status == 200) {
 			return response.body;
@@ -234,6 +280,9 @@ public:
 		const auto title = json::StringField(response.body, "title");
 		const auto detail = json::StringField(response.body, "detail");
 		const auto said = (title + (title.empty() || detail.empty() ? "" : ": ") + detail).substr(0, 300);
+		if (status == 429 || status == 502 || status == 503) {
+			throw RetryableError("BOSS is not available (HTTP " + std::to_string(status) + ")");
+		}
 		if (status == 401) {
 			TokenCache::Get().Forget(RodsTokenKey(host));
 			throw TokenExpiredError("BOSS rejected the token (HTTP 401): sign in again with SELECT * FROM "
@@ -245,9 +294,6 @@ public:
 		}
 		if (status == 504) {
 			throw SlowQueryError("BOSS gave up on the read (HTTP 504): narrow it with a filter");
-		}
-		if (status == 502 || status == 503) {
-			throw PermanentError("BOSS is not available (HTTP " + std::to_string(status) + ")");
 		}
 		throw PermanentError("BOSS refused the read (HTTP " + std::to_string(status) + ")" +
 		                     (said.empty() ? std::string() : ": " + said));
@@ -287,6 +333,7 @@ private:
 		    [&](uint64_t delay_ms) { SleepRespectingCancellation(delay_ms, context); },
 		    [this]() {
 			    std::uniform_real_distribution<double> distribution(0.0, 1.0);
+			    std::lock_guard<std::mutex> guard(random_lock);
 			    return distribution(random_engine);
 		    });
 		// A fault says the same with whatever status it arrives.
@@ -294,7 +341,7 @@ private:
 			HttpResponse fault;
 			fault.status_code = 500;
 			fault.body = std::move(response);
-			ThrowForStatus(fault, config.endpoint);
+			ThrowForStatus(fault, config.endpoint, config.auth);
 		}
 		return response;
 	}
@@ -379,7 +426,10 @@ private:
 	//! the cache may have been refreshed by another query in the meantime.
 	std::string AuthorizationHeader(const RequestContext &context = RequestContext::None()) {
 		if (config.auth == AuthMode::OAUTH) {
-			return "Authorization: Bearer " + OAuthAccessToken(config.oauth, *client, config.connect_timeout_seconds,
+			// Not the SOAP handle, which another thread may be using.
+			HttpClient token_client;
+			return "Authorization: Bearer " + OAuthAccessToken(config.oauth, token_client,
+			                                                   config.connect_timeout_seconds,
 			                                                   config.read_timeout_seconds, context.is_cancelled);
 		}
 		if (config.auth == AuthMode::BEARER) {
@@ -428,6 +478,9 @@ private:
 
 		HttpResponse response;
 		try {
+			// One handle, one transfer at a time: the catalog shares this transport
+			// across threads, and ResetSession replaces the handle.
+			std::lock_guard<std::mutex> guard(client_lock);
 			response = client->Post(request);
 		} catch (const FusionError &error) {
 			// A cancellation, a bad CA file or an unusable proxy says nothing
@@ -454,7 +507,7 @@ private:
 			// privilege says nothing about the health of the instance, and
 			// tripping on it would block every other query.
 			try {
-				ThrowForStatus(response, config.endpoint);
+				ThrowForStatus(response, config.endpoint, config.auth);
 			} catch (const FusionError &error) {
 				if (CountsAgainstBreaker(error)) {
 					breaker->RecordFailure(is_probe);
@@ -466,7 +519,9 @@ private:
 
 		// A login redirect or a gateway page arrives as HTML where XML was
 		// expected; saying so beats a parser error two hundred lines later.
-		if (StartsWithIgnoringCase(response.body, "<html")) {
+		const auto first = response.body.find_first_not_of(" \t\r\n");
+		const auto body_start = first == std::string::npos ? std::string() : response.body.substr(first, 16);
+		if (StartsWithIgnoringCase(body_start, "<html") || StartsWithIgnoringCase(body_start, "<!doctype html")) {
 			const auto described = DescribeFailure(response.body);
 			throw PermanentError("Oracle Fusion returned an HTML page instead of a SOAP response" +
 			                     (described.empty() ? std::string() : ": " + described));
@@ -481,8 +536,12 @@ private:
 	std::string host;
 	std::shared_ptr<HostThrottle> throttle;
 	std::shared_ptr<CircuitBreaker> breaker;
+	std::mutex client_lock;
 	std::unique_ptr<HttpClient> client = std::make_unique<HttpClient>();
+	std::mutex random_lock;
 	std::mt19937 random_engine;
+	std::mutex rods_client_lock;
+	std::unique_ptr<HttpClient> rods_client = std::make_unique<HttpClient>();
 };
 
 } // namespace

@@ -35,6 +35,7 @@
 #include "ofquack/transport.hpp"
 #include "ofquack/xml_report.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <iterator>
 #include <memory>
@@ -210,16 +211,18 @@ struct FusionAttachedState {
 				const auto request_context = RequestContextFor(context);
 				columns = ofquack::FetchPrimaryKey(*transport, request_context, options.schema, table.name);
 				if (columns.empty()) {
-					std::unordered_set<string> nullable;
+					// Columns the table has and that cannot be NULL: a name it
+					// does not have (a hidden SYS_NC column) is no key either.
+					std::unordered_set<string> not_null;
 					for (const auto &column : Columns(context, table)) {
-						if (column.nullable) {
-							nullable.insert(StringUtil::Upper(column.name));
+						if (!column.nullable) {
+							not_null.insert(StringUtil::Upper(column.name));
 						}
 					}
 					for (const auto &index : ofquack::FetchUniqueIndexes(*transport, request_context, options.schema, table.name)) {
-						bool usable = true;
+						bool usable = !index.columns.empty();
 						for (const auto &column : index.columns) {
-							usable = usable && nullable.count(StringUtil::Upper(column)) == 0;
+							usable = usable && not_null.count(StringUtil::Upper(column)) != 0;
 						}
 						if (usable) {
 							columns = index.columns;
@@ -264,9 +267,11 @@ struct FusionAttachedState {
 	}
 };
 
-LogicalType TypeOf(const ofquack::ColumnInfo &column, ofquack::NumberMode number_mode, bool &from_dictionary) {
+LogicalType TypeOf(const ofquack::ColumnInfo &column, ofquack::NumberMode number_mode, bool &from_dictionary,
+                   bool &lossy) {
 	const auto mapped = ofquack::MapOracleType(column.type_name, column.precision, column.scale, number_mode);
 	from_dictionary = mapped.known;
+	lossy = mapped.lossy;
 	if (!mapped.known) {
 		return LogicalType::VARCHAR;
 	}
@@ -452,8 +457,26 @@ ofquack::ParsedReport FetchCatalogStatement(FusionCatalogScanBindData &bind_data
 	auto request_context = bind_data.state->RequestContextFor(context);
 	request_context.session = state.session;
 	try {
-		return ofquack::ParseRows(
+		auto report = ofquack::ParseRows(
 		    ofquack::ExtractReportXML(bind_data.state->transport->Execute(statement, request_context)));
+		if (!report.empty_is_text) {
+			// dbms_xmlgen names OBJ# as OBJ_x0023_; the scan looks columns up by name.
+			for (auto &row : report.rows) {
+				for (auto &column : report.columns) {
+					const auto decoded = ofquack::DecodeXmlgenName(column);
+					const auto found = row.find(column);
+					if (decoded != column && found != row.end()) {
+						auto value = std::move(found->second);
+						row.erase(found);
+						row[decoded] = std::move(value);
+					}
+				}
+			}
+			for (auto &column : report.columns) {
+				column = ofquack::DecodeXmlgenName(column);
+			}
+		}
+		return report;
 	} catch (const ofquack::FusionError &error) {
 		ThrowFusionError(error, statement);
 	} catch (const std::runtime_error &error) {
@@ -479,7 +502,7 @@ unique_ptr<GlobalTableFunctionState> InitPushedAggregate(ClientContext &context,
 		state->projected_types.push_back(bind_data.columns[i].type);
 	}
 	state->chunk_columns = state->projection.size();
-	state->paginate = bind_data.pushed_groups > 0 &&
+	state->paginate = bind_data.pushed_groups > 0 && bind_data.state->options.fetch_size != 0 &&
 	                  ofquack::ClassifyForPagination(bind_data.pushed_sql, PUSHED_AGGREGATE_PAGE_ROWS) ==
 	                      ofquack::PaginationVerdict::YES;
 	state->mode = state->paginate ? FusionCatalogScanState::PagingMode::OFFSET : FusionCatalogScanState::PagingMode::NONE;
@@ -754,7 +777,9 @@ void FusionCatalogScanRows(ClientContext &context, TableFunctionInput &data, Dat
 				// The dictionary can disagree with the data -- a NUMBER column
 				// holding something Oracle stored before the type was narrowed,
 				// say. Same choice as the query function, and the same default.
-				if (bind_data.state->options.on_cast_error == CastErrorMode::FAIL) {
+				// An aggregate Oracle computed has no row to blame: a sum past what
+				// the type holds is an overflow, never a NULL.
+				if (bind_data.state->options.on_cast_error == CastErrorMode::FAIL || !bind_data.pushed_sql.empty()) {
 					ThrowConversionError(bind_data.object_name, column_name, type, entry->second, conversion_error);
 				}
 				validity.SetInvalid(row_index);
@@ -875,9 +900,10 @@ public:
 		vector<FusionColumn> fusion_columns;
 		for (const auto &column : columns) {
 			bool from_dictionary = false;
-			auto type = TypeOf(column, state->options.number_mode, from_dictionary);
+			bool lossy = false;
+			auto type = TypeOf(column, state->options.number_mode, from_dictionary, lossy);
 			info->columns.AddColumn(ColumnDefinition(Identifier(column.name), type));
-			fusion_columns.push_back(FusionColumn {column.name, type, column.type_name, from_dictionary});
+			fusion_columns.push_back(FusionColumn {column.name, type, column.type_name, from_dictionary, lossy});
 		}
 		info->on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
 		auto &cache = MetadataCache::Get();
@@ -899,6 +925,11 @@ public:
 			return;
 		}
 		std::lock_guard<std::mutex> guard(state->metadata_lock);
+		// Another binder may have resolved it while this one waited; replacing
+		// the columns again would pull them out from under that binder.
+		if (!unresolved) {
+			return;
+		}
 		auto table = state->FindTable(context, name.GetIdentifierName());
 		if (!table) {
 			throw BinderException("Oracle Fusion no longer lists \"%s\"", object_name);
@@ -916,14 +947,18 @@ public:
 		vector<FusionColumn> described;
 		for (const auto &column : fetched) {
 			bool from_dictionary = false;
-			auto type = TypeOf(column, state->options.number_mode, from_dictionary);
+			bool lossy = false;
+			auto type = TypeOf(column, state->options.number_mode, from_dictionary, lossy);
 			resolved.AddColumn(ColumnDefinition(Identifier(column.name), type));
-			described.push_back(FusionColumn {column.name, type, column.type_name, from_dictionary});
+			described.push_back(FusionColumn {column.name, type, column.type_name, from_dictionary, lossy});
 		}
 		// Replacing the entry's column list is what turns a listed name into a
 		// queryable table.
 		columns = std::move(resolved);
 		fusion_columns = std::move(described);
+		// Both revisions as of these columns: a listing refreshed since this entry
+		// was created is not a change after the columns were read.
+		tables_revision = MetadataCache::Get().TablesRevision(state->endpoint_key);
 		columns_revision = MetadataCache::Get().ColumnsRevision(state->endpoint_key, object_name);
 		unresolved = false;
 	}
@@ -1007,7 +1042,8 @@ private:
 	uint64_t tables_revision;
 	uint64_t columns_revision;
 	//! True while this entry holds the placeholder column rather than Fusion's.
-	bool unresolved = false;
+	//! Read before the lock and again under it: entries are shared by every thread.
+	std::atomic<bool> unresolved {false};
 };
 
 //! Materialises table entries on demand.
@@ -1217,6 +1253,17 @@ unique_ptr<Catalog> FusionAttach(optional_ptr<StorageExtensionInfo>, ClientConte
 		entry = StringUtil::Lower(entry->first) == "type" ? std::next(entry) : info.options.erase(entry);
 	}
 
+	// A misspelt option would otherwise be ignored without a word.
+	for (const auto &parameter : parameters) {
+		const auto name = parameter.first.GetIdentifierName();
+		if (name == "all_varchar") {
+			throw BinderException("ATTACH takes its column types from Fusion's dictionary; all_varchar applies to "
+			                      "oracle_fusion_query only");
+		}
+		if (name != "secret" && !IsFusionOption(name)) {
+			throw BinderException("ATTACH of an oracle_fusion catalog has no option \"%s\"", name);
+		}
+	}
 	state->config = ResolveFusionConfig(context, parameters, state->options);
 	RequireUsableCredentials(state->config);
 	state->principal = CachePrincipal(state->config);
@@ -1398,7 +1445,7 @@ void PushAggregate(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 		// bytes for VARCHAR2 (CHAR pads; a double can merge distinct NUMBERs).
 		const auto &type = column->type;
 		const bool text = type.id() == LogicalTypeId::VARCHAR && column->oracle_type_name == "VARCHAR2";
-		if (!ExactNumber(type) && type.id() != LogicalTypeId::TIMESTAMP && !text) {
+		if ((!ExactNumber(type) && type.id() != LogicalTypeId::TIMESTAMP && !text) || column->lossy) {
 			return;
 		}
 		compares_text = compares_text || text;
@@ -1436,7 +1483,7 @@ void PushAggregate(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 		           (ExactNumber(type) || type.id() == LogicalTypeId::DOUBLE || type.id() == LogicalTypeId::TIMESTAMP)) {
 			// Converting a NUMBER to a double keeps its order, so the extreme is the same.
 			add(StringUtil::Upper(name) + "(" + quoted + ")", wanted);
-		} else if (name == "sum" && ((type.IsIntegral() && wanted == LogicalType::HUGEINT) ||
+		} else if (name == "sum" && !column->lossy && ((type.IsIntegral() && wanted == LogicalType::HUGEINT) ||
 		                             (type.id() == LogicalTypeId::DECIMAL &&
 		                              wanted == LogicalType::DECIMAL(38, DecimalType::GetScale(type))))) {
 			// As text: a sum can outgrow what a NUMBER reads back as here, and the

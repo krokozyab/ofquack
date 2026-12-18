@@ -14,6 +14,7 @@
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 
+#include <cmath>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -86,6 +87,13 @@ string OracleLiteral(const Value &value, const FusionColumn &column) {
 		const auto text = value.ToString();
 		if (text.find_first_not_of("0123456789.-+e") != string::npos) {
 			Refuse("a number Oracle has no literal for");
+		}
+		if (value.type().id() == LogicalTypeId::DOUBLE || value.type().id() == LogicalTypeId::FLOAT) {
+			// NUMBER spans 1e-130 to 1e126: past that a literal overflows or rounds to 0.
+			const auto number = std::fabs(value.GetValue<double>());
+			if (number >= 1e125 || (number != 0 && number < 1e-129)) {
+				Refuse("a number outside what Oracle's NUMBER holds");
+			}
 		}
 		return text;
 	}
@@ -348,7 +356,8 @@ bool KeyRanges(const Expression &expression, const FusionColumn &column, const s
 		return false;
 	}
 	const auto &data = function.BindInfo()->Cast<PrefixRangeFunctionData>();
-	if (!data.filter || !data.filter->IsInitialized()) {
+	// IS NOT DISTINCT FROM keeps NULL keys, which no IN or BETWEEN matches.
+	if (!data.filter || !data.filter->IsInitialized() || !data.filters_null_values) {
 		return false;
 	}
 	int64_t domain_low;
@@ -556,8 +565,13 @@ FusionFilterSplit SplitFusionFilters(const TableFilterSet &filters, const vector
 				split.where += (split.where.empty() ? "" : " AND ") + written;
 				continue;
 			}
-			// A type guessed from data need not be the one Oracle compares by.
-			if (!translate && shape && column.type_from_dictionary) {
+			// A type guessed from data need not be the one Oracle compares by, and
+			// text compares the same only as VARCHAR2: CHAR pads, a NUMBER read as
+			// text converts the literal, a LOB refuses = and an empty LOB is NULL
+			// only here.
+			const bool text_as_oracle = column.type.id() != LogicalTypeId::VARCHAR ||
+			                            column.oracle_type_name == "VARCHAR2" || column.oracle_type_name == "NVARCHAR2";
+			if (!translate && shape && column.type_from_dictionary && text_as_oracle) {
 				string ranges;
 				if (optional && KeyRanges(*shape, column, QuoteIdentifier(column.name), ranges)) {
 					split.where += (split.where.empty() ? "" : " AND ") + ranges;

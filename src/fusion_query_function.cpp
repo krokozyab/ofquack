@@ -327,7 +327,10 @@ void ReadDeclaredColumns(ClientContext &context, const Value &declared, const of
 		if (values[i].IsNull()) {
 			throw BinderException("columns entry '%s' has no type", column_name);
 		}
-		if (!page.columns.empty() &&
+		// The JSON model lists every column, so a name it lacks is misspelt. The
+		// old report leaves out a column NULL in every row it returned, and
+		// naming such a column is what columns := is for.
+		if (page.empty_is_text && !page.columns.empty() &&
 		    std::find(page.columns.begin(), page.columns.end(), column_name) == page.columns.end()) {
 			vector<string> returned(page.columns.begin(), page.columns.end());
 			throw BinderException("columns names \"%s\", which the report did not return. It returned: %s.\n"
@@ -364,7 +367,8 @@ void InferColumnTypes(const ofquack::ParsedReport &page, const vector<string> &c
 unique_ptr<FunctionData> FusionQueryBind(ClientContext &context, TableFunctionBindInput &input,
                                          vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto bind_data = make_uniq<FusionQueryBindData>();
-	const auto raw_sql = input.inputs[0].GetValue<string>();
+	// GetValue of a NULL is the text "NULL", which would go to Oracle.
+	const auto raw_sql = input.inputs[0].IsNull() ? string() : input.inputs[0].GetValue<string>();
 	if (raw_sql.empty()) {
 		throw BinderException("oracle_fusion_query requires a SQL statement");
 	}
@@ -458,6 +462,16 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 	if (!bind_data.paginate) {
 		return std::move(state);
 	}
+	// A prepared statement bound to an empty result had no columns to order by
+	// then; a later run with rows needs the order as much as any.
+	bool reorder = bind_data.first_page_needs_reordering;
+	auto order_columns = bind_data.first_page.columns;
+	if (!reorder && bind_data.options.stable_paging && bind_data.first_page.columns.empty() &&
+	    !state->page.columns.empty() && !ofquack::HasOrderBy(bind_data.sql)) {
+		order_columns = state->page.columns;
+		state->paged_sql = ofquack::WrapWithOrderBy(bind_data.sql, OrderTerms(bind_data, order_columns));
+		reorder = true;
+	}
 
 	// A short page used to mean the source was exhausted. It does not: BI
 	// Publisher truncates a response that grows too large without saying so,
@@ -480,7 +494,7 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 		RefuseIgnoredOffset(bind_data, *state, bind_data.sql, context, probe, state->page.rows.size());
 	}
 
-	if (bind_data.first_page_needs_reordering) {
+	if (reorder) {
 		// More than one page exists, so the pages have to partition the result
 		// rather than sample it -- including the first, which was fetched
 		// before the ordering was known. Nothing has been emitted yet, so
@@ -494,11 +508,11 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 		RequireBinarySort(bind_data.config.endpoint + "\n" + bind_data.principal, [&](const string &sql) {
 			return ParseResponseOrThrow(ExecuteOrThrow(bind_data, sql, context), sql);
 		});
-		state->order_columns = bind_data.first_page.columns;
+		state->order_columns = order_columns;
 		const auto count = state->order_columns.size();
 		// Names can outgrow what the old report accepts. Positions are as good
 		// when no column was left out, which ORDER BY past the last one tells.
-		if (!bind_data.first_page.empty_is_text && state->paged_sql.size() + 64 > ofquack::XMLGEN_MAX_SQL_BYTES &&
+		if (!state->page.empty_is_text && state->paged_sql.size() + 64 > ofquack::XMLGEN_MAX_SQL_BYTES &&
 		    OracleRefusesToOrderBy(bind_data, context, {std::to_string(count + 1)}, "ORA-01785")) {
 			std::vector<string> positions;
 			for (idx_t i = 1; i <= count; i++) {

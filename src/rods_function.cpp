@@ -1,5 +1,6 @@
 #include "ofquack/rods_function.hpp"
 
+#include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -97,6 +98,11 @@ string RodsDeployment(ofquack::FusionTransport &transport, const ofquack::Reques
 	for (const auto &row : ofquack::RunMetadataQuery(transport, request_context, ofquack::RodsDeploymentSql(origin)).rows) {
 		ids.insert(Cell(row, "ID"));
 	}
+	if (ids.size() == 1 && !ofquack::IsNumericTableId(*ids.begin())) {
+		// Not kept for an hour: it is no id.
+		throw ofquack::PermanentError("RODS: the BOSS deployment id of " + origin + " is '" + *ids.begin() +
+		                              "', not a number");
+	}
 	if (ids.size() != 1) {
 		throw ofquack::PermanentError("RODS: " + std::to_string(ids.size()) +
 		                              " active default BOSS deployments for " + origin + ", where one was expected");
@@ -121,8 +127,13 @@ ofquack::RodsView DescribeRodsView(ofquack::FusionTransport &transport, const of
 			return found->second;
 		}
 	}
-	const auto views =
-	    ofquack::RunMetadataQuery(transport, request_context, ofquack::RodsViewSql(origin, deployment, name)).rows;
+	const auto view_report =
+	    ofquack::RunMetadataQuery(transport, request_context, ofquack::RodsViewSql(origin, deployment, name));
+	if (view_report.truncated) {
+		// The rows cut off could be another module's view of this name.
+		throw ofquack::PermanentError("RODS: the answer naming view '" + name + "' was cut off");
+	}
+	const auto &views = view_report.rows;
 	if (views.empty()) {
 		throw ofquack::PermanentError("RODS: no view '" + name + "' in the active BOSS deployment of " + origin);
 	}
@@ -166,6 +177,7 @@ ofquack::RodsView DescribeRodsView(ofquack::FusionTransport &transport, const of
 
 struct RodsBindData : public TableFunctionData {
 	ofquack::FusionConfig config;
+	FusionScanOptions options;
 	string principal;
 	ofquack::RodsView view;
 	vector<FusionColumn> columns;
@@ -192,6 +204,13 @@ bool RodsOperand(const Value &value, const ofquack::RodsField &field, vector<std
 		if (!value.type().IsIntegral()) {
 			return false;
 		}
+		// An int32 field compared with a number it cannot hold: DuckDB answers that.
+		const auto as_bigint = value.DefaultTryCastAs(LogicalType::BIGINT);
+		if (field.type == "int32" &&
+		    (!as_bigint || as_bigint->IsNull() || as_bigint->GetValue<int64_t>() < NumericLimits<int32_t>::Minimum() ||
+		     as_bigint->GetValue<int64_t>() > NumericLimits<int32_t>::Maximum())) {
+			return false;
+		}
 		parameters.emplace_back(name, value.ToString());
 		out = ":" + name;
 		return true;
@@ -199,7 +218,8 @@ bool RodsOperand(const Value &value, const ofquack::RodsField &field, vector<std
 	if (field.type == "date" && value.type().id() == LogicalTypeId::DATE) {
 		// BOSS answered 500 to every parameter form of a date; only this one works.
 		const auto text = value.ToString();
-		if (text.size() != 10 || text[4] != '-' || text[7] != '-' ||
+		// Before the Gregorian calendar Oracle and DuckDB count days apart.
+		if (text < "1582-10-15" || text.size() != 10 || text[4] != '-' || text[7] != '-' ||
 		    !std::all_of(text.begin(), text.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)) || c == '-'; })) {
 			return false;
 		}
@@ -318,9 +338,8 @@ unique_ptr<FunctionData> RodsBind(ClientContext &context, TableFunctionBindInput
 		throw BinderException("oracle_fusion_rods needs a view name");
 	}
 	const auto name = StringValue::Get(input.inputs[0]);
-	FusionScanOptions options;
 	auto bind_data = make_uniq<RodsBindData>();
-	bind_data->config = ResolveFusionConfig(context, input.named_parameters, options);
+	bind_data->config = ResolveFusionConfig(context, input.named_parameters, bind_data->options);
 	RequireUsableCredentials(bind_data->config);
 	const auto host = ofquack::HostOf(bind_data->config.endpoint);
 	if (!ofquack::TokenCache::Get().Lookup(ofquack::RodsTokenKey(host)).Valid()) {
@@ -336,6 +355,8 @@ unique_ptr<FunctionData> RodsBind(ClientContext &context, TableFunctionBindInput
 		                                   Origin(bind_data->config), name);
 	} catch (const ofquack::FusionError &error) {
 		ThrowFusionError(error);
+	} catch (const std::runtime_error &error) {
+		throw IOException("RODS: Oracle's BOSS metadata for '%s' could not be read: %s", name, error.what());
 	}
 	for (const auto &field : bind_data->view.fields) {
 		names.emplace_back(field.name);
@@ -456,7 +477,22 @@ void RodsScanRows(ClientContext &context, TableFunctionInput &data, DataChunk &o
 				continue;
 			}
 			const auto &text = state.page[state.position + row][static_cast<size_t>(source)];
-			vector.SetValue(row, text ? Value(*text).DefaultCastAs(type) : Value(type));
+			if (!text || (text->empty() && type.id() != LogicalTypeId::VARCHAR)) {
+				vector.SetValue(row, Value(type));
+				continue;
+			}
+			string error;
+			const auto converted = Value(*text).DefaultTryCastAs(type, &error);
+			if (!converted) {
+				if (bind_data.options.on_cast_error == CastErrorMode::FAIL) {
+					throw ConversionException("RODS: %s of view %s is '%s', which is no %s: %s",
+					                          state.read.columns[static_cast<size_t>(source)], bind_data.view.view,
+					                          *text, type.ToString(), error);
+				}
+				vector.SetValue(row, Value(type));
+				continue;
+			}
+			vector.SetValue(row, *converted);
 		}
 	}
 	output.SetChildCardinality(count);

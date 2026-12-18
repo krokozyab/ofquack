@@ -11,20 +11,31 @@ namespace ofquack {
 
 namespace {
 
+// These three are called from inside libcurl, a C library: an exception must
+// not unwind through it. Returning a short count, or non-zero from the
+// progress callback, makes libcurl abort the transfer instead.
 size_t AppendToString(void *contents, size_t size, size_t nmemb, void *userp) {
-	auto &out = *static_cast<std::string *>(userp);
 	const size_t byte_count = size * nmemb;
-	out.append(static_cast<char *>(contents), byte_count);
+	try {
+		static_cast<std::string *>(userp)->append(static_cast<char *>(contents), byte_count);
+	} catch (...) {
+		return 0;
+	}
 	return byte_count;
 }
 
 //! Captures the two headers that explain a failure: WWW-Authenticate, which
 //! separates "wrong password" from "expired token" on a 401, and Location,
 //! which names the page a redirect was pointing at.
-size_t CollectHeader(char *buffer, size_t size, size_t nitems, void *userp) {
+size_t CollectHeaderOrThrow(char *buffer, size_t size, size_t nitems, void *userp) {
 	auto &response = *static_cast<HttpResponse *>(userp);
 	const size_t byte_count = size * nitems;
 	const std::string line(buffer, byte_count);
+	if (line.compare(0, 5, "HTTP/") == 0) {
+		// A new response begins (after a 100 Continue, say): its headers only.
+		response.www_authenticate.clear();
+		response.location.clear();
+	}
 
 	const auto header_value = [&line](const std::string &name) -> std::string {
 		if (line.size() <= name.size()) {
@@ -53,10 +64,26 @@ size_t CollectHeader(char *buffer, size_t size, size_t nitems, void *userp) {
 	return byte_count;
 }
 
+size_t CollectHeader(char *buffer, size_t size, size_t nitems, void *userp) {
+	try {
+		return CollectHeaderOrThrow(buffer, size, nitems, userp);
+	} catch (...) {
+		return 0;
+	}
+}
+
 int ReportProgress(void *userp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
 	const auto &is_cancelled = *static_cast<const std::function<bool()> *>(userp);
 	// A non-zero return aborts the transfer with CURLE_ABORTED_BY_CALLBACK.
-	return is_cancelled && is_cancelled() ? 1 : 0;
+	try {
+		return is_cancelled && is_cancelled() ? 1 : 0;
+	} catch (...) {
+		return 1;
+	}
+}
+
+long ClampedSeconds(uint64_t seconds) { // NOLINT(google-runtime-int): libcurl's type
+	return static_cast<long>(std::min<uint64_t>(seconds, 0x7FFFFFFF)); // NOLINT(google-runtime-int)
 }
 
 struct HeaderList {
@@ -66,7 +93,12 @@ struct HeaderList {
 		curl_slist_free_all(list);
 	}
 	void Append(const std::string &header) {
-		list = curl_slist_append(list, header.c_str());
+		auto *appended = curl_slist_append(list, header.c_str());
+		if (!appended) {
+			// The old list is still ours to free; sending without the header is not an option.
+			throw PermanentError("Out of memory building an HTTP request");
+		}
+		list = appended;
 	}
 };
 
@@ -127,7 +159,7 @@ HttpResponse HttpClient::Perform(const HttpRequest &request, bool post) {
 	if (post) {
 		curl_easy_setopt(handle, CURLOPT_POST, 1L);
 		curl_easy_setopt(handle, CURLOPT_POSTFIELDS, request.body.c_str());
-		curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE, static_cast<long>(request.body.size()));
+		curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(request.body.size()));
 	} else {
 		curl_easy_setopt(handle, CURLOPT_HTTPGET, 1L);
 	}
@@ -135,8 +167,10 @@ HttpResponse HttpClient::Perform(const HttpRequest &request, bool post) {
 	curl_easy_setopt(handle, CURLOPT_WRITEDATA, &response.body);
 	curl_easy_setopt(handle, CURLOPT_HEADERFUNCTION, CollectHeader);
 	curl_easy_setopt(handle, CURLOPT_HEADERDATA, &response);
-	curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT, static_cast<long>(request.connect_timeout_seconds));
-	curl_easy_setopt(handle, CURLOPT_TIMEOUT, static_cast<long>(request.read_timeout_seconds));
+	curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT, ClampedSeconds(request.connect_timeout_seconds));
+	curl_easy_setopt(handle, CURLOPT_TIMEOUT, ClampedSeconds(request.read_timeout_seconds));
+	// Timeouts by signal are not for a multi-threaded process.
+	curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L);
 
 	if (request.is_cancelled) {

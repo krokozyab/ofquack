@@ -31,6 +31,9 @@ public:
 	//! connection. Control frames are handled internally.
 	bool ReceiveText(std::string &payload, int64_t timeout_ms);
 
+	//! Whether the browser closed the connection: nothing more will arrive.
+	bool Closed() const;
+
 	void Close();
 
 private:

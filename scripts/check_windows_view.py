@@ -36,9 +36,9 @@ WINDOWS_MACROS = {
 
 POSIX_HEADERS = re.compile(r'#\s*include\s*<(arpa/[^>]+|sys/[^>]+|netinet/[^>]+|netdb\.h|unistd\.h|pthread\.h|poll\.h|termios\.h)>')
 
+# Not socket, bind, setsockopt, inet_pton and the like: Winsock has them too.
 POSIX_CALLS = re.compile(
-    r'\b(socket|bind|listen|accept|inet_pton|inet_ntop|setsockopt|getsockname|getaddrinfo|'
-    r'pthread_[a-z_]+|sigemptyset|sigaddset|sigwait|sigpending|fork|execve|dup2|pipe)\s*\('
+    r'\b(pthread_[a-z_]+|sigemptyset|sigaddset|sigwait|sigpending|fork|execve|dup2|pipe)\s*\('
 )
 
 
@@ -132,6 +132,13 @@ def strip_literals(text):
         elif two == "/*":
             end = text.find("*/", i + 2)
             i = n if end < 0 else end + 2
+        elif re.match(r'(?:u8|[uUL])?R"', text[i:i + 4]) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            # A raw string: R"delim( ... )delim", backslashes and quotes inside.
+            start = text.index('"', i)
+            opening = text.find("(", start)
+            delimiter = text[start + 1:opening]
+            end = text.find(")" + delimiter + '"', opening)
+            i = n if end < 0 else end + len(delimiter) + 2
         elif text[i] in "\"'":
             quote = text[i]
             i += 1

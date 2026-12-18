@@ -4,6 +4,7 @@
 #include "ofquack/errors.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -18,6 +19,7 @@
 using socket_t = SOCKET;
 static constexpr socket_t INVALID_SOCKET_HANDLE = INVALID_SOCKET;
 #define CLOSE_SOCKET closesocket
+static constexpr int SEND_FLAGS = 0;
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -27,6 +29,13 @@ static constexpr socket_t INVALID_SOCKET_HANDLE = INVALID_SOCKET;
 using socket_t = int;
 static constexpr socket_t INVALID_SOCKET_HANDLE = -1;
 #define CLOSE_SOCKET ::close
+#include <poll.h>
+// A peer that went away must be an error, not a SIGPIPE that ends the process.
+#ifdef MSG_NOSIGNAL
+static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
+#else
+static constexpr int SEND_FLAGS = 0; // macOS: SO_NOSIGPIPE on the socket instead
+#endif
 #endif
 
 namespace ofquack {
@@ -85,7 +94,14 @@ bool ParseWebSocketUrl(const std::string &url, std::string &host, uint16_t &port
 			return false;
 		}
 	}
-	port = static_cast<uint16_t>(std::stoi(port_text));
+	if (port_text.size() > 5) {
+		return false;
+	}
+	const auto number = std::stoi(port_text);
+	if (number <= 0 || number > 65535) {
+		return false;
+	}
+	port = static_cast<uint16_t>(number);
 	return true;
 }
 
@@ -96,11 +112,18 @@ std::string ComputeWebSocketAccept(const std::string &key) {
 	return base64_encode(digest, sizeof(digest));
 }
 
+//! Larger than anything Chrome sends over the debugging protocol.
+constexpr uint64_t MAX_FRAME_BYTES = UINT64_C(256) * 1024 * 1024;
+
 struct WebSocket::Impl {
 	socket_t handle = INVALID_SOCKET_HANDLE;
 	//! Bytes read from the socket but not yet consumed as frames.
 	std::vector<uint8_t> buffer;
 	bool closed = false;
+	//! A message whose later fragments have not arrived yet: kept across reads,
+	//! since they can come after a ReceiveText has timed out.
+	std::string assembled;
+	bool assembling = false;
 
 	~Impl() {
 		if (handle != INVALID_SOCKET_HANDLE) {
@@ -111,8 +134,11 @@ struct WebSocket::Impl {
 	void SendAll(const uint8_t *data, size_t length) {
 		size_t sent = 0;
 		while (sent < length) {
-			const auto written =
-			    send(handle, reinterpret_cast<const char *>(data + sent), static_cast<int>(length - sent), 0);
+			const auto written = send(handle, reinterpret_cast<const char *>(data + sent),
+			                          static_cast<int>(length - sent), SEND_FLAGS);
+			if (written < 0 && errno == EINTR) {
+				continue;
+			}
 			if (written <= 0) {
 				throw RetryableError("The browser debugging connection was closed while sending");
 			}
@@ -123,20 +149,36 @@ struct WebSocket::Impl {
 	//! Reads whatever is available, waiting at most `timeout_ms`. Returns false
 	//! on timeout or a closed connection.
 	bool ReadSome(int64_t timeout_ms) {
+#ifdef _WIN32
+		// A Windows fd_set holds handles, not a bitmap of descriptor numbers.
 		timeval timeout {};
 		timeout.tv_sec = static_cast<decltype(timeout.tv_sec)>(timeout_ms / 1000);
 		timeout.tv_usec = static_cast<decltype(timeout.tv_usec)>((timeout_ms % 1000) * 1000);
-
 		fd_set readable;
 		FD_ZERO(&readable);
 		FD_SET(handle, &readable);
 		const int ready = select(static_cast<int>(handle) + 1, &readable, nullptr, nullptr, &timeout);
-		if (ready <= 0) {
+#else
+		// poll, not select: FD_SET past descriptor 1023 writes out of bounds, and
+		// a process with a database open easily has that many.
+		pollfd watched {};
+		watched.fd = handle;
+		watched.events = POLLIN;
+		const int ready = poll(&watched, 1, static_cast<int>(std::min<int64_t>(timeout_ms, 0x7FFFFFFF)));
+#endif
+		if (ready == 0 || (ready < 0 && errno == EINTR)) {
+			return false;
+		}
+		if (ready < 0) {
+			closed = true;
 			return false;
 		}
 
 		char chunk[8192];
 		const auto received = recv(handle, chunk, sizeof(chunk), 0);
+		if (received < 0 && errno == EINTR) {
+			return false;
+		}
 		if (received <= 0) {
 			closed = true;
 			return false;
@@ -150,7 +192,7 @@ struct WebSocket::Impl {
 		std::vector<uint8_t> frame;
 		frame.push_back(static_cast<uint8_t>(0x80 | opcode)); // FIN set: no fragmentation on send
 
-		const auto length = payload.size();
+		const auto length = static_cast<uint64_t>(payload.size());
 		if (length < 126) {
 			frame.push_back(static_cast<uint8_t>(0x80 | length));
 		} else if (length <= 0xFFFF) {
@@ -172,7 +214,7 @@ struct WebSocket::Impl {
 			value = static_cast<uint8_t>(byte_distribution(device));
 			frame.push_back(value);
 		}
-		for (size_t i = 0; i < length; i++) {
+		for (size_t i = 0; i < payload.size(); i++) {
 			frame.push_back(static_cast<uint8_t>(payload[i]) ^ mask[i % 4]);
 		}
 		SendAll(frame.data(), frame.size());
@@ -215,7 +257,13 @@ struct WebSocket::Impl {
 			std::memcpy(mask, buffer.data() + cursor, 4);
 			cursor += 4;
 		}
-		if (buffer.size() < cursor + length) {
+		// A browser's own messages are nowhere near this; a length beyond it is a
+		// corrupt frame, and cursor + length could wrap.
+		if (length > MAX_FRAME_BYTES) {
+			throw PermanentError("The browser debugging connection sent a frame of " + std::to_string(length) +
+			                     " bytes");
+		}
+		if (buffer.size() - cursor < length) {
 			return false;
 		}
 
@@ -246,6 +294,10 @@ WebSocket::WebSocket(const std::string &url) : impl(new Impl()) {
 	if (impl->handle == INVALID_SOCKET_HANDLE) {
 		throw PermanentError("Could not open a socket to the browser");
 	}
+#ifdef SO_NOSIGPIPE
+	const int no_sigpipe = 1;
+	setsockopt(impl->handle, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+#endif
 
 	sockaddr_in address {};
 	address.sin_family = AF_INET;
@@ -340,10 +392,14 @@ void WebSocket::SendText(const std::string &payload) {
 	impl->SendFrame(OPCODE_TEXT, payload);
 }
 
+bool WebSocket::Closed() const {
+	return impl->closed;
+}
+
 bool WebSocket::ReceiveText(std::string &payload, int64_t timeout_ms) {
 	const auto deadline = NowMs() + timeout_ms;
-	std::string assembled;
-	bool assembling = false;
+	auto &assembled = impl->assembled;
+	auto &assembling = impl->assembling;
 
 	for (;;) {
 		uint8_t opcode = 0;
@@ -375,6 +431,8 @@ bool WebSocket::ReceiveText(std::string &payload, int64_t timeout_ms) {
 			}
 			if (assembling && final_fragment) {
 				payload = std::move(assembled);
+				assembled.clear();
+				assembling = false;
 				return true;
 			}
 			continue;

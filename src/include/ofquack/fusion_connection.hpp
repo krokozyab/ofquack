@@ -88,6 +88,9 @@ void RequireUsableCredentials(const ofquack::FusionConfig &config);
 //! its own. The bind still finds it in `input.named_parameters`.
 void AddNamedParameter(TableFunction &function, const std::string &name, LogicalType type);
 
+//! Whether some function of this extension takes the named parameter.
+bool IsFusionOption(const std::string &name);
+
 //! Registers `secret`, `endpoint`, `report_path`, `fetch_size` and friends on a
 //! table function, so every entry point accepts the same spelling.
 void AddFusionNamedParameters(TableFunction &function);

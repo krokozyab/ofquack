@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 
 namespace ofquack {
 
@@ -36,7 +38,8 @@ struct NumericShape {
 NumericShape ClassifyNumeric(const std::string &value) {
 	NumericShape shape;
 	size_t at = 0;
-	if (at < value.size() && (value[at] == '-' || value[at] == '+')) {
+	// dbms_xmlgen never writes a '+': a leading one is a phone number.
+	if (at < value.size() && value[at] == '-') {
 		at++;
 	}
 	const auto digits_start = at;
@@ -75,22 +78,55 @@ NumericShape ClassifyNumeric(const std::string &value) {
 	return shape;
 }
 
+int Number(const std::string &value, size_t from, size_t to) {
+	return std::atoi(value.substr(from, to - from).c_str());
+}
+
 bool LooksLikeDate(const std::string &value) {
-	// YYYY-MM-DD
-	return value.size() == 10 && AllDigits(value, 0, 4) && value[4] == '-' && AllDigits(value, 5, 7) &&
-	       value[7] == '-' && AllDigits(value, 8, 10);
+	// YYYY-MM-DD, with a month and day that exist: a cast refuses 1234-56-78,
+	// and every row of the column would become NULL.
+	if (!(value.size() == 10 && AllDigits(value, 0, 4) && value[4] == '-' && AllDigits(value, 5, 7) &&
+	      value[7] == '-' && AllDigits(value, 8, 10))) {
+		return false;
+	}
+	const int month = Number(value, 5, 7);
+	const int day = Number(value, 8, 10);
+	return Number(value, 0, 4) > 0 && month >= 1 && month <= 12 && day >= 1 && day <= 31;
 }
 
 bool LooksLikeTimestamp(const std::string &value) {
-	// YYYY-MM-DD[T ]HH:MM:SS, with anything after the seconds tolerated.
+	// YYYY-MM-DD[T ]HH:MM:SS, then only a fraction and a zone: a log line that
+	// starts with a time is text.
 	if (value.size() < 19 || !LooksLikeDate(value.substr(0, 10))) {
 		return false;
 	}
 	if (value[10] != 'T' && value[10] != ' ') {
 		return false;
 	}
-	return AllDigits(value, 11, 13) && value[13] == ':' && AllDigits(value, 14, 16) && value[16] == ':' &&
-	       AllDigits(value, 17, 19);
+	if (!(AllDigits(value, 11, 13) && value[13] == ':' && AllDigits(value, 14, 16) && value[16] == ':' &&
+	      AllDigits(value, 17, 19) && Number(value, 11, 13) < 24 && Number(value, 14, 16) < 60 &&
+	      Number(value, 17, 19) < 60)) {
+		return false;
+	}
+	size_t at = 19;
+	if (at < value.size() && value[at] == '.') {
+		const auto start = ++at;
+		while (at < value.size() && IsDigit(value[at])) {
+			at++;
+		}
+		if (at == start) {
+			return false;
+		}
+	}
+	if (at == value.size()) {
+		return true;
+	}
+	if (value[at] == 'Z') {
+		return at + 1 == value.size();
+	}
+	// +HH:MM or -HH:MM
+	return (value[at] == '+' || value[at] == '-') && value.size() == at + 6 && AllDigits(value, at + 1, at + 3) &&
+	       value[at + 3] == ':' && AllDigits(value, at + 4, at + 6);
 }
 
 } // namespace

@@ -108,7 +108,8 @@ JwtClaims ParseJwtClaims(const std::string &token) {
 	std::string value;
 	bool is_string = false;
 	if (FindField(payload, "exp", value, is_string) && !value.empty()) {
-		claims.expires_at_epoch = std::strtoll(value.c_str(), nullptr, 10);
+		// A number in JSON may be written 1.7e9; strtoll would read 1.
+		claims.expires_at_epoch = static_cast<int64_t>(std::strtod(value.c_str(), nullptr));
 	}
 	if (FindField(payload, "sub", value, is_string)) {
 		claims.subject = value;

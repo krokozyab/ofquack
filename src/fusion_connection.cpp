@@ -9,6 +9,7 @@
 #include "ofquack/rods.hpp"
 #include "ofquack/token_cache.hpp"
 
+#include <set>
 #include <algorithm>
 #include <cstdint>
 
@@ -124,7 +125,18 @@ std::string NamedString(const named_argument_map_t &named_parameters, const char
 
 } // namespace
 
+std::set<std::string> &KnownOptions() {
+	static std::set<std::string> known;
+	return known;
+}
+
+bool IsFusionOption(const std::string &name) {
+	return KnownOptions().count(StringUtil::Lower(name)) != 0;
+}
+
 void AddNamedParameter(TableFunction &function, const std::string &name, LogicalType type) {
+	// Filled while the extension registers its functions, before any query.
+	KnownOptions().insert(StringUtil::Lower(name));
 	const auto declare = [&](TypedKwargs &options) {
 		options.Add(Identifier(name), std::move(type));
 	};

@@ -58,6 +58,9 @@ std::string WrapWithOrderBy(const std::string &normalized_sql, const std::vector
 //! hold arrives as _xHHHH_: COUNT(*) is COUNT_x0028__x002A__x0029_.
 std::string QuotedXmlgenColumn(const std::string &reported);
 
+//! The column name dbms_xmlgen encoded: OBJ_x0023_ is OBJ#.
+std::string DecodeXmlgenName(const std::string &reported);
+
 //! A statement that asks Oracle whether it will order `sql` by these 1-based
 //! columns, without making it do any work: the inner ROWNUM keeps it to one
 //! row, and the refusal -- ORA-00932 for a LOB, ORA-00997 for a LONG -- is

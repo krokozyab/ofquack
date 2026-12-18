@@ -2,6 +2,8 @@
 
 #include "ofquack/circuit_breaker.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <unordered_map>
@@ -59,6 +61,15 @@ std::string HostOf(const std::string &url) {
 	const auto at = rest.rfind('@');
 	if (at != std::string::npos) {
 		rest = rest.substr(at + 1);
+	}
+	// One host, one token, throttle and breaker: FA.example.com and
+	// fa.example.com:443 are the same server.
+	std::transform(rest.begin(), rest.end(), rest.begin(),
+	               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	const bool https = scheme == std::string::npos || url.compare(0, scheme, "https") == 0 ||
+	                   url.compare(0, scheme, "HTTPS") == 0;
+	if (https && rest.size() > 4 && rest.compare(rest.size() - 4, 4, ":443") == 0) {
+		rest.erase(rest.size() - 4);
 	}
 	return rest;
 }

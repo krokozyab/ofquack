@@ -36,7 +36,8 @@ uint64_t ComputeBackoffDelay(const RetryPolicy &policy, uint32_t attempt,
 	const auto spread = capped * policy.jitter;
 	const auto offset = spread * (2.0 * unit_random() - 1.0);
 	const auto delay = capped + offset;
-	return delay <= 0.0 ? 0 : static_cast<uint64_t>(delay);
+	// !(delay > 0) also catches NaN, which a cast to an integer makes undefined.
+	return !(delay > 0.0) ? 0 : static_cast<uint64_t>(delay);
 }
 
 bool IsRetryableStatus(int64_t status_code) {
@@ -58,10 +59,12 @@ bool IsRetryableCurlError(int curl_code) {
 	// header and stays testable without linking libcurl.
 	switch (curl_code) {
 	case 7:  // CURLE_COULDNT_CONNECT
+	case 16: // CURLE_HTTP2: a framing error of one connection
 	case 28: // CURLE_OPERATION_TIMEDOUT
 	case 52: // CURLE_GOT_NOTHING
 	case 55: // CURLE_SEND_ERROR
 	case 56: // CURLE_RECV_ERROR
+	case 92: // CURLE_HTTP2_STREAM
 		return true;
 	default:
 		// Notably not retried: CURLE_COULDNT_RESOLVE_HOST (6), which is a

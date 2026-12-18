@@ -109,6 +109,23 @@ SELECT * FROM oracle_fusion_query('');
 ----
 requires a SQL statement
 
+# A misspelt ATTACH option is an error, not ignored.
+statement error
+ATTACH 'nosuch' AS typo (TYPE oracle_fusion, fetchsize 5);
+----
+has no option "fetchsize"
+
+# A NULL is no statement, not the text "NULL".
+statement error
+SELECT * FROM oracle_fusion_query(NULL::VARCHAR);
+----
+requires a SQL statement
+
+statement error
+SELECT * FROM oracle_fusion_columns(NULL::VARCHAR);
+----
+requires a table name
+
 statement error
 SELECT * FROM oracle_fusion_query('SELECT 1 FROM DUAL', no_such_parameter := 'x');
 ----

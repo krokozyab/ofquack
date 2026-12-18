@@ -261,9 +261,11 @@ RodsView ResolveRodsView(const std::string &module, const std::string &business_
 			break;
 		}
 	}
+	// The nearest object's keys first, then its parents': a parent's $primary
+	// can still be the key when no key of the child is usable.
 	for (const auto &object : chain) {
-		if (object.keys.empty()) {
-			continue;
+		if (!out.key.empty()) {
+			break;
 		}
 		for (const auto &key : object.keys) {
 			const bool usable = std::all_of(key.begin(), key.end(), [&](const std::string &k) {
@@ -275,7 +277,6 @@ RodsView ResolveRodsView(const std::string &module, const std::string &business_
 				break;
 			}
 		}
-		break;
 	}
 	return out;
 }

@@ -1032,7 +1032,9 @@ void TestMetadataQueriesTakeTheSchema() {
 	CHECK(Contains(ColumnsOfViews("CUSTOM", "V"), "WHERE owner = 'CUSTOM'"));
 	CHECK(Contains(PrimaryKeys("CUSTOM", "T"), "AND c.owner = 'CUSTOM'"));
 	CHECK(Contains(ForeignKeys("CUSTOM", "T"), "AND c.owner = 'CUSTOM'"));
-	CHECK(Contains(Indexes("CUSTOM", "T", true), "WHERE idx.owner = 'CUSTOM'"));
+	CHECK(Contains(Indexes("CUSTOM", "T", true), "WHERE idx.table_owner = 'CUSTOM'"));
+	// A function-based or descending unique index names a hidden SYS_NC column.
+	CHECK(Contains(Indexes("CUSTOM", "T", true), "idx.index_type = 'NORMAL' AND idx.status = 'VALID'"));
 	// And the reported schema, which would otherwise claim FUSION for rows that
 	// did not come from it.
 	CHECK(Contains(TablesAfter("CUSTOM", {}, "", "", 10), "'CUSTOM' AS TABLE_SCHEM"));
@@ -1046,7 +1048,7 @@ void TestMetadataQueriesTakeTheSchema() {
 	CHECK(Contains(ColumnsOfViews("O'BRIEN", "V"), "WHERE owner = 'O''BRIEN'"));
 	// The apostrophe is doubled, so the tail stays inside the literal instead of
 	// closing it and becoming another predicate.
-	CHECK(Contains(Indexes("X' OR 1=1--", "T", false), "idx.owner = 'X'' OR 1=1--'"));
+	CHECK(Contains(Indexes("X' OR 1=1--", "T", false), "idx.table_owner = 'X'' OR 1=1--'"));
 
 	// Nothing quietly falls back to the default once a schema is given.
 	CHECK(!Contains(PrimaryKeys("CUSTOM", "T"), "FUSION"));
@@ -1550,7 +1552,12 @@ void TestBreakerErrorIsInformative() {
 void TestHostOf() {
 	CHECK(ofquack::HostOf("https://fusion.example.com/xmlpserver/services/X?WSDL") == "fusion.example.com");
 	CHECK(ofquack::HostOf("http://fusion.example.com") == "fusion.example.com");
-	CHECK(ofquack::HostOf("https://fusion.example.com:443/path") == "fusion.example.com:443");
+	// The default port and the case of a name say nothing different.
+	CHECK(ofquack::HostOf("https://fusion.example.com:443/path") == "fusion.example.com");
+	CHECK(ofquack::HostOf("https://FA.Example.com/x") == "fa.example.com");
+	CHECK(ofquack::HostOf("https://fusion.example.com:8443/path") == "fusion.example.com:8443");
+	CHECK(ofquack::HostOf("http://fusion.example.com:443/path") == "fusion.example.com:443");
+	CHECK(ofquack::IsRetryableCurlError(16) && ofquack::IsRetryableCurlError(92));
 	// Credentials in the authority would otherwise leak into error messages.
 	CHECK(ofquack::HostOf("https://user:pass@fusion.example.com/x") == "fusion.example.com");
 }
@@ -2232,6 +2239,15 @@ void TestRodsViewResolvesThroughItsObjects() {
 	    "{\"$primary\":[\"id\"],\"zAlt\":[\"id\",\"code\"],\"byCode\":[\"code\"]}", "");
 	CHECK(ofquack::ResolveRodsView("m", "B", "v", {"id", "code"}, {nullable}).key == std::vector<std::string>({"code"}));
 	CHECK(ofquack::ResolveRodsView("m", "B", "v", {"id"}, {nullable}).key.empty());
+	// No key of the child usable: the parent's $primary still is.
+	const auto parent_key = ofquack::ParseRodsObject("{\"code\":{\"type\":\"string\",\"nullable\":false}}",
+	                                                 "{\"$primary\":[\"code\"]}", "");
+	const auto child_key = ofquack::ParseRodsObject("{\"id\":{\"type\":\"int64\"}}", "{\"$primary\":[\"id\"]}", "");
+	CHECK(ofquack::ResolveRodsView("m", "B", "v", {"id", "code"}, {child_key, parent_key}).key ==
+	      std::vector<std::string>({"code"}));
+	// ORDER SIBLINGS BY is the caller's order; a newline before ';' is trimmed.
+	CHECK(ofquack::HasOrderBy("SELECT * FROM t CONNECT BY PRIOR a = b ORDER SIBLINGS BY a"));
+	CHECK(ofquack::ApplyPagination("SELECT 1 FROM DUAL;\n", 0, 5) == "SELECT 1 FROM DUAL OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY");
 	// Two names DuckDB cannot tell apart.
 	const auto cased = ofquack::ParseRodsObject("{\"a\":{\"type\":\"string\"},\"A\":{\"type\":\"string\"}}", "", "");
 	CHECK(Throws([&]() { ofquack::ResolveRodsView("m", "B", "v", {"a", "A"}, {cased}); }));
@@ -2267,6 +2283,72 @@ void TestTokenCollectionScriptAsksForBossOnlyWithAScope() {
 	const auto with = ofquack::TokenCollectionScript("urn:opc:resource:fusion:p1:boss/");
 	CHECK(with.find("const bossScope = \"urn:opc:resource:fusion:p1:boss/\";") != std::string::npos);
 	CHECK(with.find("scopesfq=") != std::string::npos);
+}
+
+
+// ---------------------------------------------------------------------------
+// Review 10
+
+void TestOracleTypesNoDecimalHolds() {
+	using ofquack::InferredType;
+	using ofquack::MapOracleType;
+	using ofquack::NumberMode;
+	// FLOAT's precision is in bits and it holds fractions at any of them.
+	CHECK(MapOracleType("FLOAT", 126, 0, NumberMode::DOUBLE).type == InferredType::DOUBLE);
+	CHECK(MapOracleType("FLOAT", 9, 0, NumberMode::DOUBLE).type == InferredType::DOUBLE);
+	CHECK(MapOracleType("FLOAT", 126, 0, NumberMode::DOUBLE).lossy);
+	CHECK(MapOracleType("BINARY_DOUBLE", 0, 0, NumberMode::DECIMAL).type == InferredType::DOUBLE);
+	// Scales DECIMAL cannot hold are no declared scale.
+	CHECK(MapOracleType("NUMBER", 10, 40, NumberMode::DOUBLE).type == InferredType::DOUBLE);
+	CHECK(MapOracleType("NUMBER", 38, -10, NumberMode::DOUBLE).type == InferredType::DOUBLE);
+	CHECK(MapOracleType("NUMBER", 12, 2, NumberMode::DOUBLE).type == InferredType::DECIMAL);
+	// A zone or nanoseconds a TIMESTAMP would drop: left to inference.
+	CHECK(!MapOracleType("TIMESTAMP(6) WITH TIME ZONE", 0, 6, NumberMode::DOUBLE).known);
+	CHECK(!MapOracleType("TIMESTAMP(6) WITH LOCAL TIME ZONE", 0, 6, NumberMode::DOUBLE).known);
+	CHECK(!MapOracleType("TIMESTAMP(9)", 0, 9, NumberMode::DOUBLE).known);
+	CHECK(MapOracleType("TIMESTAMP(6)", 0, 6, NumberMode::DOUBLE).type == InferredType::TIMESTAMP);
+	CHECK(MapOracleType("DATE", 0, 0, NumberMode::DOUBLE).type == InferredType::TIMESTAMP);
+}
+
+void TestInferenceKeepsTextThatOnlyStartsLikeAType() {
+	using ofquack::InferredType;
+	CHECK(ofquack::InferColumnType({"2024-01-15 10:30:00 Job completed"}).type == InferredType::VARCHAR);
+	CHECK(ofquack::InferColumnType({"1234-56-78"}).type == InferredType::VARCHAR);
+	CHECK(ofquack::InferColumnType({"2024-01-15T25:00:00"}).type == InferredType::VARCHAR);
+	CHECK(ofquack::InferColumnType({"+14155551234"}).type == InferredType::VARCHAR);
+	CHECK(ofquack::InferColumnType({"2024-01-15"}).type == InferredType::DATE);
+	CHECK(ofquack::InferColumnType({"2024-01-15T10:30:00.123456"}).type == InferredType::TIMESTAMP);
+	CHECK(ofquack::InferColumnType({"2024-01-15T10:30:00+04:00"}).type == InferredType::TIMESTAMP);
+	CHECK(ofquack::InferColumnType({"-42"}).type == InferredType::INTEGER);
+}
+
+void TestSmallParsersReadWhatTheyAreGiven() {
+	CHECK(ofquack::json::StringField("{\"detail\":\"caf\\u00e9\"}", "detail") == "caf\xC3\xA9");
+	// exp written as a float; the claim parser needs no signature.
+	const std::string claims = "{\"exp\":1.7e9}";
+	const auto payload = base64_encode(reinterpret_cast<const unsigned char *>(claims.c_str()), claims.size());
+	CHECK(ofquack::ParseJwtClaims("e30." + payload + ".x").expires_at_epoch == 1700000000);
+}
+
+void TestXmlgenNamesDecode() {
+	CHECK(ofquack::DecodeXmlgenName("OBJ_x0023_") == "OBJ#");
+	CHECK(ofquack::DecodeXmlgenName("PLAIN") == "PLAIN");
+	CHECK(ofquack::QuotedXmlgenColumn("A_x0022_B") == "\"A\"\"B\"");
+}
+
+void TestWebSocketUrlRefusesAPortOutOfRange() {
+	std::string host, path;
+	uint16_t port = 0;
+	CHECK(!ofquack::ParseWebSocketUrl("ws://127.0.0.1:70000/x", host, port, path));
+	CHECK(!ofquack::ParseWebSocketUrl("ws://127.0.0.1:99999999999999999999/x", host, port, path));
+	CHECK(ofquack::ParseWebSocketUrl("ws://127.0.0.1:9222/devtools", host, port, path) && port == 9222);
+}
+
+void TestColumnsByTableIdsPagesByAUniqueOrder() {
+	const auto sql = ofquack::metadata::ColumnsByTableIds("FUSION", {"1"});
+	CHECK(sql.find("c.application_id = t.application_id") != std::string::npos);
+	CHECK(sql.find("ORDER BY c.table_id, COALESCE(c.column_sequence, c.column_id), c.application_id, c.column_id") !=
+	      std::string::npos);
 }
 
 struct TestCase {
@@ -2362,6 +2444,12 @@ const TestCase TESTS[] = {
     {"rods rows are read by name", TestRodsRowsAreReadByName},
     {"rods view resolves through its objects", TestRodsViewResolvesThroughItsObjects},
     {"rods catalog sql", TestRodsCatalogSql},
+    {"oracle types no decimal holds", TestOracleTypesNoDecimalHolds},
+    {"inference keeps text that only starts like a type", TestInferenceKeepsTextThatOnlyStartsLikeAType},
+    {"xmlgen names decode", TestXmlgenNamesDecode},
+    {"small parsers read what they are given", TestSmallParsersReadWhatTheyAreGiven},
+    {"websocket url refuses a port out of range", TestWebSocketUrlRefusesAPortOutOfRange},
+    {"columns by table ids pages by a unique order", TestColumnsByTableIdsPagesByAUniqueOrder},
     {"breaker opens after consecutive failures", TestBreakerOpensAfterConsecutiveFailures},
     {"breaker resets on success", TestBreakerResetsOnSuccess},
     {"breaker probes after recovery window", TestBreakerProbesAfterRecoveryWindow},

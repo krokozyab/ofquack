@@ -16,6 +16,9 @@ struct FusionColumn {
 	//! dictionary. Filters are never pushed on such a column: the comparison
 	//! Oracle would perform and the one DuckDB would perform need not agree.
 	bool type_from_dictionary = false;
+	//! The type is this extension's choice for a NUMBER declared without
+	//! precision, and can round: such a column groups and sums apart from Oracle.
+	bool lossy = false;
 };
 
 //! The filters DuckDB handed a scan, split between Oracle and the scan.

@@ -56,12 +56,25 @@ std::string Unescape(const std::string &escaped) {
 			text.push_back('\f');
 			break;
 		case 'u': {
-			// Only the ASCII range is decoded; anything else is left alone,
-			// since none of the fields read here carry non-ASCII text.
+			// As UTF-8: an error message from BOSS or an identity provider can
+			// carry any letter. A surrogate pair stays as it is written.
 			if (i + 4 < escaped.size()) {
 				const auto code = std::strtol(escaped.substr(i + 1, 4).c_str(), nullptr, 16);
-				if (code > 0 && code < 128) {
+				if (code > 0 && code < 0x80) {
 					text.push_back(static_cast<char>(code));
+					i += 4;
+					break;
+				}
+				if (code >= 0x80 && code < 0x800) {
+					text.push_back(static_cast<char>(0xC0 | (code >> 6)));
+					text.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+					i += 4;
+					break;
+				}
+				if (code >= 0x800 && (code < 0xD800 || code > 0xDFFF)) {
+					text.push_back(static_cast<char>(0xE0 | (code >> 12)));
+					text.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+					text.push_back(static_cast<char>(0x80 | (code & 0x3F)));
 					i += 4;
 					break;
 				}

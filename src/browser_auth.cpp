@@ -93,7 +93,8 @@ std::string TokenCollectionScript(const std::string &boss_scope) {
       expiresIn: data.expires_in || 0
     };
     const bossScope = BOSS_SCOPE;
-    if (bossScope) {
+    // A failure here must not cost the Fusion token already in hand.
+    if (bossScope) try {
       // A fresh anti-CSRF token, as the JDBC driver asks one right before this relay.
       const bossCsrf = await (await fetch('/fscmRestApi/anticsrf', {
         method: 'GET', credentials: 'same-origin', cache: 'no-store', headers: {'Accept': 'application/json'}
@@ -108,6 +109,8 @@ std::string TokenCollectionScript(const std::string &boss_scope) {
       result.bossToken = boss.access_token || '';
       result.bossExpiresIn = boss.expires_in || 0;
       result.bossStatus = String(bossResponse.status);
+    } catch (error) {
+      result.bossStatus = 'error: ' + String(error);
     }
     return result;
   } catch (error) {
@@ -279,6 +282,10 @@ BrowserAuthResult PollForToken(WebSocket &socket, const BrowserAuthSettings &set
 		while (std::chrono::steady_clock::now() < poll_until) {
 			std::string message;
 			if (!socket.ReceiveText(message, 500)) {
+				if (socket.Closed()) {
+					// Returns at once from now on: waiting out the poll would spin.
+					throw RetryableError("The browser closed the debugging connection before the sign-in completed");
+				}
 				continue;
 			}
 			if (json::StringField(message, "status") != "success") {
@@ -332,7 +339,15 @@ BrowserAuthResult AuthenticateThroughBrowser(const BrowserAuthSettings &settings
 	}
 
 	auto profile_dir = settings.profile_dir;
-	if (profile_dir.empty()) {
+	if (settings.use_temp_profile) {
+		// Nothing remembered between sign-ins: a profile of its own each time.
+		const auto home = HomeDirectory();
+		if (home.empty()) {
+			throw PermanentError("Could not locate a home directory for the browser profile");
+		}
+		EnsureDirectory(home + "/.fusion_scanner");
+		profile_dir = home + "/.fusion_scanner/chrome-profile-temp-" + std::to_string(FindFreeLoopbackPort());
+	} else if (profile_dir.empty()) {
 		const auto home = HomeDirectory();
 		if (home.empty()) {
 			throw PermanentError("Could not locate a home directory for the browser profile");
