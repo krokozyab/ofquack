@@ -161,10 +161,11 @@ ofquack::RodsView DescribeRodsView(ofquack::FusionTransport &transport, const of
 			break;
 		}
 		chain.push_back(ofquack::ParseRodsObject(Cell(rows[0], "F"), Cell(rows[0], "K"), Cell(rows[0], "I")));
-		if (!chain.back().inherits) {
+		const auto &parent = chain.back().inherits;
+		if (!parent.has_value()) {
 			break;
 		}
-		at = *chain.back().inherits;
+		at = parent.value();
 	}
 	auto resolved = ofquack::ResolveRodsView(module, business_object, view, names, chain);
 	if (resolved.fields.empty()) {
@@ -427,6 +428,7 @@ void RodsFetchPage(ClientContext &context, const RodsBindData &bind_data, RodsSc
 		request_context.principal = bind_data.boss_principal;
 		response = state.transport->ExtractRods(body, request_context);
 		std::vector<std::string> types;
+		types.reserve(state.read.columns.size());
 		for (const auto &column : state.read.columns) {
 			types.push_back(bind_data.view.Field(column)->type);
 		}
@@ -442,9 +444,9 @@ void RodsFetchPage(ClientContext &context, const RodsBindData &bind_data, RodsSc
 		state.done = true;
 	} else if (!state.read.by_key) {
 		// Pages of a read with no order may repeat and skip rows.
-		throw IOException("RODS: view '%s' has no key to page by, and its read filled a whole page of %llu rows, "
+		throw IOException("RODS: view '%s' has no key to page by, and its read filled a whole page of %s rows, "
 		                  "so it may hold only part of the result. Narrow it with a filter",
-		                  bind_data.view.view, static_cast<unsigned long long>(ofquack::RODS_PAGE_ROWS));
+		                  bind_data.view.view, std::to_string(ofquack::RODS_PAGE_ROWS));
 	}
 	std::set<string> keys;
 	for (const auto &row : state.read.by_key ? state.page : decltype(state.page)()) {

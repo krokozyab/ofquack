@@ -383,7 +383,7 @@ std::vector<std::vector<std::optional<std::string>>> ParseRodsRows(const std::st
 			}
 			seen[index] = true;
 			if (kinds[m] != 'z' && !FitsType(kinds[m], member.second.value_or(""), types[index])) {
-				throw PermanentError("RODS: BOSS returned " + member.first + " = " + member.second->substr(0, 50) +
+				throw PermanentError("RODS: BOSS returned " + member.first + " = " + member.second.value_or("").substr(0, 50) +
 				                     ", which is no " + types[index]);
 			}
 			row[index] = std::move(member.second);
