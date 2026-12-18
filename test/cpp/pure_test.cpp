@@ -2256,6 +2256,19 @@ void TestRodsViewResolvesThroughItsObjects() {
 	CHECK(Throws([&]() { ofquack::ResolveRodsView("m", "B", "v", {"a", "A"}, {cased}); }));
 }
 
+void TestRodsViewsAreNamedApart() {
+	const std::string base = "build/model/self/modules/";
+	const auto views = ofquack::NameRodsViews({base + "m1/businessObjects/A/views/lines", base + "m2/businessObjects/A/views/lines",
+	                                           base + "m2/businessObjects/B/views/Lines", base + "m3/businessObjects/C/views/uom",
+	                                           base + "m3/businessObjects/C/bo"});
+	CHECK(views.size() == 4);
+	CHECK(views[0].name == "lines__m1");
+	// Same view and module twice (case aside): the business object too.
+	CHECK(views[1].name == "lines__m2__A" && views[2].name == "Lines__m2__B");
+	CHECK(views[3].name == "uom" && views[3].Qualified() == "m3.C.uom");
+	CHECK(ofquack::RodsViewsSql("o", "7").find("COUNT(*) OVER () N") != std::string::npos);
+}
+
 void TestRodsCatalogSql() {
 	// A live instance lists a view's fields as an array of names.
 	CHECK(ofquack::RodsViewFieldNames("[\"id\",\"code\",{\"lines\":[\"x\"]}]") == std::vector<std::string>({"id", "code"}));
@@ -2562,6 +2575,7 @@ const TestCase TESTS[] = {
     {"rods rows are read by name", TestRodsRowsAreReadByName},
     {"rods view resolves through its objects", TestRodsViewResolvesThroughItsObjects},
     {"rods catalog sql", TestRodsCatalogSql},
+    {"rods views are named apart", TestRodsViewsAreNamedApart},
     {"oracle types no decimal holds", TestOracleTypesNoDecimalHolds},
     {"inference keeps text that only starts like a type", TestInferenceKeepsTextThatOnlyStartsLikeAType},
     {"xmlgen names decode", TestXmlgenNamesDecode},

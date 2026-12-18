@@ -74,6 +74,28 @@ std::string RodsViewSql(const std::string &origin, const std::string &deployment
 std::string RodsObjectSql(const std::string &origin, const std::string &deployment, const std::string &module,
                           const std::string &business_object);
 
+//! Every RODS view of the deployment, path P and their number N (each read of
+//! it costs a filter over every object's JSON), ordered by path so it pages.
+std::string RodsViewsSql(const std::string &origin, const std::string &deployment);
+
+//! A view as an attached catalog names it.
+struct RodsListedView {
+	std::string name; //!< the view's name, with __module (then __businessObject) when names repeat
+	std::string module;
+	std::string business_object;
+	std::string view;
+
+	//! module.businessObject.view: what DescribeRodsView takes to find exactly it.
+	std::string Qualified() const {
+		return module + "." + business_object + "." + view;
+	}
+};
+
+//! Names for the views of `paths`, sorted: a name repeated across modules gets
+//! __module, and one still repeated __businessObject too (as the JDBC driver
+//! names them). Paths of another shape are left out.
+std::vector<RodsListedView> NameRodsViews(const std::vector<std::string> &paths);
+
 //! module, business object and view of a view's path; false for another shape.
 bool SplitRodsViewPath(const std::string &path, std::string &module, std::string &business_object, std::string &view);
 

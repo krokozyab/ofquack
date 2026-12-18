@@ -502,8 +502,17 @@ its own HttpClient, no BI Publisher cookie). Load-bearing, each checked live by 
   described by the nearest BusinessObject up `$.inherits.from` (≤ 10).
 
 **Verified live on dev1** (2026-12-18): sign-in with the BOSS token, a view described and read, types,
-text `=`/`IN` and an inline date sent, a local filter, a count matching BI Publisher's. Not done: an `ATTACH` schema, a view listing, OAuth tokens
-for BOSS, pushing `count(*)`.
+text `=`/`IN` and an inline date sent, a local filter, a count matching BI Publisher's; the
+`rods` schema listing 4,596 views and a join with `main`. Not done: OAuth tokens for BOSS,
+pushing `count(*)`.
+
+The `rods` schema of an attached catalog (`MakeRodsViewGenerator`, `RodsViewEntry`) exists only
+when the secret has `BOSS_POD`. Its listing is `oracle_fusion_rods_views()`'s, cached as a table
+list under `EndpointKey(config, "rods", principal)` and held in the generator's memory: a schema
+scan creates an entry per name, and reading the cache per entry made `duckdb_tables()` take 15 s.
+The listing is one request with `COUNT(*) OVER ()`: each read filters every object's JSON, and paging
+by `OFFSET` took four minutes. Entries carry a placeholder column until `GetScanFunction` reads
+the view's fields.
 
 ## Still outstanding
 

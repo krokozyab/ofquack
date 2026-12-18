@@ -31,6 +31,7 @@
 #include "ofquack/metadata_functions.hpp"
 #include "ofquack/oracle_type_map.hpp"
 #include "ofquack/sql_rewrite.hpp"
+#include "ofquack/rods_function.hpp"
 #include "ofquack/secured_views.hpp"
 #include "ofquack/transport.hpp"
 #include "ofquack/xml_report.hpp"
@@ -1177,6 +1178,9 @@ private:
 	std::shared_ptr<FusionAttachedState> state;
 };
 
+//! The schema of an attached catalog that holds the RODS views.
+const char *const RODS_SCHEMA = "rods";
+
 class FusionCatalog : public DuckCatalog {
 public:
 	FusionCatalog(AttachedDatabase &db, std::shared_ptr<FusionAttachedState> state_p)
@@ -1196,6 +1200,17 @@ public:
 		auto table_generator = make_uniq<FusionTableGenerator>(*this, schema, state);
 		generator = table_generator.get();
 		schema.GetCatalogSet(CatalogType::TABLE_ENTRY).SetDefaultGenerator(std::move(table_generator));
+		// The business object views, when the secret says where BOSS is.
+		if (!state->options.sso.boss_scope.empty()) {
+			CreateSchemaInfo info;
+			info.SetQualifiedName(QualifiedName({Identifier(RODS_SCHEMA)}, Identifier()));
+			info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
+			CreateSchema(transaction, info);
+			auto &rods = GetSchema(transaction, RODS_SCHEMA).Cast<DuckSchemaEntry>();
+			auto views = MakeRodsViewGenerator(*this, rods, state->config, state->options, state->principal);
+			rods_generator = views.get();
+			rods.GetCatalogSet(CatalogType::TABLE_ENTRY).SetDefaultGenerator(std::move(views));
+		}
 	}
 
 	//! Every entry lookup passes through here first, which makes it the place
@@ -1216,6 +1231,9 @@ public:
 		if (generator) {
 			generator->created_all_entries = false;
 		}
+		if (rods_generator) {
+			rods_generator->created_all_entries = false;
+		}
 		return DuckCatalog::LookupSchema(transaction, schema_lookup, if_not_found);
 	}
 
@@ -1232,16 +1250,19 @@ public:
 		if (generator) {
 			generator->created_all_entries = false;
 		}
+		if (rods_generator) {
+			rods_generator->created_all_entries = false;
+		}
 		DuckCatalog::ScanSchemas(context, std::move(callback));
 	}
 
 	optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) override {
 		// DuckCatalog::Initialize creates `main` through this very method, so
 		// refusing unconditionally would refuse our own construction.
-		if (info.SchemaName() == DEFAULT_SCHEMA) {
+		if (info.SchemaName() == DEFAULT_SCHEMA || info.SchemaName() == RODS_SCHEMA) {
 			return DuckCatalog::CreateSchema(transaction, info);
 		}
-		throw NotImplementedException("ofquack exposes a single schema and cannot create another");
+		throw NotImplementedException("ofquack exposes its own schemas and cannot create another");
 	}
 
 	void DropSchema(ClientContext &, DropInfo &) override {
@@ -1281,6 +1302,7 @@ private:
 	std::shared_ptr<FusionAttachedState> state;
 	//! Owned by the table CatalogSet; kept here to reset its flag on lookup.
 	optional_ptr<FusionTableGenerator> generator;
+	optional_ptr<DefaultGenerator> rods_generator;
 };
 
 // ---------------------------------------------------------------------------

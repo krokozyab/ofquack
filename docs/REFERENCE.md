@@ -328,6 +328,22 @@ WHERE periodName = 'Dec-26' AND accountingDate >= DATE '2026-12-01';
   expires (about an hour), run `fusion_scanner_sso_login(force := true)` again.
   `fusion_scanner_sso_status()` shows when (`boss_expires_at`).
 - A view's name alone, or `module.businessObject.view` when several modules have it.
+
+### `oracle_fusion_rods_views()` and the `rods` schema of `ATTACH`
+
+```sql
+ATTACH 'fusion' AS f (TYPE oracle_fusion);            -- a secret with BOSS_POD
+SELECT * FROM oracle_fusion_rods_views();              -- reads and caches the list
+SELECT * FROM f.rods.journalLinesExtract WHERE periodName = 'Dec-26';
+```
+
+A catalog attached from a secret with `BOSS_POD` has a schema `rods` beside `main`, holding
+the deployment's RODS views. `oracle_fusion_rods_views(refresh := false)` reads their list from
+Oracle's BOSS metadata in one request (about 4,600 views on a dev instance) and caches it on disk;
+the schema lists what is cached. A name repeated across modules is `view__module`, and
+`view__module__businessObject` when that still repeats. A view is read as with
+`oracle_fusion_rods`: its fields are read when it is first queried, so `DESCRIBE` of a view
+never queried shows a placeholder column.
 - **Sent to BOSS:** the columns read, and `=`/`IN` on text, `=`, `<`, `<=`, `>`,
   `>=`, `IN` (and so `BETWEEN`) on whole numbers and dates. Everything else is
   applied by DuckDB.

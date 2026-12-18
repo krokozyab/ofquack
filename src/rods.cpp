@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
+#include <map>
 #include <set>
 #include <stdexcept>
 
@@ -142,6 +144,47 @@ std::string RodsViewSql(const std::string &origin, const std::string &deployment
 	       Deployment(origin, deployment) +
 	       " AND c.metadata_type = 'BusinessView'" + path +
 	       " AND json_value(c.content_json FORMAT JSON, '$.dataStore.type') = 'rods'";
+}
+
+std::string RodsViewsSql(const std::string &origin, const std::string &deployment) {
+	return "SELECT c.path P, COUNT(*) OVER () N" + Deployment(origin, deployment) +
+	       " AND c.metadata_type = 'BusinessView' AND json_value(c.content_json FORMAT JSON, '$.dataStore.type') = "
+	       "'rods' ORDER BY c.path";
+}
+
+std::vector<RodsListedView> NameRodsViews(const std::vector<std::string> &paths) {
+	std::vector<RodsListedView> views;
+	for (const auto &path : paths) {
+		RodsListedView listed;
+		if (SplitRodsViewPath(path, listed.module, listed.business_object, listed.view)) {
+			views.push_back(std::move(listed));
+		}
+	}
+	const auto lower = [](std::string text) {
+		std::transform(text.begin(), text.end(), text.begin(),
+		               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		return text;
+	};
+	const auto repeated = [&](const std::function<std::string(const RodsListedView &)> &name_of) {
+		std::map<std::string, int> counts;
+		for (const auto &view : views) {
+			counts[lower(name_of(view))]++;
+		}
+		return counts;
+	};
+	const auto by_view = repeated([](const RodsListedView &v) { return v.view; });
+	for (auto &view : views) {
+		view.name = by_view.at(lower(view.view)) == 1 ? view.view : view.view + "__" + view.module;
+	}
+	const auto by_name = repeated([](const RodsListedView &v) { return v.name; });
+	for (auto &view : views) {
+		if (by_name.at(lower(view.name)) > 1) {
+			view.name += "__" + view.business_object;
+		}
+	}
+	std::sort(views.begin(), views.end(),
+	          [&](const RodsListedView &a, const RodsListedView &b) { return lower(a.name) < lower(b.name); });
+	return views;
 }
 
 std::string RodsObjectSql(const std::string &origin, const std::string &deployment, const std::string &module,

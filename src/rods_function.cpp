@@ -2,6 +2,11 @@
 
 #include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/storage/table_storage_info.hpp"
+#include "ofquack/sql_rewrite.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/catalog/default/default_generator.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -21,7 +26,9 @@
 #include "ofquack/rods.hpp"
 #include "ofquack/token_cache.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <set>
@@ -182,6 +189,8 @@ struct RodsBindData : public TableFunctionData {
 	string principal;
 	//! Whose BOSS token the read began with; every page is asked as them.
 	string boss_principal;
+	//! Set when the read is of an attached catalog's rods schema.
+	optional_ptr<TableCatalogEntry> table_entry;
 	ofquack::RodsView view;
 	vector<FusionColumn> columns;
 };
@@ -335,14 +344,13 @@ struct RodsScanState : public GlobalTableFunctionState {
 	}
 };
 
-unique_ptr<FunctionData> RodsBind(ClientContext &context, TableFunctionBindInput &input,
-                                  vector<LogicalType> &return_types, vector<Identifier> &names) {
-	if (input.inputs.empty() || input.inputs[0].IsNull()) {
-		throw BinderException("oracle_fusion_rods needs a view name");
-	}
-	const auto name = StringValue::Get(input.inputs[0]);
+//! A view's fields and whose tokens read it: shared by the function and the
+//! attached schema.
+unique_ptr<RodsBindData> BindRodsView(ClientContext &context, const ofquack::FusionConfig &config,
+                                      const FusionScanOptions &options, const string &name) {
 	auto bind_data = make_uniq<RodsBindData>();
-	bind_data->config = ResolveFusionConfig(context, input.named_parameters, bind_data->options);
+	bind_data->config = config;
+	bind_data->options = options;
 	RequireUsableCredentials(bind_data->config);
 	const auto host = ofquack::HostOf(bind_data->config.endpoint);
 	const auto boss_token = ofquack::TokenCache::Get().Lookup(ofquack::RodsTokenKey(host));
@@ -364,13 +372,26 @@ unique_ptr<FunctionData> RodsBind(ClientContext &context, TableFunctionBindInput
 		throw IOException("RODS: Oracle's BOSS metadata for '%s' could not be read: %s", name, error.what());
 	}
 	for (const auto &field : bind_data->view.fields) {
-		names.emplace_back(field.name);
-		return_types.push_back(RodsLogicalType(field.type));
 		FusionColumn column;
 		column.name = field.name;
-		column.type = return_types.back();
+		column.type = RodsLogicalType(field.type);
 		column.type_from_dictionary = true;
 		bind_data->columns.push_back(column);
+	}
+	return bind_data;
+}
+
+unique_ptr<FunctionData> RodsBind(ClientContext &context, TableFunctionBindInput &input,
+                                  vector<LogicalType> &return_types, vector<Identifier> &names) {
+	if (input.inputs.empty() || input.inputs[0].IsNull()) {
+		throw BinderException("oracle_fusion_rods needs a view name");
+	}
+	FusionScanOptions options;
+	const auto config = ResolveFusionConfig(context, input.named_parameters, options);
+	auto bind_data = BindRodsView(context, config, options, StringValue::Get(input.inputs[0]));
+	for (const auto &column : bind_data->columns) {
+		names.emplace_back(column.name);
+		return_types.push_back(column.type);
 	}
 	return std::move(bind_data);
 }
@@ -529,7 +550,292 @@ void RodsScan(ClientContext &context, TableFunctionInput &data, DataChunk &outpu
 	}
 }
 
+
+// ---------------------------------------------------------------------------
+// The views of the deployment, and the rods schema of an attached catalog
+// ---------------------------------------------------------------------------
+
+//! Rows a page of the view listing asks for: paths are short, and there are
+//! a few thousand of them.
+constexpr uint64_t RODS_LISTING_PAGE_ROWS = 2000;
+const char *const RODS_UNREAD_COLUMN = "rods_fields_not_read_yet";
+
+string RodsListKey(const ofquack::FusionConfig &config, const string &principal) {
+	return EndpointKey(config, "rods", principal);
+}
+
+std::vector<ofquack::RodsListedView> ListedFromCache(const std::vector<ofquack::TableInfo> &tables) {
+	std::vector<ofquack::RodsListedView> views;
+	for (const auto &table : tables) {
+		ofquack::RodsListedView view;
+		view.name = table.name;
+		const auto first = table.remarks.find('.');
+		const auto second = first == string::npos ? first : table.remarks.find('.', first + 1);
+		if (second == string::npos) {
+			continue;
+		}
+		view.module = table.remarks.substr(0, first);
+		view.business_object = table.remarks.substr(first + 1, second - first - 1);
+		view.view = table.remarks.substr(second + 1);
+		views.push_back(std::move(view));
+	}
+	return views;
+}
+
+//! The deployment's RODS views: from the metadata cache, else read through the
+//! report page by page and checked against Oracle's own count, then cached.
+std::vector<ofquack::RodsListedView> ListRodsViews(ClientContext &context, const ofquack::FusionConfig &config,
+                                                   const string &principal, bool refresh) {
+	auto &cache = MetadataCache::Get();
+	const auto key = RodsListKey(config, principal);
+	std::vector<ofquack::TableInfo> cached;
+	if (!refresh && cache.TryGetTables(key, 0, cached)) {
+		return ListedFromCache(cached);
+	}
+	const auto origin = Origin(config);
+	auto transport = ofquack::CreateTransport(config);
+	const auto request_context = RodsContext(context, principal);
+	const auto deployment = RodsDeployment(*transport, request_context, key, origin);
+	// One request when the answer fits, since each one filters every object's
+	// JSON; a cut answer is continued in pages from where it stopped.
+	std::vector<string> paths;
+	int64_t expected = -1;
+	const auto listing = ofquack::RodsViewsSql(origin, deployment);
+	auto page = ofquack::RunMetadataQuery(*transport, request_context, listing);
+	for (uint64_t offset = 0;;) {
+		for (const auto &row : page.rows) {
+			paths.push_back(Cell(row, "P"));
+			expected = std::atoll(Cell(row, "N").c_str());
+		}
+		offset += page.rows.size();
+		if (!page.truncated && offset > 0 && page.rows.size() >= static_cast<size_t>(expected)) {
+			break;
+		}
+		if (page.rows.empty()) {
+			break;
+		}
+		page = ofquack::RunMetadataQuery(*transport, request_context,
+		                                 ofquack::ApplyPagination(listing, offset, RODS_LISTING_PAGE_ROWS));
+	}
+	if (expected >= 0 && static_cast<int64_t>(paths.size()) < expected) {
+		throw ofquack::PermanentError("RODS: the view listing returned " + std::to_string(paths.size()) + " of the " +
+		                              std::to_string(expected) + " views Oracle counts");
+	}
+	auto views = ofquack::NameRodsViews(paths);
+	std::vector<ofquack::TableInfo> tables;
+	tables.reserve(views.size());
+	for (const auto &view : views) {
+		tables.push_back({view.name, "VIEW", view.Qualified(), ""});
+	}
+	cache.PutTables(key, tables, static_cast<int64_t>(tables.size()));
+	return views;
+}
+
+struct RodsViewsBindData : public TableFunctionData {
+	std::vector<ofquack::RodsListedView> views;
+};
+
+struct RodsViewsState : public GlobalTableFunctionState {
+	idx_t offset = 0;
+};
+
+unique_ptr<FunctionData> RodsViewsBind(ClientContext &context, TableFunctionBindInput &input,
+                                       vector<LogicalType> &return_types, vector<Identifier> &names) {
+	FusionScanOptions options;
+	const auto config = ResolveFusionConfig(context, input.named_parameters, options);
+	RequireUsableCredentials(config);
+	const auto refresh = input.named_parameters.find("refresh");
+	auto bind_data = make_uniq<RodsViewsBindData>();
+	try {
+		bind_data->views = ListRodsViews(context, config, CachePrincipal(config),
+		                                 refresh != input.named_parameters.end() && !refresh->second.IsNull() &&
+		                                     refresh->second.GetValue<bool>());
+	} catch (const ofquack::FusionError &error) {
+		ThrowFusionError(error);
+	}
+	names = {"view_name", "module", "business_object", "view"};
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+	return std::move(bind_data);
+}
+
+unique_ptr<GlobalTableFunctionState> RodsViewsInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<RodsViewsState>();
+}
+
+void RodsViewsScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	const auto &views = data.bind_data->Cast<RodsViewsBindData>().views;
+	auto &state = data.global_state->Cast<RodsViewsState>();
+	const auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, views.size() - state.offset);
+	for (idx_t row = 0; row < count; row++) {
+		const auto &view = views[state.offset + row];
+		output.data[0].SetValue(row, Value(view.name));
+		output.data[1].SetValue(row, Value(view.module));
+		output.data[2].SetValue(row, Value(view.business_object));
+		output.data[3].SetValue(row, Value(view.view));
+	}
+	output.SetChildCardinality(count);
+	state.offset += count;
+}
+
+optional_ptr<TableCatalogEntry> RodsTableEntryOf(optional_ptr<const FunctionData> bind_data) {
+	return bind_data->Cast<RodsBindData>().table_entry;
+}
+
+TableFunction RodsScanFunction() {
+	TableFunction function({}, RodsScan, nullptr, RodsInit);
+	function.name = "fusion_scanner_rods_scan";
+	function.projection_pushdown = true;
+	function.filter_pushdown = true;
+	function.get_table_entry = RodsTableEntryOf;
+	return function;
+}
+
+//! A view in an attached catalog's rods schema. Created with a placeholder
+//! column, like a lazily listed table: its fields cost requests, and a listing
+//! creates an entry for each of thousands of views.
+class RodsViewEntry : public TableCatalogEntry {
+public:
+	RodsViewEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info, ofquack::FusionConfig config_p,
+	              FusionScanOptions options_p, string target_p)
+	    : TableCatalogEntry(catalog, schema, info), columns(std::move(info.columns)), config(std::move(config_p)),
+	      options(std::move(options_p)), target(std::move(target_p)) {
+	}
+
+	const ColumnList &GetColumns() const override {
+		return columns;
+	}
+
+	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override {
+		auto bind = BindRodsView(context, config, options, target);
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			if (unresolved) {
+				ColumnList read;
+				for (const auto &column : bind->columns) {
+					read.AddColumn(ColumnDefinition(Identifier(column.name), column.type));
+				}
+				columns = std::move(read);
+				unresolved = false;
+			} else if (columns.LogicalColumnCount() != bind->columns.size()) {
+				// The binder maps column ids by the list it saw first.
+				throw BinderException("RODS view %s changed since it was first read; DETACH and ATTACH again", name);
+			}
+		}
+		bind->table_entry = this;
+		bind_data = std::move(bind);
+		return RodsScanFunction();
+	}
+
+	TableStorageInfo GetStorageInfo(ClientContext &) override {
+		return {};
+	}
+	virtual_column_map_t GetVirtualColumns() const override {
+		return {};
+	}
+	vector<column_t> GetRowIdColumns() const override {
+		return {};
+	}
+	unique_ptr<BaseStatistics> GetStatistics(ClientContext &, column_t) override {
+		return nullptr;
+	}
+	DataTable &GetStorage() override {
+		throw NotImplementedException("RODS view \"%s\" has no local storage", name);
+	}
+	void OnDrop() override {
+		throw NotImplementedException("RODS view \"%s\" cannot be dropped: ofquack is read-only", name);
+	}
+
+private:
+	std::mutex lock;
+	ColumnList columns;
+	ofquack::FusionConfig config;
+	FusionScanOptions options;
+	//! What DescribeRodsView finds it by: module.businessObject.view, or the
+	//! name as written when the views were never listed.
+	string target;
+	std::atomic<bool> unresolved {true};
+};
+
+class RodsViewGenerator : public DefaultGenerator {
+public:
+	RodsViewGenerator(Catalog &catalog, SchemaCatalogEntry &schema_p, ofquack::FusionConfig config_p,
+	                  FusionScanOptions options_p, string principal)
+	    : DefaultGenerator(catalog), schema(schema_p), config(std::move(config_p)), options(std::move(options_p)),
+	      key(RodsListKey(config, principal)) {
+	}
+
+	//! From the cache only: no ClientContext here to cancel a read with.
+	//! oracle_fusion_rods_views() reads the listing into it.
+	vector<Identifier> GetDefaultEntries() override {
+		std::lock_guard<std::mutex> guard(lock);
+		Load();
+		vector<Identifier> names;
+		names.reserve(listed.size());
+		for (const auto &view : listed) {
+			names.emplace_back(view.second.first);
+		}
+		return names;
+	}
+
+	//! Asked only about names in this schema, so any name is taken: one the
+	//! listing does not know is looked for as a view when it is read.
+	unique_ptr<CatalogEntry> CreateDefaultEntry(ClientContext &, const Identifier &entry_name) override {
+		const auto wanted = entry_name.GetIdentifierName();
+		auto entry_label = wanted;
+		auto target = wanted;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			Load();
+			const auto found = listed.find(StringUtil::Upper(wanted));
+			if (found != listed.end()) {
+				entry_label = found->second.first;
+				target = found->second.second;
+			}
+		}
+		CreateTableInfo info(schema, Identifier(entry_label));
+		info.columns.AddColumn(ColumnDefinition(Identifier(RODS_UNREAD_COLUMN), LogicalType::VARCHAR));
+		info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
+		return make_uniq<RodsViewEntry>(catalog, schema, info, config, options, target);
+	}
+
+private:
+	//! The listing in memory, read again only when the cache's changes: a
+	//! listing creates an entry for each of thousands of names.
+	void Load() {
+		auto &cache = MetadataCache::Get();
+		const auto revision = cache.TablesRevision(key);
+		if (loaded && revision == loaded_revision) {
+			return;
+		}
+		listed.clear();
+		std::vector<ofquack::TableInfo> cached;
+		if (cache.TryGetTables(key, 0, cached)) {
+			for (const auto &table : cached) {
+				listed.emplace(StringUtil::Upper(table.name), std::make_pair(table.name, table.remarks));
+			}
+		}
+		loaded = true;
+		loaded_revision = revision;
+	}
+
+	SchemaCatalogEntry &schema;
+	ofquack::FusionConfig config;
+	FusionScanOptions options;
+	string key;
+	std::mutex lock;
+	//! Upper-cased name to (name, module.businessObject.view).
+	std::map<string, std::pair<string, string>> listed;
+	bool loaded = false;
+	uint64_t loaded_revision = 0;
+};
+
 } // namespace
+
+unique_ptr<DefaultGenerator> MakeRodsViewGenerator(Catalog &catalog, SchemaCatalogEntry &schema,
+                                                    const ofquack::FusionConfig &config,
+                                                    const FusionScanOptions &options, const string &principal) {
+	return make_uniq<RodsViewGenerator>(catalog, schema, config, options, principal);
+}
 
 void RegisterFusionRodsFunction(ExtensionLoader &loader) {
 	TableFunction function("oracle_fusion_rods", {LogicalType::VARCHAR}, RodsScan, RodsBind, RodsInit);
@@ -540,6 +846,15 @@ void RegisterFusionRodsFunction(ExtensionLoader &loader) {
 	                   {"Reads a Fusion business object view (RODS) through BOSS, with the BOSS token the browser "
 	                    "sign-in got for the secret's BOSS_POD. Columns and filters it can are sent to BOSS.",
 	                    "SELECT * FROM oracle_fusion_rods('journalLinesExtract') WHERE periodName = 'Dec-26'",
+	                    {"oracle_fusion", "rods"}});
+
+	TableFunction views("oracle_fusion_rods_views", {}, RodsViewsScan, RodsViewsBind, RodsViewsInit);
+	AddFusionNamedParameters(views);
+	AddNamedParameter(views, "refresh", LogicalType::BOOLEAN);
+	RegisterDocumented(loader, std::move(views), {},
+	                   {"Lists the RODS views of the environment's BOSS deployment, from Oracle's own metadata, and "
+	                    "caches the list: an attached catalog's rods schema shows what it holds.",
+	                    "SELECT * FROM oracle_fusion_rods_views() WHERE view_name LIKE 'journal%'",
 	                    {"oracle_fusion", "rods"}});
 }
 

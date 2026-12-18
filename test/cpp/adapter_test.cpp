@@ -4229,7 +4229,13 @@ public:
 	std::string Execute(const std::string &sql, const RequestContext &) override {
 		script.executed_sql.push_back(sql);
 		std::string row;
-		if (sql.find("fnd_boss_deployments") != std::string::npos) {
+		if (sql.find("ORDER BY c.path") != std::string::npos) {
+			if (AsksForALaterPage(sql)) {
+				return MakeSoapResponse(MakeReportXML("&lt;ROWSET/&gt;"));
+			}
+			row = "&lt;P&gt;build/model/self/modules/oraErp/businessObjects/JournalLine/views/journalLinesExtract&lt;/P&gt;"
+			      "&lt;N&gt;1&lt;/N&gt;";
+		} else if (sql.find("fnd_boss_deployments") != std::string::npos) {
 			row = "&lt;ID&gt;42&lt;/ID&gt;";
 		} else if (sql.find("'BusinessView'") != std::string::npos) {
 			row = "&lt;P&gt;build/model/self/modules/oraErp/businessObjects/JournalLine/views/journalLinesExtract&lt;/P&gt;"
@@ -4462,6 +4468,45 @@ void TestLossyColumnsAreFilteredHere() {
 	CHECK(split.where.empty() && split.local);
 }
 
+
+//! An attached catalog lists the RODS views in a schema of their own and reads
+//! one like any table, through BOSS.
+void TestRodsSchemaInAnAttachedCatalog() {
+	ResetCache();
+	ofquack::TokenCache::Get().Clear();
+	ofquack::TokenCache::Get().Store("fusion.example.com", "aaa.bbb.ccc", "", 3600);
+	StoreBossToken();
+	Script script;
+	auto installed = ScopedTransportFactory(
+	    [&script](const FusionConfig &) { return std::make_shared<RodsTransport>(script, 20); });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	RunQuery(connection, "CREATE SECRET r (TYPE oracle_fusion, PROVIDER browser, ENDPOINT "
+	                     "'https://fusion.example.com/xmlpserver/services/ExternalReportWSSService?WSDL', "
+	                     "REPORT_PATH '/r.xdo', BOSS_POD 'p1')");
+	RunQuery(connection, "ATTACH 'r' AS f (TYPE oracle_fusion)");
+	auto listed = RunQuery(connection, "SELECT view_name, module FROM oracle_fusion_rods_views(secret := 'r')");
+	CHECK(listed->RowCount() == 1 && listed->GetValue(0, 0).ToString() == "journalLinesExtract");
+	auto tables = RunQuery(connection, "SELECT table_name FROM duckdb_tables() WHERE database_name = 'f' AND "
+	                                   "schema_name = 'rods'");
+	CHECK(tables->RowCount() == 1 && tables->GetValue(0, 0).ToString() == "journalLinesExtract");
+	auto counted = RunQuery(connection, "SELECT count(*), max(accountingDate) FROM f.rods.journalLinesExtract "
+	                                    "WHERE periodName = 'Dec-26'");
+	CHECK(counted->GetValue(0, 0).GetValue<int64_t>() == 20);
+	CHECK(script.executed_sql.back().find("u.periodNameValue = :s1") != std::string::npos);
+	// Its fields are the view's now.
+	auto described = RunQuery(connection, "DESCRIBE f.rods.journalLinesExtract");
+	CHECK(described->RowCount() == 3);
+
+	// Without BOSS_POD there is no rods schema.
+	CreateSecret(connection, "plain");
+	RunQuery(connection, "ATTACH 'plain' AS g (TYPE oracle_fusion)");
+	auto schemas = RunQuery(connection, "SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'g' AND "
+	                                    "schema_name = 'rods'");
+	CHECK(schemas->GetValue(0, 0).GetValue<int64_t>() == 0);
+	ofquack::TokenCache::Get().Clear();
+}
+
 struct TestCase {
 	const char *name;
 	void (*run)();
@@ -4600,6 +4645,7 @@ const TestCase TESTS[] = {
     {"prepared on empty result finds its lobs", TestPreparedOnEmptyResultFindsItsLobs},
     {"prepared metadata is only for who read it", TestPreparedMetadataIsOnlyForWhoReadIt},
     {"lossy columns are filtered here", TestLossyColumnsAreFilteredHere},
+    {"rods schema in an attached catalog", TestRodsSchemaInAnAttachedCatalog},
 };
 
 } // namespace
