@@ -107,6 +107,12 @@ DictionaryColumnType MapOracleType(const std::string &type_name, int64_t precisi
 	return {};
 }
 
+bool IsNumberOracleType(const std::string &type_name) {
+	std::string type = type_name;
+	std::transform(type.begin(), type.end(), type.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+	return type == "NUMBER" || type == "FLOAT" || type == "INTEGER" || type == "N";
+}
+
 bool IsSortableOracleType(const std::string &type_name) {
 	auto upper = type_name;
 	for (auto &c : upper) {

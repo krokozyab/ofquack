@@ -190,9 +190,11 @@ std::vector<string> OrderTerms(const ofquack::ParsedReport &page, const std::vec
 	std::vector<string> terms;
 	terms.reserve(columns.size());
 	for (const auto &column : columns) {
-		terms.push_back(page.empty_is_text
-		                    ? std::to_string(std::find(all.begin(), all.end(), column) - all.begin() + 1)
-		                    : ofquack::QuotedXmlgenColumn(column));
+		const auto found = std::find(all.begin(), all.end(), column);
+		if (page.empty_is_text && found == all.end()) {
+			throw IOException("Column \"%s\" is no longer in the statement's result; prepare it again", column);
+		}
+		terms.push_back(page.empty_is_text ? std::to_string(found - all.begin() + 1) : ofquack::QuotedXmlgenColumn(column));
 	}
 	return terms;
 }

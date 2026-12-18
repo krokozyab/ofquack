@@ -506,7 +506,8 @@ void RodsFetchPage(ClientContext &context, const RodsBindData &bind_data, RodsSc
 		                  bind_data.view.view, std::to_string(ofquack::RODS_PAGE_ROWS));
 	}
 	std::set<string> keys;
-	for (const auto &row : state.read.by_key ? state.page : decltype(state.page)()) {
+	static const decltype(state.page) unkeyed;
+	for (const auto &row : state.read.by_key ? state.page : unkeyed) {
 		string key;
 		for (const auto position : state.key_positions) {
 			key += row[position].value_or("\x01") + '\x00';
@@ -691,7 +692,9 @@ std::vector<ofquack::RodsListedView> ListRodsViews(ClientContext &context, const
 }
 
 struct RodsViewsBindData : public TableFunctionData {
-	std::vector<ofquack::RodsListedView> views;
+	//! Read at execution, not when EXPLAIN or PREPARE binds.
+	ofquack::FusionConfig config;
+	bool refresh = false;
 
 	//! A listing (or a refresh) for whoever runs it: bound again each time.
 	bool SupportStatementCache() const override {
@@ -700,6 +703,7 @@ struct RodsViewsBindData : public TableFunctionData {
 };
 
 struct RodsViewsState : public GlobalTableFunctionState {
+	std::vector<ofquack::RodsListedView> views;
 	idx_t offset = 0;
 };
 
@@ -710,25 +714,28 @@ unique_ptr<FunctionData> RodsViewsBind(ClientContext &context, TableFunctionBind
 	RequireUsableCredentials(config);
 	const auto refresh = input.named_parameters.find("refresh");
 	auto bind_data = make_uniq<RodsViewsBindData>();
-	try {
-		bind_data->views = ListRodsViews(context, config, CachePrincipal(config),
-		                                 refresh != input.named_parameters.end() && !refresh->second.IsNull() &&
-		                                     refresh->second.GetValue<bool>());
-	} catch (const ofquack::FusionError &error) {
-		ThrowFusionError(error);
-	}
+	bind_data->config = config;
+	bind_data->refresh = refresh != input.named_parameters.end() && !refresh->second.IsNull() &&
+	                     refresh->second.GetValue<bool>();
 	names = {"view_name", "module", "business_object", "view"};
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
 	return std::move(bind_data);
 }
 
-unique_ptr<GlobalTableFunctionState> RodsViewsInit(ClientContext &, TableFunctionInitInput &) {
-	return make_uniq<RodsViewsState>();
+unique_ptr<GlobalTableFunctionState> RodsViewsInit(ClientContext &context, TableFunctionInitInput &input) {
+	const auto &bind_data = input.bind_data->Cast<RodsViewsBindData>();
+	auto state = make_uniq<RodsViewsState>();
+	try {
+		state->views = ListRodsViews(context, bind_data.config, CachePrincipal(bind_data.config), bind_data.refresh);
+	} catch (const ofquack::FusionError &error) {
+		ThrowFusionError(error);
+	}
+	return std::move(state);
 }
 
 void RodsViewsScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
-	const auto &views = data.bind_data->Cast<RodsViewsBindData>().views;
 	auto &state = data.global_state->Cast<RodsViewsState>();
+	const auto &views = state.views;
 	const auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, views.size() - state.offset);
 	for (idx_t row = 0; row < count; row++) {
 		const auto &view = views[state.offset + row];
@@ -881,15 +888,17 @@ public:
 			std::lock_guard<std::mutex> guard(lock);
 			Load();
 			if (listed.empty()) {
+				// A failure is the failure, not "no such view": Ctrl-C, an expired
+				// token or an unreachable host each say so.
 				try {
 					// Kept from the answer, not read back: a read-only cache never holds it.
 					for (const auto &view : ListRodsViews(context, config, principal, false)) {
 						listed.emplace(StringUtil::Upper(view.name), std::make_pair(view.name, view.Qualified()));
 					}
-					loaded_revision = MetadataCache::Get().TablesRevision(key);
-				} catch (const std::exception &) {
-					// No listing to be had now: nothing is made of the name.
+				} catch (const ofquack::FusionError &error) {
+					ThrowFusionError(error);
 				}
+				loaded_revision = MetadataCache::Get().TablesRevision(key);
 			}
 			const auto found = listed.find(StringUtil::Upper(wanted));
 			if (found == listed.end()) {

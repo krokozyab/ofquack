@@ -48,7 +48,12 @@ bool HasRowLimitingClause(const std::string &sql) {
 						break;
 					}
 				} else if (depth == 0 && (WordIs(tokens[j], "ROW") || WordIs(tokens[j], "ROWS"))) {
-					if (!WordIs(tokens[j - 1], "AS")) {
+					// The clause ends the query or comes before FETCH; a column called
+					// offset goes on (ROWS BETWEEN of a window, an alias rows FROM).
+					const bool last = j + 1 >= tokens.size() || tokens[j + 1].text == ")" || tokens[j + 1].text == ";";
+					if (last || WordIs(tokens[j + 1], "FETCH") || WordIs(tokens[j + 1], "FOR") ||
+					    WordIs(tokens[j + 1], "UNION") || WordIs(tokens[j + 1], "INTERSECT") ||
+					    WordIs(tokens[j + 1], "MINUS") || WordIs(tokens[j + 1], "EXCEPT")) {
 						return true;
 					}
 					break;

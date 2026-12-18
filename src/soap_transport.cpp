@@ -83,7 +83,7 @@ void SleepRespectingCancellation(uint64_t delay_ms, const RequestContext &contex
 		               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 		// What was sent decides, not what the server offers: a password refused
 		// is the password, even where Bearer is offered too.
-		if (auth == AuthMode::BASIC) {
+		if (auth == AuthMode::BASIC && response.status_code == 401) {
 			throw CredentialsRejectedError("Oracle Fusion rejected the credentials (HTTP " +
 			                               std::to_string(response.status_code) + ")" + suffix +
 			                               ". Check the username and password on the secret");
@@ -96,7 +96,7 @@ void SleepRespectingCancellation(uint64_t delay_ms, const RequestContext &contex
 		throw PermanentError("Oracle Fusion refused the request (HTTP 403): the signed-in user may not do this" +
 		                     suffix);
 	}
-	if (response.status_code == 500 &&
+	if (response.status_code == 500 && auth != AuthMode::BASIC &&
 	    response.body.find("Access denied. Check \"Access SOAP\" privilege") != std::string::npos) {
 		throw TokenExpiredError("The Oracle Fusion token lacks the Access SOAP privilege" + suffix);
 	}
@@ -220,19 +220,7 @@ public:
 	}
 
 	std::string Execute(const std::string &sql, const RequestContext &context) override {
-		if (config.auth == AuthMode::BEARER) {
-			const auto sent = TokenCache::Get().Lookup(host).access_token;
-			try {
-				return ExecuteOnce(sql, context);
-			} catch (const TokenExpiredError &) {
-				// A revoked token would otherwise stay cached, and a sign-in without
-				// force := true would hand the same dead one back.
-				if (config.token.empty()) {
-					TokenCache::Get().ForgetIf(host, sent);
-				}
-				throw;
-			}
-		}
+		// A revoked bearer token is forgotten by Attempt, which knows which one it sent.
 		if (config.auth != AuthMode::OAUTH) {
 			return ExecuteOnce(sql, context);
 		}
@@ -347,16 +335,7 @@ private:
 		    policy,
 		    [&]() {
 			    ThrowIfCancelled(context);
-			    auto answer = Attempt(body, context);
-			    // A fault says the same with whatever status it arrives, and a
-			    // transient ORA- in it is retried like one in a 500.
-			    if (IsSoapFault(answer)) {
-				    HttpResponse fault;
-				    fault.status_code = 500;
-				    fault.body = std::move(answer);
-				    ThrowForStatus(fault, config.endpoint, config.auth);
-			    }
-			    return answer;
+			    return Attempt(body, context);
 		    },
 		    [&](uint64_t delay_ms) { SleepRespectingCancellation(delay_ms, context); },
 		    [this]() {
@@ -523,13 +502,24 @@ private:
 			RedirectedAway(response, config.endpoint, config.auth);
 		}
 
-		if (response.status_code >= 400) {
+		// A fault says the same with whatever status it arrives: a 200 one is
+		// neither a success for the breaker nor an answer to ReportExists.
+		if (response.status_code >= 400 || IsSoapFault(response.body)) {
+			if (response.status_code < 400) {
+				response.status_code = 500;
+			}
 			// Not counted as a breaker failure when it is the caller's fault:
 			// a bad password, a missing table or a token without the Access SOAP
 			// privilege says nothing about the health of the instance, and
 			// tripping on it would block every other query.
 			try {
 				ThrowForStatus(response, config.endpoint, config.auth);
+			} catch (const TokenExpiredError &) {
+				// The token this request carried, not whatever is cached by now.
+				if (config.auth == AuthMode::BEARER && config.token.empty()) {
+					TokenCache::Get().ForgetIf(host, authorization.substr(std::string("Authorization: Bearer ").size()));
+				}
+				throw;
 			} catch (const FusionError &error) {
 				if (CountsAgainstBreaker(error)) {
 					breaker->RecordFailure(is_probe);

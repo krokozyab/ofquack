@@ -61,4 +61,7 @@ DictionaryColumnType MapOracleType(const std::string &type_name, int64_t precisi
 //! leave them out.
 bool IsSortableOracleType(const std::string &type_name);
 
+//! NUMBER and its spellings (FND_COLUMNS writes N), whatever type it is read as.
+bool IsNumberOracleType(const std::string &type_name);
+
 } // namespace ofquack

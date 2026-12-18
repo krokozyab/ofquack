@@ -50,7 +50,7 @@ constexpr int64_t DEFAULT_TTL_SECONDS = 0;
 struct MaterialisedBindData : public TableFunctionData {
 	vector<vector<Value>> rows;
 	//! What must happen at execution, not when EXPLAIN or PREPARE binds: an invalidation.
-	std::function<vector<vector<Value>>()> run;
+	std::function<vector<vector<Value>>(ClientContext &)> run;
 	//! Set for what a person may see: a prepared statement runs these rows
 	//! again later, and only for the person they were read for.
 	bool pinned = false;
@@ -73,7 +73,7 @@ struct MaterialisedState : public GlobalTableFunctionState {
 	}
 };
 
-unique_ptr<GlobalTableFunctionState> InitMaterialised(ClientContext &, TableFunctionInitInput &input) {
+unique_ptr<GlobalTableFunctionState> InitMaterialised(ClientContext &context, TableFunctionInitInput &input) {
 	const auto &bind_data = input.bind_data->Cast<MaterialisedBindData>();
 	if (bind_data.pinned && CachePrincipal(bind_data.config) != bind_data.principal) {
 		throw InvalidInputException(WithErrorCode(ofquack::error_code::NOT_SIGNED_IN),
@@ -81,7 +81,7 @@ unique_ptr<GlobalTableFunctionState> InitMaterialised(ClientContext &, TableFunc
 		                            "prepare it again");
 	}
 	auto state = make_uniq<MaterialisedState>();
-	state->rows = bind_data.run ? bind_data.run() : bind_data.rows;
+	state->rows = bind_data.run ? bind_data.run(context) : bind_data.rows;
 	return std::move(state);
 }
 
@@ -190,20 +190,22 @@ unique_ptr<FunctionData> TablesBind(ClientContext &context, TableFunctionBindInp
 	const auto principal = CachePrincipal(config);
 	const auto endpoint_key = EndpointKey(config, options.schema, principal);
 
-	auto &cache = MetadataCache::Get();
-	const bool refresh = WantsRefresh(input.named_parameters);
-	auto transport = ofquack::CreateTransport(config);
-	const auto request_context = ContextFor(context, principal);
-	auto tables = LoadTables(context, cache, endpoint_key, options.schema, *transport, request_context, TtlFor(input.named_parameters),
-	                         MetadataPageSize(context, input.named_parameters), refresh);
-
 	auto bind_data = make_uniq<MaterialisedBindData>();
 	bind_data->pinned = true;
 	bind_data->config = config;
 	bind_data->principal = principal;
-	for (const auto &table : tables) {
-		bind_data->rows.push_back({Value(table.name), Value(table.type), Value(table.remarks), Value(table.table_id)});
-	}
+	bind_data->run = [config, principal, endpoint_key, options, named = input.named_parameters](ClientContext &context) {
+		auto &cache = MetadataCache::Get();
+		auto transport = ofquack::CreateTransport(config);
+		const auto request_context = ContextFor(context, principal);
+		auto tables = LoadTables(context, cache, endpoint_key, options.schema, *transport, request_context, TtlFor(named),
+		                         MetadataPageSize(context, named), WantsRefresh(named));
+		vector<vector<Value>> rows;
+		for (const auto &table : tables) {
+			rows.push_back({Value(table.name), Value(table.type), Value(table.remarks), Value(table.table_id)});
+		}
+		return rows;
+	};
 
 	names = {"table_name", "table_type", "remarks", "table_id"};
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
@@ -250,10 +252,16 @@ unique_ptr<FunctionData> ColumnsBind(ClientContext &context, TableFunctionBindIn
 	const auto principal = CachePrincipal(config);
 	const auto endpoint_key = EndpointKey(config, options.schema, principal);
 
+	auto bind_data = make_uniq<MaterialisedBindData>();
+	bind_data->pinned = true;
+	bind_data->config = config;
+	bind_data->principal = principal;
+	bind_data->run = [config, principal, endpoint_key, options, table_name,
+	                  named = input.named_parameters](ClientContext &context) {
 	auto &cache = MetadataCache::Get();
 	std::vector<ofquack::ColumnInfo> columns;
-	const bool refresh = WantsRefresh(input.named_parameters);
-	const auto ttl = TtlFor(input.named_parameters);
+	const bool refresh = WantsRefresh(named);
+	const auto ttl = TtlFor(named);
 	if (refresh || !cache.TryGetColumns(endpoint_key, table_name, ttl, columns)) {
 		auto population = cache.PopulationMutex("columns:" + endpoint_key + ":" + StringUtil::Upper(table_name));
 		std::lock_guard<std::mutex> population_guard(*population);
@@ -267,7 +275,7 @@ unique_ptr<FunctionData> ColumnsBind(ClientContext &context, TableFunctionBindIn
 				// table list is needed first; the list is itself cached, so this is
 				// usually free.
 				auto tables = LoadTables(context, cache, endpoint_key, options.schema, *transport, request_context, ttl,
-				                         MetadataPageSize(context, input.named_parameters), refresh);
+				                         MetadataPageSize(context, named), refresh);
 				for (const auto &table : tables) {
 					if (StringUtil::CIEquals(table.name, table_name)) {
 						// Views are not in FND_COLUMNS at all.
@@ -283,10 +291,7 @@ unique_ptr<FunctionData> ColumnsBind(ClientContext &context, TableFunctionBindIn
 		}
 	}
 
-	auto bind_data = make_uniq<MaterialisedBindData>();
-	bind_data->pinned = true;
-	bind_data->config = config;
-	bind_data->principal = principal;
+	vector<vector<Value>> rows;
 	for (const auto &column : columns) {
 		// `lossy` is the closest thing to a warning this can give: DuckDB v1.5.5
 		// has no channel an extension can put a notice on, and a column that
@@ -294,11 +299,12 @@ unique_ptr<FunctionData> ColumnsBind(ClientContext &context, TableFunctionBindIn
 		// reconciling a total.
 		bool lossy = false;
 		const auto type = DictionaryLogicalType(column, options.number_mode, lossy);
-		bind_data->rows.push_back({Value(column.name), Value(column.type_name), Value(type.ToString()),
-		                           Value::BIGINT(column.precision), Value::BIGINT(column.scale),
-		                           Value::BIGINT(column.ordinal), Value::BOOLEAN(column.nullable),
-		                           Value(column.remarks), Value::BOOLEAN(lossy)});
+		rows.push_back({Value(column.name), Value(column.type_name), Value(type.ToString()),
+		                Value::BIGINT(column.precision), Value::BIGINT(column.scale), Value::BIGINT(column.ordinal),
+		                Value::BOOLEAN(column.nullable), Value(column.remarks), Value::BOOLEAN(lossy)});
 	}
+	return rows;
+	};
 
 	names = {"column_name", "oracle_type", "duckdb_type", "precision",
 	         "scale",       "ordinal",     "nullable",    "remarks",
@@ -403,16 +409,20 @@ unique_ptr<FunctionData> CacheWarmBind(ClientContext &context, TableFunctionBind
 		                  "that holds %s and try again",
 		                  cache.Path());
 	}
+	auto bind_data = make_uniq<MaterialisedBindData>();
+	bind_data->run = [config, principal, endpoint_key, options, pattern, limit,
+	                  named = input.named_parameters](ClientContext &context) {
+	auto &cache = MetadataCache::Get();
 	auto warm_population = cache.PopulationMutex("warm:" + endpoint_key);
 	std::lock_guard<std::mutex> warm_guard(*warm_population);
 	auto transport = ofquack::CreateTransport(config);
 	const auto request_context = ContextFor(context, principal);
 
-	const auto ttl = TtlFor(input.named_parameters);
+	const auto ttl = TtlFor(named);
 	bool tables_stored = false;
 	int64_t tables_expected = -1;
 	auto tables = LoadTables(context, cache, endpoint_key, options.schema, *transport, request_context, ttl,
-	                         MetadataPageSize(context, input.named_parameters), false, &tables_stored,
+	                         MetadataPageSize(context, named), false, &tables_stored,
 	                         &tables_expected);
 	if (!tables_stored) {
 		// Warming columns is only useful against a stored table list -- the
@@ -579,10 +589,10 @@ unique_ptr<FunctionData> CacheWarmBind(ClientContext &context, TableFunctionBind
 		}
 	}
 
-	auto bind_data = make_uniq<MaterialisedBindData>();
-	bind_data->rows.push_back({Value::BIGINT(warmed), Value::BIGINT(columns_written), Value::BIGINT(failed),
-	                           Value::BIGINT(skipped_known),
-	                           first_error.empty() ? Value(LogicalType::VARCHAR) : Value(first_error)});
+	return vector<vector<Value>> {{Value::BIGINT(warmed), Value::BIGINT(columns_written), Value::BIGINT(failed),
+	                               Value::BIGINT(skipped_known),
+	                               first_error.empty() ? Value(LogicalType::VARCHAR) : Value(first_error)}};
+	};
 	names = {"tables_warmed", "columns_cached", "tables_without_columns", "already_cached", "first_error"};
 	return_types = {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT,
 	                LogicalType::VARCHAR};
@@ -692,7 +702,7 @@ unique_ptr<FunctionData> CacheInvalidateBind(ClientContext &context, TableFuncti
 		                  cache.Path());
 	}
 	auto bind_data = make_uniq<MaterialisedBindData>();
-	bind_data->run = [config, principal, endpoint_key, table_name]() {
+	bind_data->run = [config, principal, endpoint_key, table_name](ClientContext &) {
 		auto &cache = MetadataCache::Get();
 		const auto tables_before = cache.CountTables(endpoint_key);
 		const auto columns_before = cache.CountColumns(endpoint_key);

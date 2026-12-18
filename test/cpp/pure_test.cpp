@@ -1016,7 +1016,7 @@ void TestTableListingSeeksRatherThanOffsets() {
 	// comparison outside IN.
 	const auto next = TablesAfter(ofquack::metadata::DICTIONARY_SCHEMA, {"TABLE", "VIEW"}, "GL_JE_HEADERS", "TABLE", 400);
 	CHECK(Contains(next, "NLSSORT(t.table_name, 'NLS_SORT=BINARY') > NLSSORT('GL_JE_HEADERS', 'NLS_SORT=BINARY')"));
-	CHECK(Contains(next, "t.table_name = 'GL_JE_HEADERS' AND t.table_type > 'TABLE'"));
+	CHECK(Contains(next, "NLSSORT(t.table_name, 'NLS_SORT=BINARY') = NLSSORT('GL_JE_HEADERS', 'NLS_SORT=BINARY') AND t.table_type > 'TABLE'"));
 	CHECK(!Contains(next, "OFFSET"));
 
 	// A name with an apostrophe must not break out of the literal.
@@ -2535,6 +2535,37 @@ void TestColumnsHoldWhatParsedInside() {
 	CHECK(report.rows.size() == 1);
 	CHECK(report.rows[0].at("NOTE") == "See <a>x</a> end");
 	CHECK(report.rows[0].at("B") == "<b>bold</b>");
+	// A comment or CDATA among the text keeps all of it; markup keeps its escapes.
+	const auto mixed = ParseRows(MakeReportXML(EscapedForResult(
+	    "<ROWSET><ROW><NOTE>a<![CDATA[m]]>b</NOTE><X><a title=\"say &quot;hi&quot;\">1</a></X></ROW></ROWSET>")));
+	CHECK(mixed.rows[0].at("NOTE") == "amb");
+	CHECK(mixed.rows[0].at("X") == "<a title=\"say &quot;hi&quot;\">1</a>");
+}
+
+void TestReview13Parsers() {
+	using ofquack::PaginationVerdict;
+	// A column called offset: a window's ROWS BETWEEN, an alias rows without AS.
+	CHECK(ofquack::ClassifyForPagination(
+	          "SELECT SUM(v) OVER (ORDER BY offset ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t", 500) ==
+	      PaginationVerdict::YES);
+	CHECK(ofquack::ClassifyForPagination("SELECT offset rows FROM t", 500) == PaginationVerdict::YES);
+	CHECK(ofquack::ClassifyForPagination("SELECT * FROM t ORDER BY a OFFSET 5 ROWS FETCH NEXT 5 ROWS ONLY", 500) ==
+	      PaginationVerdict::ALREADY_LIMITED);
+	CHECK(ofquack::ClassifyForPagination("SELECT * FROM (SELECT * FROM t OFFSET 5 ROWS)", 500) ==
+	      PaginationVerdict::ALREADY_LIMITED);
+	// A comment ends a word: ALL/* x */SELECT is two, and the hint after it is kept.
+	CHECK(ofquack::NormalizeSql("SELECT 1 FROM a UNION ALL/* b */SELECT /*+ FULL(t2) */ 1 FROM t2").find("/*+ FULL(t2) */") !=
+	      std::string::npos);
+	// The whole text a number.
+	CHECK(ofquack::json::ParseNumber("1700000000foo") == 0);
+	CHECK(ofquack::json::ParseNumber("1700000000;") == 0);
+	CHECK(ofquack::json::ParseNumber("12 ") == 12);
+	CHECK(ofquack::json::ParseNumber("12") == 12);
+	CHECK(ofquack::json::StringField("{\"foo\\\"status\":\"x\",\"status\":\"ok\"}", "status") == "ok");
+	// A tag that only starts like the data set's is not it.
+	CHECK(!ofquack::IsJsonReport("<DATA_DS><DS_COLS_COUNT>1</DS_COLS_COUNT><G_1/></DATA_DS>"));
+	// "sub": null is no subject.
+	CHECK(ofquack::ParseJwtClaims(MakeJwt("{\"sub\":null,\"exp\":1893456000}")).subject.empty());
 }
 
 void TestSecuredViewsReview12() {
@@ -2659,6 +2690,7 @@ const TestCase TESTS[] = {
     {"secured views keep oracle syntax", TestSecuredViewsKeepOracleSyntax},
     {"review 12 parsers", TestReview12Parsers},
     {"columns hold what parsed inside", TestColumnsHoldWhatParsedInside},
+    {"review 13 parsers", TestReview13Parsers},
     {"secured views review 12", TestSecuredViewsReview12},
     {"fault text is found where it is", TestFaultTextIsFoundWhereItIs},
     {"token from a clock ahead still lasts", TestTokenFromAClockAheadStillLasts},

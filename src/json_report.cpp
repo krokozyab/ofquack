@@ -117,10 +117,13 @@ public:
 			return;
 		}
 		// A token the text ends inside of was cut off; anything else is damage.
-		if (text.size() - at < token.size() && token.compare(0, text.size() - at, text, at, std::string::npos) == 0) {
+		if (CutInside(token)) {
 			throw UnexpectedEnd();
 		}
 		Fail(token);
+	}
+	bool CutInside(const std::string &token) const {
+		return text.size() - at < token.size() && token.compare(0, text.size() - at, text, at, std::string::npos) == 0;
 	}
 	[[noreturn]] void Fail(const std::string &wanted) const {
 		throw std::runtime_error("Malformed JSON report: expected " + wanted + " at byte " + std::to_string(at));
@@ -324,6 +327,9 @@ Cursor::Object ReadElement(Cursor &cursor, const std::string &element) {
 	    cursor.Accept("<" + element + " xsi:nil = \"true\"/>")) {
 		return {};
 	}
+	if (cursor.CutInside("<" + element + " xsi:nil=\"true\"/>") || cursor.CutInside("<" + element + " xsi:nil = \"true\"/>")) {
+		throw UnexpectedEnd();
+	}
 	cursor.Expect("<" + element + ">");
 	cursor.SkipSpace();
 	auto object = cursor.ReadObject();
@@ -360,8 +366,18 @@ size_t AfterRootTag(const std::string &payload) {
 	}
 	// A data model with parameter tags writes them (<P_MODE>...) before the
 	// data sets: the data starts at the first of these.
-	const auto cols = payload.find("<DS_COLS", end);
-	const auto rows = payload.find("<DS_ROWS", end);
+	// The tag itself, not one whose name starts the same (DS_COLS_COUNT).
+	const auto tag = [&](const std::string &name) {
+		for (auto at = payload.find(name, end); at != std::string::npos; at = payload.find(name, at + 1)) {
+			const auto after = at + name.size() < payload.size() ? payload[at + name.size()] : '>';
+			if (after == '>' || after == '/' || after == ' ') {
+				return at;
+			}
+		}
+		return std::string::npos;
+	};
+	const auto cols = tag("<DS_COLS");
+	const auto rows = tag("<DS_ROWS");
 	const auto data = std::min(cols, rows);
 	return data != std::string::npos ? data : payload.find_first_not_of(" \t\r\n", end + 1);
 }
@@ -370,7 +386,8 @@ size_t AfterRootTag(const std::string &payload) {
 
 bool IsJsonReport(const std::string &payload) {
 	const auto at = AfterRootTag(payload);
-	return at != std::string::npos &&
+	const auto after = at == std::string::npos || at + 8 >= payload.size() ? '>' : payload[at + 8];
+	return at != std::string::npos && (after == '>' || after == '/' || after == ' ') &&
 	       (payload.compare(at, 8, "<DS_COLS") == 0 || payload.compare(at, 8, "<DS_ROWS") == 0);
 }
 

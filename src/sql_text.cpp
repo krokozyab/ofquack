@@ -76,9 +76,11 @@ void Lex(const std::string &sql, Visitor &&visit) {
 		case State::CODE:
 			if (IsIdentifierChar(c)) {
 				word.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
-			} else if (!((c == '-' && next == '-') || (c == '/' && next == '*'))) {
+			} else {
+				// A comment ends a word too (ALL/* x */SELECT is two), but is skipped
+				// for the last word, which a hint after it looks at.
 				end_word();
-				if (!std::isspace(static_cast<unsigned char>(c))) {
+				if (!std::isspace(static_cast<unsigned char>(c)) && !((c == '-' && next == '-') || (c == '/' && next == '*'))) {
 					last_word.clear();
 				}
 			}

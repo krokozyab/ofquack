@@ -174,7 +174,10 @@ HttpResponse HttpClient::Perform(const HttpRequest &request, bool post) {
 	// Timeouts by signal are not for a multi-threaded process.
 	curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
 	// The browser's debugging port is on this machine, whatever HTTP_PROXY says.
-	curl_easy_setopt(handle, CURLOPT_NOPROXY, "127.0.0.1,localhost,::1");
+	// Only there: set at all, the option replaces NO_PROXY for every other host.
+	const bool loopback = request.url.rfind("http://127.0.0.1", 0) == 0 || request.url.rfind("http://localhost", 0) == 0 ||
+	                      request.url.rfind("http://[::1]", 0) == 0;
+	curl_easy_setopt(handle, CURLOPT_NOPROXY, loopback ? "*" : nullptr);
 	curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L);
 
 	if (request.is_cancelled) {

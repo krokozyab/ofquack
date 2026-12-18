@@ -4203,6 +4203,30 @@ void TestSsoStatusNeverPrintsTheToken() {
 	ofquack::TokenCache::Get().Clear();
 }
 
+//! A dictionary read that fails says why (Ctrl-C an interrupt), and EXPLAIN
+//! of a metadata function sends nothing.
+void TestDictionaryFailuresAreTranslated() {
+	ResetCache();
+	struct Cancelling : FusionTransport {
+		int calls = 0;
+		std::string Execute(const std::string &, const RequestContext &) override {
+			calls++;
+			throw ofquack::CancelledError("stopped");
+		}
+	};
+	auto transport = std::make_shared<Cancelling>();
+	ScopedTransportFactory installed([transport](const FusionConfig &) { return transport; });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	RunQuery(connection, "EXPLAIN SELECT * FROM oracle_fusion_tables()");
+	RunQuery(connection, "EXPLAIN SELECT * FROM oracle_fusion_columns('GL_JE_HEADERS')");
+	CHECK(transport->calls == 0);
+	Attach(connection);
+	auto result = connection.Query("SELECT * FROM fus.main.GL_JE_HEADERS");
+	CHECK(result->HasError() && result->GetError().find("Interrupt") != std::string::npos);
+}
+
 void TestSsoLogoutDiscardsTheToken() {
 	ofquack::TokenCache::Get().Clear();
 	ofquack::TokenCache::Get().Store("sso.example.com", "aaa.bbb.ccc", "", 3600);
@@ -4783,6 +4807,7 @@ const TestCase TESTS[] = {
     {"prepared on empty result finds its lobs", TestPreparedOnEmptyResultFindsItsLobs},
     {"prepared metadata is only for who read it", TestPreparedMetadataIsOnlyForWhoReadIt},
     {"lossy columns are filtered here", TestLossyColumnsAreFilteredHere},
+    {"dictionary failures are translated", TestDictionaryFailuresAreTranslated},
     {"rods schema in an attached catalog", TestRodsSchemaInAnAttachedCatalog},
     {"explain shows what is sent", TestExplainShowsWhatIsSent},
     {"check setup says what is missing", TestCheckSetupSaysWhatIsMissing},

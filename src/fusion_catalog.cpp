@@ -111,6 +111,17 @@ struct FusionAttachedState {
 		return request_context;
 	}
 
+	//! A dictionary read, its failure as DuckDB's: Ctrl-C an interrupt, an
+	//! error with its code.
+	template <typename Read>
+	static auto Translated(Read &&read) -> decltype(read()) {
+		try {
+			return read();
+		} catch (const ofquack::FusionError &error) {
+			ThrowFusionError(error);
+		}
+	}
+
 	//! The table list, from memory, then from the file, then from Fusion.
 	const std::vector<ofquack::TableInfo> &Tables(ClientContext &context) {
 		auto &cache = MetadataCache::Get();
@@ -121,6 +132,8 @@ struct FusionAttachedState {
 		if (tables_loaded) {
 			tables_loaded = false;
 			tables.clear();
+			// The same buffer can come back with the same count of other tables.
+			indexed_tables = nullptr;
 			columns_by_table.clear();
 			column_revisions.clear();
 			order_keys.clear();
@@ -131,8 +144,8 @@ struct FusionAttachedState {
 			tables.clear();
 			if (!cache.TryGetTables(endpoint_key, CATALOG_CACHE_TTL_SECONDS, tables)) {
 				int64_t expected = -1;
-				tables = ofquack::FetchTables(*transport, RequestContextFor(context), options.schema, {"TABLE", "VIEW"},
-				                              MetadataPageSize(context, {}), &expected);
+				tables = Translated([&]() { return ofquack::FetchTables(*transport, RequestContextFor(context), options.schema, {"TABLE", "VIEW"},
+				                              MetadataPageSize(context, {}), &expected); });
 				cache.PutTables(endpoint_key, tables, expected);
 			}
 		}
@@ -158,8 +171,10 @@ struct FusionAttachedState {
 	bool ColumnsAreCached(const ofquack::TableInfo &table) {
 		const auto key = StringUtil::Upper(table.name);
 		SynchronizeColumns(table.name);
-		if (columns_by_table.find(key) != columns_by_table.end()) {
-			return true;
+		const auto known = columns_by_table.find(key);
+		if (known != columns_by_table.end()) {
+			// Recorded as having none is not known, as below.
+			return !known->second.empty();
 		}
 		if (listed_with_columns && listed_generation == MetadataCache::Get().Generation()) {
 			// Read once for the listing that is creating its entries now, and
@@ -233,7 +248,7 @@ struct FusionAttachedState {
 			columns.clear();
 			if (!cache.TryGetOrderKey(endpoint_key, table.name, CATALOG_CACHE_TTL_SECONDS, columns)) {
 				const auto request_context = RequestContextFor(context);
-				columns = ofquack::FetchPrimaryKey(*transport, request_context, options.schema, table.name);
+				columns = Translated([&]() { return ofquack::FetchPrimaryKey(*transport, request_context, options.schema, table.name); });
 				if (columns.empty()) {
 					// Columns the table has and that cannot be NULL: a name it
 					// does not have (a hidden SYS_NC column) is no key either.
@@ -243,7 +258,9 @@ struct FusionAttachedState {
 							not_null.insert(StringUtil::Upper(column.name));
 						}
 					}
-					for (const auto &index : ofquack::FetchUniqueIndexes(*transport, request_context, options.schema, table.name)) {
+					for (const auto &index : Translated([&]() {
+						     return ofquack::FetchUniqueIndexes(*transport, request_context, options.schema, table.name);
+					     })) {
 						bool usable = !index.columns.empty();
 						for (const auto &column : index.columns) {
 							usable = usable && not_null.count(StringUtil::Upper(column)) != 0;
@@ -284,8 +301,8 @@ struct FusionAttachedState {
 		const auto request_context = RequestContextFor(context);
 		// Views are not in FND_COLUMNS; tables are looked up by TABLE_ID.
 		columns = StringUtil::CIEquals(table.type, "VIEW") || table.table_id.empty()
-		              ? ofquack::FetchColumnsOfView(*transport, request_context, options.schema, table.name)
-		              : ofquack::FetchColumnsOfTables(*transport, request_context, options.schema, {table});
+		              ? Translated([&]() { return ofquack::FetchColumnsOfView(*transport, request_context, options.schema, table.name); })
+		              : Translated([&]() { return ofquack::FetchColumnsOfTables(*transport, request_context, options.schema, {table}); });
 		cache.PutColumns(endpoint_key, table.name, columns);
 		return columns;
 	}
@@ -312,8 +329,8 @@ struct FusionAttachedState {
 				const auto request_context = RequestContextFor(context);
 				// Views are not in FND_COLUMNS; tables are looked up by TABLE_ID.
 				columns = StringUtil::CIEquals(table.type, "VIEW") || table.table_id.empty()
-				              ? ofquack::FetchColumnsOfView(*transport, request_context, options.schema, table.name)
-				              : ofquack::FetchColumnsOfTables(*transport, request_context, options.schema, {table});
+				              ? Translated([&]() { return ofquack::FetchColumnsOfView(*transport, request_context, options.schema, table.name); })
+				              : Translated([&]() { return ofquack::FetchColumnsOfTables(*transport, request_context, options.schema, {table}); });
 				cache.PutColumns(endpoint_key, table.name, columns);
 			}
 		}
@@ -365,6 +382,12 @@ struct FusionCatalogScanBindData : public TableFunctionData {
 	bool pushed_compares_text = false;
 	//! The statement Oracle is sent, as the optimizer worked it out for EXPLAIN.
 	string explained;
+
+	//! Bound again for each execution: GetScanFunction is where a table's
+	//! invalidated columns are noticed, and a prepared plan would skip it.
+	bool SupportStatementCache() const override {
+		return false;
+	}
 };
 
 InsertionOrderPreservingMap<string> FusionCatalogScanToString(TableFunctionToStringInput &input) {
@@ -446,7 +469,9 @@ bool KeyKindOf(const LogicalType &type, const string &oracle_type_name, ofquack:
 		kind = ofquack::KeyKind::NUMBER;
 		return true;
 	case LogicalTypeId::VARCHAR:
-		kind = ofquack::KeyKind::TEXT;
+		// A NUMBER read as text (number_mode 'text') is still a number to Oracle:
+		// '12.5' would be converted by the session's decimal character.
+		kind = ofquack::IsNumberOracleType(oracle_type_name) ? ofquack::KeyKind::NUMBER : ofquack::KeyKind::TEXT;
 		return true;
 	case LogicalTypeId::DATE:
 		kind = ofquack::KeyKind::DATE;

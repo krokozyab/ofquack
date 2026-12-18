@@ -22,7 +22,8 @@ size_t FindFieldValue(const std::string &document, const std::string &name) {
 		while (cursor < document.size() && std::isspace(static_cast<unsigned char>(document[cursor]))) {
 			cursor++;
 		}
-		if (cursor < document.size() && document[cursor] == ':') {
+		// Not "status" closing a key such as "foo\"status".
+		if (cursor < document.size() && document[cursor] == ':' && (at == 0 || document[at - 1] != '\\')) {
 			cursor++;
 			while (cursor < document.size() && std::isspace(static_cast<unsigned char>(document[cursor]))) {
 				cursor++;
@@ -155,8 +156,12 @@ double ParseNumber(const std::string &text) {
 	in.imbue(std::locale::classic());
 	double value = 0;
 	in >> value;
+	// The whole text, or "1700000000foo" would read as a number.
+	if (!in.fail() && !in.eof()) {
+		in >> std::ws;
+	}
 	// Whole seconds since 1970 or a count, nothing a cast could overflow on.
-	if (in.fail() || !std::isfinite(value) || value < -9.2e18 || value > 9.2e18) {
+	if (in.fail() || !in.eof() || !std::isfinite(value) || value < -9.2e18 || value > 9.2e18) {
 		return 0;
 	}
 	return value;

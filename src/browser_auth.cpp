@@ -81,8 +81,16 @@ struct RemovedOnExit {
 	explicit RemovedOnExit(std::string path_p) : path(std::move(path_p)) {
 	}
 	~RemovedOnExit() {
-		std::error_code ignored;
-		std::filesystem::remove_all(std::filesystem::u8path(path), ignored);
+		// Chrome's last processes can still hold files open for a moment (on
+		// Windows the job's close is asynchronous): a few tries, then give up.
+		for (int attempt = 0; attempt < 10; attempt++) {
+			std::error_code failed;
+			std::filesystem::remove_all(std::filesystem::u8path(path), failed);
+			if (!failed) {
+				return;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		}
 	}
 	RemovedOnExit(const RemovedOnExit &) = delete;
 	RemovedOnExit &operator=(const RemovedOnExit &) = delete;
@@ -237,9 +245,10 @@ std::string FindBrowser(const std::string &configured_path) {
 namespace {
 
 //! The page target Chrome opened, found through its HTTP debugging endpoint.
-std::string FindPageWebSocketUrl(uint16_t port) {
+std::string FindPageWebSocketUrl(uint16_t port, const std::function<bool()> &is_cancelled) {
 	HttpClient client;
 	HttpRequest request;
+	request.is_cancelled = is_cancelled;
 	request.url = "http://127.0.0.1:" + std::to_string(port) + "/json/list";
 	request.connect_timeout_seconds = 5;
 	request.read_timeout_seconds = 5;
@@ -380,11 +389,14 @@ BrowserAuthResult RunOnce(const std::string &executable, const BrowserAuthSettin
 	std::unique_ptr<WebSocket> connected;
 	for (int attempt = 0;; attempt++) {
 		try {
-			connected = std::make_unique<WebSocket>(FindPageWebSocketUrl(port));
+			connected = std::make_unique<WebSocket>(FindPageWebSocketUrl(port, settings.is_cancelled));
 			break;
 		} catch (const RetryableError &) {
 			if (attempt >= 9) {
 				throw;
+			}
+			if (settings.is_cancelled && settings.is_cancelled()) {
+				throw CancelledError("The sign-in was cancelled");
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(200));
 		}

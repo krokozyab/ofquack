@@ -210,7 +210,8 @@ unique_ptr<FunctionData> SsoLogoutBind(ClientContext &context, TableFunctionBind
 
 	auto bind_data = make_uniq<SsoBindData>();
 	bind_data->run = [host](ClientContext &) {
-		const auto had_token = ofquack::TokenCache::Get().Lookup(host).Valid();
+		const auto had_token = ofquack::TokenCache::Get().Lookup(host).Valid() ||
+		                       ofquack::TokenCache::Get().Lookup(ofquack::RodsTokenKey(host)).Valid();
 		ofquack::TokenCache::Get().Forget(host);
 		ofquack::TokenCache::Get().Forget(ofquack::RodsTokenKey(host));
 		return vector<vector<Value>> {{Value(host), Value::BOOLEAN(had_token)}};

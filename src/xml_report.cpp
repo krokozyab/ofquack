@@ -139,34 +139,25 @@ bool IsNameChar(char c) {
 //! value, written back as it came rather than lost to GetText, which sees only
 //! a leading text node.
 std::string ColumnText(const tx2::XMLElement &column) {
-	if (!column.FirstChildElement()) {
-		const char *text = column.GetText();
-		return text ? text : "";
+	// Text and CDATA alone: their values, all of them, not GetText's first.
+	std::string text;
+	bool markup = false;
+	for (auto node = column.FirstChild(); node && !markup; node = node->NextSibling()) {
+		if (node->ToText()) {
+			text += node->Value();
+		} else {
+			markup = true;
+		}
 	}
+	if (!markup) {
+		return text;
+	}
+	// Markup is XML, printed as XML: its text and attributes keep their escapes.
 	tx2::XMLPrinter printer(nullptr, true);
 	for (auto node = column.FirstChild(); node; node = node->NextSibling()) {
 		node->Accept(&printer);
 	}
-	std::string printed = printer.CStr();
-	std::string text;
-	for (size_t i = 0; i < printed.size(); i++) {
-		static const std::pair<const char *, char> ENTITIES[] = {
-		    {"&lt;", '<'}, {"&gt;", '>'}, {"&quot;", '"'}, {"&apos;", '\''}, {"&amp;", '&'}};
-		bool replaced = false;
-		for (const auto &entity : ENTITIES) {
-			const std::string name = entity.first;
-			if (printed.compare(i, name.size(), name) == 0) {
-				text.push_back(entity.second);
-				i += name.size() - 1;
-				replaced = true;
-				break;
-			}
-		}
-		if (!replaced) {
-			text.push_back(printed[i]);
-		}
-	}
-	return text;
+	return printer.CStr();
 }
 
 //! What a '<' at `at` begins, if it is a tag at all.
@@ -359,8 +350,13 @@ public:
 			}
 			report.rows.push_back(std::move(row));
 		}
-		if (!Accept("</ROWSET>") || text.find_first_not_of(" \t\r\n", at) != std::string::npos) {
+		if (!Accept("</ROWSET>")) {
 			return Broken();
+		}
+		// Anything after the end is damage, not a cut.
+		if (text.find_first_not_of(" \t\r\n", at) != std::string::npos) {
+			throw std::runtime_error("A result block of the report has text after </ROWSET> at byte " +
+			                         std::to_string(at));
 		}
 		return true;
 	}

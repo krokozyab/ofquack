@@ -102,7 +102,8 @@ std::string TablesAfter(const std::string &schema, const std::vector<std::string
 		// Compared and ordered byte by byte whatever the session's NLS_SORT:
 		// a linguistic order would skip names the seek steps over.
 		oss << " AND (NLSSORT(t.table_name, 'NLS_SORT=BINARY') > NLSSORT('" << name << "', 'NLS_SORT=BINARY')"
-		    << " OR (t.table_name = '" << name << "' AND t.table_type > '" << type << "'))";
+		    << " OR (NLSSORT(t.table_name, 'NLS_SORT=BINARY') = NLSSORT('" << name
+		    << "', 'NLS_SORT=BINARY') AND t.table_type > '" << type << "'))";
 	}
 
 	oss << " ORDER BY NLSSORT(t.table_name, 'NLS_SORT=BINARY'), t.table_type"
