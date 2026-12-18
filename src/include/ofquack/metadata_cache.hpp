@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace duckdb {
@@ -76,6 +77,9 @@ public:
 	bool TryGetTables(const std::string &endpoint_key, int64_t ttl_seconds, std::vector<ofquack::TableInfo> &tables);
 	bool TryGetColumns(const std::string &endpoint_key, const std::string &table_name, int64_t ttl_seconds,
 	                   std::vector<ofquack::ColumnInfo> &columns);
+	//! Upper-cased names of the tables whose columns are cached, in one read:
+	//! asking TryGetColumns per table of a 27,000-table listing is 27,000 reads.
+	std::unordered_set<std::string> TablesWithColumns(const std::string &endpoint_key, int64_t ttl_seconds);
 
 	//! Replaces the table list and its expected count in one transaction. A list
 	//! whose independent count is unknown is not persisted: its completeness

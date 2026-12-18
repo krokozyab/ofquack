@@ -479,8 +479,9 @@ its own HttpClient, no BI Publisher cookie). Load-bearing, each checked live by 
 - The BOSS token comes only from `/fscmRestApi/tokenrelay?scopesfq=<RodsScope(BOSS_POD)>` in a page
   with a live Fusion session: `fusion_scanner_sso_login()` collects it beside the Fusion token
   (`TokenCache` key `RodsTokenKey(host)`). No renewal without a browser: expiry means a new sign-in.
-  It needs an anti-CSRF token of its own: reusing the one the plain relay took answered 401. On dev1 it
-  lived about an hour, against about four for the Fusion token.
+  It needs an anti-CSRF token of its own: reusing the one the plain relay took answered 401. Right after
+  a sign-in the scoped relay can still answer 401 for a few seconds, so the page asks again on the next
+  polls (five) before reporting it. On dev1 it lived about an hour, against about four for the Fusion token.
 - The request shape: fields through `fieldAliases` (`<field>Value`), a filtered read through a
   `namedSelects` entry, text and numbers as `:sN` parameters, a date only inline as
   `DATE 'yyyy-mm-dd'` (BOSS answered 500 to every parameter form). Text only by `=`/`IN`.

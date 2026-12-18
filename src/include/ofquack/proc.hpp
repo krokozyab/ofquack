@@ -42,4 +42,14 @@ uint16_t FindFreeLoopbackPort();
 //! True once something accepts connections on 127.0.0.1:`port`.
 bool IsLoopbackPortOpen(uint16_t port);
 
+//! Starts Winsock once for the process; nothing elsewhere.
+void EnsureSockets();
+
+#ifdef _WIN32
+//! UTF-8 to and from the UTF-16 the wide Windows APIs take: the ANSI ones
+//! mangle a profile path with any letter outside the code page.
+std::wstring Widened(const std::string &text);
+std::string Narrowed(const std::wstring &text);
+#endif
+
 } // namespace ofquack

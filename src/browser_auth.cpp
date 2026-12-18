@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
+#include <set>
 #include <thread>
 
 #ifdef _WIN32
@@ -31,8 +33,9 @@ constexpr int64_t PORT_WAIT_MS = 10000;
 
 std::string HomeDirectory() {
 #ifdef _WIN32
-	const char *profile = std::getenv("USERPROFILE");
-	return profile ? profile : "";
+	// Wide: the ANSI environment mangles a user name outside the code page.
+	const wchar_t *profile = _wgetenv(L"USERPROFILE");
+	return profile ? Narrowed(profile) : "";
 #else
 	const char *home = std::getenv("HOME");
 	return home ? home : "";
@@ -44,7 +47,7 @@ bool PathExists(const std::string &path) {
 		return false;
 	}
 #ifdef _WIN32
-	return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+	return GetFileAttributesW(Widened(path).c_str()) != INVALID_FILE_ATTRIBUTES;
 #else
 	struct stat info {};
 	return stat(path.c_str(), &info) == 0;
@@ -56,15 +59,20 @@ void EnsureDirectory(const std::string &path) {
 		return;
 	}
 #ifdef _WIN32
-	CreateDirectoryA(path.c_str(), nullptr);
+	CreateDirectoryW(Widened(path).c_str(), nullptr);
 #else
 	mkdir(path.c_str(), 0700);
 #endif
 }
 
 std::string EnvironmentValue(const char *name) {
+#ifdef _WIN32
+	const wchar_t *value = _wgetenv(Widened(name).c_str());
+	return value ? Narrowed(value) : "";
+#else
 	const char *value = std::getenv(name);
 	return value ? value : "";
+#endif
 }
 
 } // namespace
@@ -109,6 +117,13 @@ std::string TokenCollectionScript(const std::string &boss_scope) {
       result.bossToken = boss.access_token || '';
       result.bossExpiresIn = boss.expires_in || 0;
       result.bossStatus = String(bossResponse.status);
+      // Right after a sign-in the scoped relay can refuse for a few seconds
+      // while the plain one already answers: asked again on the next polls,
+      // then reported (a wrong pod is refused every time).
+      if (!result.bossToken) {
+        window.__ofquackBossTries = (window.__ofquackBossTries || 0) + 1;
+        if (window.__ofquackBossTries < 6) { return {status: 'waiting', detail: 'boss ' + result.bossStatus}; }
+      }
     } catch (error) {
       result.bossStatus = 'error: ' + String(error);
     }
@@ -270,9 +285,16 @@ BrowserAuthResult PollForToken(WebSocket &socket, const BrowserAuthSettings &set
 	send("Runtime.enable", "{}");
 	send("Page.enable", "{}");
 
+	// Only the replies to these: an event that happens to carry "status" and
+	// "token" is not the script's answer.
+	std::set<int64_t> evaluations;
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(settings.timeout_seconds);
 	while (std::chrono::steady_clock::now() < deadline) {
+		if (settings.is_cancelled && settings.is_cancelled()) {
+			throw CancelledError("The sign-in was cancelled");
+		}
 		const auto expression = json::QuoteString(TokenCollectionScript(settings.boss_scope));
+		evaluations.insert(next_message_id);
 		send("Runtime.evaluate",
 		     "{\"expression\":" + expression + ",\"awaitPromise\":true,\"returnByValue\":true}");
 
@@ -288,7 +310,9 @@ BrowserAuthResult PollForToken(WebSocket &socket, const BrowserAuthSettings &set
 				}
 				continue;
 			}
-			if (json::StringField(message, "status") != "success") {
+			if (!json::StringField(message, "method").empty() ||
+			    evaluations.count(json::IntegerField(message, "id")) == 0 ||
+			    json::StringField(message, "status") != "success") {
 				continue;
 			}
 			BrowserAuthResult result;
@@ -319,7 +343,21 @@ BrowserAuthResult RunOnce(const std::string &executable, const BrowserAuthSettin
 	}
 	port_failed = false;
 
-	WebSocket socket(FindPageWebSocketUrl(port));
+	// The port can answer a moment before the page's target is listed or its
+	// socket accepts: a few short tries rather than a failed sign-in.
+	std::unique_ptr<WebSocket> connected;
+	for (int attempt = 0;; attempt++) {
+		try {
+			connected = std::make_unique<WebSocket>(FindPageWebSocketUrl(port));
+			break;
+		} catch (const RetryableError &) {
+			if (attempt >= 9) {
+				throw;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		}
+	}
+	auto &socket = *connected;
 	auto result = PollForToken(socket, settings);
 	socket.Close();
 	return result;

@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstdio>
 #include <functional>
+#include <mutex>
 
 namespace ofquack {
 
@@ -74,8 +75,14 @@ std::string OAuthAccessToken(const OAuthClient &client, HttpClient &http, uint64
                              uint64_t read_timeout_seconds, const std::function<bool()> &is_cancelled) {
 	auto &cache = TokenCache::Get();
 	const auto key = CacheKey(client);
-	const auto held = cache.Lookup(key);
-	if (held.Valid()) {
+	if (const auto held = cache.Lookup(key); held.Valid()) {
+		return held.access_token;
+	}
+	// One request at a time: a burst of callers with no token would otherwise
+	// each ask the identity provider, and the first answer serves them all.
+	static std::mutex fetching;
+	std::lock_guard<std::mutex> guard(fetching);
+	if (const auto held = cache.Lookup(key); held.Valid()) {
 		return held.access_token;
 	}
 	const auto host = HostOf(client.token_endpoint);

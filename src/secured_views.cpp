@@ -104,6 +104,10 @@ size_t LastOfModifier(const std::vector<SqlToken> &tokens, size_t from,
 			depth--;
 		} else if (depth == 0 && (text == "," || text == ";")) {
 			break;
+		} else if (depth == 0 && tokens[i].kind == SqlToken::Kind::WORD && Upper(text) == "FOR" &&
+		           i + 1 < tokens.size() && Upper(tokens[i + 1].text) == "UPDATE") {
+			// FOR UPDATE ends the query; PARTITION FOR (x) does not.
+			break;
 		} else if (depth == 0 && tokens[i].kind == SqlToken::Kind::WORD && Upper(text) != "FOR" &&
 		           stops(i)) {
 			break;
@@ -177,6 +181,13 @@ std::string ApplySecuredViews(const std::string &sql) {
 
 	for (size_t i = 0; i < tokens.size(); i++) {
 		RefuseQueryName(tokens, i);
+		// schema.table.column: the table becomes the view under the table's name
+		// as an alias, and an alias takes no schema.
+		if (ViewFor(tokens[i]) && i >= 2 && text_at(i - 1) == "." && text_at(i + 1) == "." &&
+		    tokens[i - 2].kind != SqlToken::Kind::OTHER) {
+			throw QueryRejectedError("With SECURED_VIEWS a column cannot be qualified as " + tokens[i - 2].text + "." +
+			                         tokens[i].text + ".column; qualify it by the table name or an alias alone");
+		}
 	}
 
 	std::vector<Scope> scopes(1);
@@ -209,7 +220,8 @@ std::string ApplySecuredViews(const std::string &sql) {
 			scope.in_from = scope.expects_table = scope.has_select;
 			continue;
 		}
-		if (word == "JOIN" || word == "APPLY") {
+		if ((word == "JOIN" || word == "APPLY") && scope.in_from) {
+			// Outside a FROM either is a name, a column called apply say.
 			scope.expects_table = true;
 			continue;
 		}
@@ -231,17 +243,31 @@ std::string ApplySecuredViews(const std::string &sql) {
 		}
 		const bool quoted = token.kind == SqlToken::Kind::QUOTED;
 		auto name = quoted ? "\"" + *view + "\"" : *view;
-		const auto next = i + 1 < tokens.size() ? tokens[i + 1].kind : SqlToken::Kind::OTHER;
-		const auto next_word = Upper(text_at(i + 1));
-		const bool has_alias =
-		    next == SqlToken::Kind::QUOTED || (next == SqlToken::Kind::WORD && !ends_table(i + 1));
-		if (!has_alias && text_at(i + 1) != "@") {
-			name += " " + token.text;
+		// After a database link the alias follows the link: t@link alias.
+		size_t operand_end = i;
+		if (text_at(i + 1) == "@") {
+			operand_end = i + 2;
+			while (operand_end + 2 < tokens.size() && text_at(operand_end + 1) == ".") {
+				operand_end += 2;
+			}
 		}
+		const auto next = operand_end + 1 < tokens.size() ? tokens[operand_end + 1].kind : SqlToken::Kind::OTHER;
+		const auto next_word = Upper(text_at(operand_end + 1));
+		// PARTITION BY (…) of a partitioned outer join comes after the alias.
+		const bool partitioned_join = next_word == "PARTITION" && Upper(text_at(operand_end + 2)) == "BY";
+		const bool has_alias = !partitioned_join && (next == SqlToken::Kind::QUOTED ||
+		                                             (next == SqlToken::Kind::WORD && !ends_table(operand_end + 1)));
 		edits.push_back(Edit {token.begin, token.begin + token.text.size(), name});
+		if (!has_alias && operand_end < tokens.size()) {
+			const auto end = tokens[operand_end].begin + tokens[operand_end].text.size();
+			edits.push_back(Edit {end, end, " " + token.text});
+		}
+		if (partitioned_join) {
+			continue;
+		}
 		if (IsOneOf(next_word, {"AS", "VERSIONS", "PARTITION", "SUBPARTITION", "SAMPLE"})) {
 			// An alias goes after all of that, unless the caller put one there.
-			const auto last = LastOfModifier(tokens, i + 1, [&](size_t at) {
+			const auto last = LastOfModifier(tokens, operand_end + 1, [&](size_t at) {
 				return ends_table(at) || IsOneOf(Upper(tokens[at].text), {"PIVOT", "UNPIVOT", "MATCH_RECOGNIZE"});
 			});
 			if (!EndsInAlias(tokens, last)) {

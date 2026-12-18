@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #ifdef _WIN32
@@ -71,12 +72,59 @@ std::string QuoteWindowsArgument(const std::string &argument) {
 
 } // namespace
 
+void EnsureSockets() {
 #ifdef _WIN32
+	static std::once_flag once;
+	// Never cleaned up: sockets are used until the process ends.
+	std::call_once(once, []() {
+		WSADATA winsock_data;
+		WSAStartup(MAKEWORD(2, 2), &winsock_data);
+	});
+#endif
+}
+
+#ifdef _WIN32
+
+std::wstring Widened(const std::string &text) {
+	if (text.empty()) {
+		return {};
+	}
+	const auto size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+	std::wstring wide(static_cast<size_t>(size), L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &wide[0], size);
+	return wide;
+}
+
+std::string Narrowed(const std::wstring &text) {
+	if (text.empty()) {
+		return {};
+	}
+	const auto size =
+	    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+	std::string narrow(static_cast<size_t>(size), '\0');
+	WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &narrow[0], size, nullptr, nullptr);
+	return narrow;
+}
 
 struct ChildProcess::Impl {
 	PROCESS_INFORMATION process {};
+	//! Holds the browser and every process it starts, so none outlives it.
+	HANDLE job = nullptr;
 	bool started = false;
 };
+
+namespace {
+
+BOOL CALLBACK CloseWindowOf(HWND window, LPARAM process_id) {
+	DWORD owner = 0;
+	GetWindowThreadProcessId(window, &owner);
+	if (owner == static_cast<DWORD>(process_id)) {
+		PostMessageW(window, WM_CLOSE, 0, 0);
+	}
+	return TRUE;
+}
+
+} // namespace
 
 ChildProcess::ChildProcess(const std::string &executable, const std::vector<std::string> &arguments)
     : impl(new Impl()) {
@@ -85,16 +133,25 @@ ChildProcess::ChildProcess(const std::string &executable, const std::vector<std:
 		command_line += " " + QuoteWindowsArgument(argument);
 	}
 
-	STARTUPINFOA startup {};
+	STARTUPINFOW startup {};
 	startup.cb = sizeof(startup);
-	std::vector<char> mutable_command_line(command_line.begin(), command_line.end());
-	mutable_command_line.push_back('\0');
+	auto wide_command_line = Widened(command_line);
+	wide_command_line.push_back(L'\0');
 
-	if (!CreateProcessA(nullptr, mutable_command_line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-	                    nullptr, &startup, &impl->process)) {
+	// Suspended until it is in the job, so nothing it starts escapes it.
+	if (!CreateProcessW(nullptr, &wide_command_line[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
+	                    nullptr, nullptr, &startup, &impl->process)) {
 		throw PermanentError("Could not start " + executable);
 	}
 	impl->started = true;
+	impl->job = CreateJobObjectW(nullptr, nullptr);
+	if (impl->job) {
+		JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits {};
+		limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+		SetInformationJobObject(impl->job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+		AssignProcessToJobObject(impl->job, impl->process.hProcess);
+	}
+	ResumeThread(impl->process.hThread);
 }
 
 ChildProcess::~ChildProcess() {
@@ -102,6 +159,9 @@ ChildProcess::~ChildProcess() {
 	if (impl->started) {
 		CloseHandle(impl->process.hProcess);
 		CloseHandle(impl->process.hThread);
+	}
+	if (impl->job) {
+		CloseHandle(impl->job);
 	}
 }
 
@@ -116,7 +176,17 @@ void ChildProcess::Terminate() {
 	if (!impl->started || !IsRunning()) {
 		return;
 	}
-	TerminateProcess(impl->process.hProcess, 0);
+	// Asked first, as SIGTERM asks elsewhere: Chrome writes its profile, the
+	// signed-in session with it, only when it closes itself.
+	EnumWindows(CloseWindowOf, static_cast<LPARAM>(impl->process.dwProcessId));
+	if (WaitForSingleObject(impl->process.hProcess, 5000) == WAIT_OBJECT_0) {
+		return;
+	}
+	if (impl->job) {
+		TerminateJobObject(impl->job, 0);
+	} else {
+		TerminateProcess(impl->process.hProcess, 0);
+	}
 	WaitForSingleObject(impl->process.hProcess, 5000);
 }
 
@@ -223,9 +293,8 @@ void ChildProcess::Terminate() {
 #endif
 
 uint16_t FindFreeLoopbackPort() {
+	EnsureSockets();
 #ifdef _WIN32
-	WSADATA winsock_data;
-	WSAStartup(MAKEWORD(2, 2), &winsock_data);
 	using socket_t = SOCKET;
 	const socket_t invalid = INVALID_SOCKET;
 #else
@@ -263,6 +332,7 @@ uint16_t FindFreeLoopbackPort() {
 }
 
 bool IsLoopbackPortOpen(uint16_t port) {
+	EnsureSockets();
 #ifdef _WIN32
 	using socket_t = SOCKET;
 	const socket_t invalid = INVALID_SOCKET;

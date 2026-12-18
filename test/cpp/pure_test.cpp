@@ -2351,6 +2351,116 @@ void TestColumnsByTableIdsPagesByAUniqueOrder() {
 	      std::string::npos);
 }
 
+
+// ---------------------------------------------------------------------------
+// Review 10, deferred
+
+std::string EscapedForResult(const std::string &inner) {
+	std::string out;
+	for (const char c : inner) {
+		out += c == '&' ? std::string("&amp;") : c == '<' ? std::string("&lt;") : c == '>' ? std::string("&gt;") : std::string(1, c);
+	}
+	return out;
+}
+
+void TestLexerKnowsHintsFromBanners() {
+	// A banner before the statement is a comment, so the statement is a SELECT.
+	CHECK(ofquack::IsSelectStatement("/*+++ Report +++*/ SELECT 1 FROM DUAL"));
+	CHECK(ofquack::NormalizeSql("/*+++ x +++*/ SELECT 1 FROM DUAL") == "SELECT 1 FROM DUAL");
+	// After SELECT it is a hint, kept; --+ is Oracle's one-line hint.
+	CHECK(ofquack::NormalizeSql("SELECT /*+ FULL(t) */ 1 FROM t") == "SELECT /*+ FULL(t) */ 1 FROM t");
+	CHECK(ofquack::NormalizeSql("SELECT --+ FULL(t)\n 1 FROM t").find("--+ FULL(t)\n") != std::string::npos);
+	CHECK(ofquack::NormalizeSql("SELECT -- note \n 1 FROM t") == "SELECT 1 FROM t");
+}
+
+void TestRowLimitIsAClauseNotAName() {
+	using ofquack::PaginationVerdict;
+	CHECK(ofquack::ClassifyForPagination("SELECT t.offset FROM t", 500) == PaginationVerdict::YES);
+	CHECK(ofquack::ClassifyForPagination("SELECT a offset, b fetch FROM t", 500) == PaginationVerdict::YES);
+	CHECK(ofquack::ClassifyForPagination("SELECT * FROM t OFFSET 5 ROWS", 500) == PaginationVerdict::ALREADY_LIMITED);
+	CHECK(ofquack::ClassifyForPagination("SELECT * FROM t FETCH FIRST 5 ROWS ONLY", 500) ==
+	      PaginationVerdict::ALREADY_LIMITED);
+	CHECK(ofquack::ClassifyForPagination("SELECT * FROM (SELECT * FROM t OFFSET :n + 1 ROWS)", 500) ==
+	      PaginationVerdict::ALREADY_LIMITED);
+}
+
+void TestKeyLiteralsAreExactOrNothing() {
+	using ofquack::KeyKind;
+	CHECK(ofquack::KeyLiteral(KeyKind::NUMBER, "1E+20") == "1E+20");
+	CHECK(ofquack::KeyLiteral(KeyKind::NUMBER, "1E").empty());
+	CHECK(ofquack::KeyLiteral(KeyKind::TIMESTAMP, "2024-01-15T12:34:56.").empty());
+	CHECK(ofquack::KeyLiteral(KeyKind::TIMESTAMP, "2024-01-15T12:34:56123").empty());
+	CHECK(!ofquack::KeyLiteral(KeyKind::TIMESTAMP, "2024-01-15T12:34:56.123").empty());
+	CHECK(ofquack::KeyLiteral(KeyKind::DATE, "2024-01-15T10:00:00+02:00").empty());
+	CHECK(!ofquack::KeyLiteral(KeyKind::DATE, "2024-01-15T10:00:00").empty());
+}
+
+void TestXmlRepairKnowsNamesAndComments() {
+	// A name in another script, a comment holding '>', and a '<' in a value.
+	const auto report = ParseRows(MakeReportXML(EscapedForResult(
+	    "<ROWSET><!-- a > b --><ROW><NAME\xC3\xA4>x < y</NAME\xC3\xA4></ROW></ROWSET>")));
+	CHECK(report.rows.size() == 1 && report.rows[0].at("NAME\xC3\xA4") == "x < y");
+	// Damage before a proper end is damage, not a cut: no rows passed off as the result.
+	CHECK(Throws([]() {
+		ParseRows(MakeReportXML(EscapedForResult("<ROWSET><ROW><A>1</A></ROW><ROW><A>2</B></ROW></ROWSET>")));
+	}));
+}
+
+void TestJsonReadsOnlyJson() {
+	CHECK(Throws([]() { ofquack::ReadJsonObject("{\"x\":---}"); }));
+	CHECK(Throws([]() { ofquack::ReadJsonObject("{\"x\":1.2.3}"); }));
+	CHECK(Throws([]() { ofquack::ReadJsonObject("{\"x\":01}"); }));
+	CHECK(ofquack::ReadJsonObject("{\"x\":-1.5e3}")[0].second == std::optional<std::string>("-1500"));
+	// A lone high surrogate, then a valid pair: the pair survives.
+	const auto value = ofquack::ReadJsonObject("{\"x\":\"\\uD800\\uD83D\\uDE00\"}")[0].second;
+	CHECK(value == std::optional<std::string>("\xEF\xBF\xBD\xF0\x9F\x98\x80"));
+}
+
+
+void TestSecuredViewsKeepOracleSyntax() {
+	const auto rewrite = [](const char *sql) { return ofquack::ApplySecuredViews(sql); };
+	// The alias of a partitioned outer join goes before PARTITION BY.
+	CHECK(rewrite("SELECT * FROM PER_JOBS_F PARTITION BY (bg_id) RIGHT OUTER JOIN t ON 1 = 1") ==
+	      "SELECT * FROM PER_JOB_SECURED_LIST_V PER_JOBS_F PARTITION BY (bg_id) RIGHT OUTER JOIN t ON 1 = 1");
+	// FOR UPDATE ends a modifier.
+	CHECK(rewrite("SELECT * FROM PER_JOBS_F PARTITION (p1) FOR UPDATE") ==
+	      "SELECT * FROM PER_JOB_SECURED_LIST_V PARTITION (p1) PER_JOBS_F FOR UPDATE");
+	// Outside a FROM, apply is a name.
+	CHECK(rewrite("SELECT apply PER_JOBS_F FROM dual") == "SELECT apply PER_JOBS_F FROM dual");
+	// After a database link the alias follows the link.
+	CHECK(rewrite("SELECT * FROM PER_JOBS_F@remote.example") ==
+	      "SELECT * FROM PER_JOB_SECURED_LIST_V@remote.example PER_JOBS_F");
+	// A pivot's alias comes after the pivot clause (Oracle's grammar), so none is added before it.
+	CHECK(rewrite("SELECT * FROM PER_JOBS_F PIVOT (count(*) FOR x IN (1))") ==
+	      "SELECT * FROM PER_JOB_SECURED_LIST_V PIVOT (count(*) FOR x IN (1))");
+	// schema.table.column cannot survive the alias.
+	CHECK(Throws([&]() { rewrite("SELECT FUSION.PER_JOBS_F.JOB_ID FROM FUSION.PER_JOBS_F"); }));
+	CHECK(rewrite("SELECT * FROM FUSION.PER_JOBS_F") == "SELECT * FROM FUSION.PER_JOB_SECURED_LIST_V PER_JOBS_F");
+}
+
+
+void TestFaultTextIsFoundWhereItIs() {
+	CHECK(ofquack::DescribeFailure("<env:Envelope><env:Body><env:Fault><faultstring><![CDATA[Report <x> missing]]>"
+	                               "</faultstring></env:Fault></env:Body></env:Envelope>") == "Report <x> missing");
+	CHECK(ofquack::DescribeFailure("<env:Envelope><env:Fault><faultstring/><env:Reason><env:Text>Bad request</env:Text>"
+	                               "</env:Reason></env:Fault></env:Envelope>") == "Bad request");
+	// An HTML page's SVG text is not the page's message.
+	CHECK(ofquack::DescribeFailure("<html><head><title>Sign in</title></head><body><svg><text>logo</text></svg>"
+	                               "</body></html>") == "Sign in");
+}
+
+void TestTokenFromAClockAheadStillLasts() {
+	int64_t now = 2000000000;
+	ofquack::TokenCache::SetClockForTesting([&]() { return now; });
+	// exp 1900000000 is in the past by this clock: the relay's expires_in counts.
+	const std::string claims = "{\"sub\":\"u\",\"exp\":1900000000}";
+	const auto token = "e30." + base64_encode(reinterpret_cast<const unsigned char *>(claims.c_str()), claims.size()) + ".x";
+	ofquack::TokenCache::Get().Store("skew.example.com", token, "", 3600);
+	CHECK(ofquack::TokenCache::Get().Lookup("skew.example.com").Valid());
+	ofquack::TokenCache::Get().Clear();
+	ofquack::TokenCache::SetClockForTesting(nullptr);
+}
+
 struct TestCase {
 	const char *name;
 	void (*run)();
@@ -2447,6 +2557,14 @@ const TestCase TESTS[] = {
     {"oracle types no decimal holds", TestOracleTypesNoDecimalHolds},
     {"inference keeps text that only starts like a type", TestInferenceKeepsTextThatOnlyStartsLikeAType},
     {"xmlgen names decode", TestXmlgenNamesDecode},
+    {"lexer knows hints from banners", TestLexerKnowsHintsFromBanners},
+    {"row limit is a clause not a name", TestRowLimitIsAClauseNotAName},
+    {"key literals are exact or nothing", TestKeyLiteralsAreExactOrNothing},
+    {"xml repair knows names and comments", TestXmlRepairKnowsNamesAndComments},
+    {"json reads only json", TestJsonReadsOnlyJson},
+    {"secured views keep oracle syntax", TestSecuredViewsKeepOracleSyntax},
+    {"fault text is found where it is", TestFaultTextIsFoundWhereItIs},
+    {"token from a clock ahead still lasts", TestTokenFromAClockAheadStillLasts},
     {"small parsers read what they are given", TestSmallParsersReadWhatTheyAreGiven},
     {"websocket url refuses a port out of range", TestWebSocketUrlRefusesAPortOutOfRange},
     {"columns by table ids pages by a unique order", TestColumnsByTableIdsPagesByAUniqueOrder},

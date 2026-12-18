@@ -78,7 +78,10 @@ void SleepRespectingCancellation(uint64_t delay_ms, const RequestContext &contex
 	if (response.status_code == 401 || response.status_code == 403) {
 		// A token was sent, so a 401 is about the token whatever the header
 		// says; an OAuth client gets a new one only on this error.
-		if (StartsWithIgnoringCase(response.www_authenticate, "Bearer") ||
+		auto offered = response.www_authenticate;
+		std::transform(offered.begin(), offered.end(), offered.begin(),
+		               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		if (offered.find("bearer") != std::string::npos ||
 		    (response.status_code == 401 && auth != AuthMode::BASIC)) {
 			throw TokenExpiredError("Oracle Fusion rejected the bearer token" + suffix);
 		}

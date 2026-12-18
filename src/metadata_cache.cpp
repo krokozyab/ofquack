@@ -649,6 +649,27 @@ bool MetadataCache::TryGetColumns(const std::string &endpoint_key, const std::st
 	}
 }
 
+std::unordered_set<std::string> MetadataCache::TablesWithColumns(const std::string &endpoint_key, int64_t ttl_seconds) {
+	std::lock_guard<std::mutex> guard(lock);
+	std::unordered_set<std::string> names;
+	if (!connection) {
+		return names;
+	}
+	try {
+		auto result = ReadRows(*connection, "SELECT DISTINCT upper(TABLE_NAME) FROM CACHED_COLUMNS WHERE ENDPOINT_KEY = '" +
+		                                        Escape(endpoint_key) + "'" + FreshnessPredicate(ttl_seconds));
+		if (!result || result->HasError()) {
+			return names;
+		}
+		for (idx_t row = 0; row < result->RowCount(); row++) {
+			names.insert(result->GetValue(0, row).ToString());
+		}
+	} catch (const std::exception &) {
+		names.clear();
+	}
+	return names;
+}
+
 bool MetadataCache::PutTables(const std::string &endpoint_key, const std::vector<ofquack::TableInfo> &tables,
                               int64_t expected) {
 	std::lock_guard<std::mutex> guard(lock);

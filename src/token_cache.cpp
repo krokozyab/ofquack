@@ -70,7 +70,10 @@ void TokenCache::Store(const std::string &host, const std::string &access_token,
 	const auto claims = ParseJwtClaims(access_token);
 	token.subject = claims.subject;
 	int64_t expires_at = 0;
-	if (claims.parsed && claims.expires_at_epoch > 0) {
+	// An exp already past by this clock is a clock running ahead of the
+	// server's, since the token has only just been issued: then the relay's
+	// relative expires_in, which no clock skews, is the better guide.
+	if (claims.parsed && claims.expires_at_epoch > token.obtained_at_epoch) {
 		expires_at = claims.expires_at_epoch;
 	} else if (expires_in_seconds > 0) {
 		expires_at = token.obtained_at_epoch + expires_in_seconds;

@@ -75,6 +75,13 @@ struct FusionAttachedState {
 	std::mutex metadata_lock;
 	bool tables_loaded = false;
 	uint64_t tables_revision = 0;
+	//! FindTable's index into `tables`, and what it was built over.
+	std::unordered_map<string, idx_t> table_index;
+	const ofquack::TableInfo *indexed_tables = nullptr;
+	idx_t indexed_count = 0;
+	//! Tables with cached columns, read once by GetDefaultEntries for the
+	//! entries the listing creates next; null outside a listing.
+	std::unique_ptr<std::unordered_set<string>> listed_with_columns;
 	std::vector<ofquack::TableInfo> tables;
 	std::unordered_map<string, std::vector<ofquack::ColumnInfo>> columns_by_table;
 	std::unordered_map<string, uint64_t> column_revisions;
@@ -151,6 +158,11 @@ struct FusionAttachedState {
 		if (columns_by_table.find(key) != columns_by_table.end()) {
 			return true;
 		}
+		if (listed_with_columns) {
+			// Read once for the listing that is creating its entries now; a table
+			// missed here is only created lazily, which is always safe.
+			return listed_with_columns->count(key) != 0;
+		}
 		std::vector<ofquack::ColumnInfo> columns;
 		return MetadataCache::Get().TryGetColumns(endpoint_key, table.name, CATALOG_CACHE_TTL_SECONDS, columns);
 	}
@@ -172,12 +184,18 @@ struct FusionAttachedState {
 	}
 
 	optional_ptr<const ofquack::TableInfo> FindTable(ClientContext &context, const string &name) {
-		for (const auto &table : Tables(context)) {
-			if (StringUtil::CIEquals(table.name, name)) {
-				return &table;
+		const auto &all = Tables(context);
+		// Indexed: a listing looks every one of tens of thousands of names up.
+		if (indexed_tables != all.data() || table_index.size() > all.size() || indexed_count != all.size()) {
+			table_index.clear();
+			for (idx_t i = 0; i < all.size(); i++) {
+				table_index.emplace(StringUtil::Upper(all[i].name), i); // the first of a name, as before
 			}
+			indexed_tables = all.data();
+			indexed_count = all.size();
 		}
-		return nullptr;
+		const auto found = table_index.find(StringUtil::Upper(name));
+		return found == table_index.end() ? nullptr : &all[found->second];
 	}
 
 	//! The key a paged read seeks by: the primary key, or failing that a unique
@@ -1100,6 +1118,8 @@ public:
 		for (const auto &table : state->tables) {
 			names.emplace_back(table.name);
 		}
+		state->listed_with_columns = std::make_unique<std::unordered_set<string>>(
+		    cache.TablesWithColumns(state->endpoint_key, CATALOG_CACHE_TTL_SECONDS));
 		return names;
 	}
 

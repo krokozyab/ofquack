@@ -6,7 +6,7 @@ namespace ofquack {
 
 namespace {
 
-enum class State { CODE, STRING, QUOTED_IDENT, LINE_COMMENT, BLOCK_COMMENT, HINT };
+enum class State { CODE, STRING, QUOTED_IDENT, LINE_COMMENT, BLOCK_COMMENT, HINT, LINE_HINT };
 
 bool IsIdentifierChar(char c) {
 	const auto uc = static_cast<unsigned char>(c);
@@ -47,6 +47,24 @@ size_t AlternativeQuoteEnd(const std::string &sql, size_t at) {
 	return end == std::string::npos ? sql.size() : end + close.size() + 1;
 }
 
+//! Whether the code before `at` ends with the keyword a hint may follow. A
+//! /*+ ... */ anywhere else -- a banner before the statement -- is a comment.
+bool AfterHintKeyword(const std::string &sql, size_t at) {
+	auto end = at;
+	while (end > 0 && std::isspace(static_cast<unsigned char>(sql[end - 1]))) {
+		end--;
+	}
+	auto start = end;
+	while (start > 0 && IsIdentifierChar(sql[start - 1])) {
+		start--;
+	}
+	std::string word;
+	for (auto i = start; i < end; i++) {
+		word.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(sql[i]))));
+	}
+	return word == "SELECT" || word == "INSERT" || word == "UPDATE" || word == "DELETE" || word == "MERGE";
+}
+
 //! Walks the statement, calling `visit(state, index)` for every character with
 //! the state it belongs to. Both NormalizeSql and FindKeyword need the same
 //! lexing; writing it twice is how the two drift apart.
@@ -70,7 +88,9 @@ void Lex(const std::string &sql, Visitor &&visit) {
 			} else if (c == '"') {
 				state = State::QUOTED_IDENT;
 			} else if (c == '-' && next == '-') {
-				state = State::LINE_COMMENT;
+				// --+ after SELECT is Oracle's one-line hint, kept like /*+ */.
+				const bool hint = i + 2 < sql.size() && sql[i + 2] == '+' && AfterHintKeyword(sql, i);
+				state = hint ? State::LINE_HINT : State::LINE_COMMENT;
 				visit(state, i);
 				visit(state, i + 1);
 				i += 2;
@@ -78,7 +98,8 @@ void Lex(const std::string &sql, Visitor &&visit) {
 			} else if (c == '/' && next == '*') {
 				// A hint is a comment to the lexer but part of the statement to
 				// Oracle, so it is tracked separately and survives normalisation.
-				state = (i + 2 < sql.size() && sql[i + 2] == '+') ? State::HINT : State::BLOCK_COMMENT;
+				state = (i + 2 < sql.size() && sql[i + 2] == '+' && AfterHintKeyword(sql, i)) ? State::HINT
+				                                                                               : State::BLOCK_COMMENT;
 				visit(state, i);
 				visit(state, i + 1);
 				i += 2;
@@ -111,6 +132,7 @@ void Lex(const std::string &sql, Visitor &&visit) {
 			continue;
 
 		case State::LINE_COMMENT:
+		case State::LINE_HINT:
 			visit(state, i);
 			if (c == '\n') {
 				state = State::CODE;

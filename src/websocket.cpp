@@ -2,6 +2,7 @@
 
 #include "base64.h"
 #include "ofquack/errors.hpp"
+#include "ofquack/proc.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -285,10 +286,7 @@ WebSocket::WebSocket(const std::string &url) : impl(new Impl()) {
 		throw PermanentError("Not a usable WebSocket URL: " + url);
 	}
 
-#ifdef _WIN32
-	WSADATA winsock_data;
-	WSAStartup(MAKEWORD(2, 2), &winsock_data);
-#endif
+	EnsureSockets();
 
 	impl->handle = socket(AF_INET, SOCK_STREAM, 0);
 	if (impl->handle == INVALID_SOCKET_HANDLE) {

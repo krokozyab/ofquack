@@ -59,8 +59,8 @@ void ScanSso(ClientContext &, TableFunctionInput &data, DataChunk &output) {
 //! Without this, several scans noticing an expired token at once would each
 //! open their own browser window -- and the person would be asked to sign in
 //! repeatedly for a single query.
-std::mutex &SignInLock() {
-	static std::mutex lock;
+std::timed_mutex &SignInLock() {
+	static std::timed_mutex lock;
 	return lock;
 }
 
@@ -87,7 +87,16 @@ unique_ptr<FunctionData> SsoLoginBind(ClientContext &context, TableFunctionBindI
 		settings.login_url = ofquack::DefaultLoginUrl(config.endpoint);
 	}
 
-	std::lock_guard<std::mutex> guard(SignInLock());
+	// Waiting behind another sign-in, which can take minutes, stays interruptible.
+	while (!SignInLock().try_lock_for(std::chrono::milliseconds(250))) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+	}
+	std::lock_guard<std::timed_mutex> guard(SignInLock(), std::adopt_lock);
+	settings.is_cancelled = [&context]() {
+		return context.IsInterrupted();
+	};
 
 	// Another query may have signed in while this one waited for the lock.
 	const auto existing = ofquack::TokenCache::Get().Lookup(host);

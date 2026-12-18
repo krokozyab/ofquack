@@ -91,6 +91,18 @@ std::string TextOfElement(const std::string &xml, const std::string &local_name)
 			if (content_start == std::string::npos) {
 				return {};
 			}
+			if (xml[content_start - 1] == '/') {
+				// <faultstring/>: empty, so the next element may say more.
+				search_from = content_start;
+				continue;
+			}
+			static const std::string CDATA = "<![CDATA[";
+			if (xml.compare(content_start + 1, CDATA.size(), CDATA) == 0) {
+				const auto cdata_end = xml.find("]]>", content_start + 1 + CDATA.size());
+				if (cdata_end != std::string::npos) {
+					return Trim(xml.substr(content_start + 1 + CDATA.size(), cdata_end - content_start - 1 - CDATA.size()));
+				}
+			}
 			const auto close = xml.find('<', content_start + 1);
 			if (close == std::string::npos) {
 				return {};
@@ -176,7 +188,8 @@ std::string DescribeFailure(const std::string &response) {
 	}
 
 	// SOAP 1.2 nests the message in Fault/Reason/Text; SOAP 1.1 uses faultstring.
-	if (FindIgnoringCase(response, "<") != std::string::npos) {
+	// Only in an envelope: an HTML page's SVG has <text> elements of its own.
+	if (FindIgnoringCase(response, "Envelope") != std::string::npos) {
 		for (const auto *element : {"faultstring", "Text", "faultcode", "exceptionName"}) {
 			const auto text = TextOfElement(response, element);
 			if (!text.empty()) {

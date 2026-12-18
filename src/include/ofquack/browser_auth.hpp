@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace ofquack {
@@ -17,6 +18,8 @@ struct BrowserAuthSettings {
 	//! The BOSS scope (RodsScope) to ask the token relay for as well; empty for none.
 	std::string boss_scope;
 	int64_t timeout_seconds = 300;
+	//! Polled while waiting for the person: Ctrl-C ends the wait.
+	std::function<bool()> is_cancelled;
 };
 
 struct BrowserAuthResult {

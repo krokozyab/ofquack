@@ -3,10 +3,55 @@
 #include "ofquack/sql_text.hpp"
 
 #include <cctype>
+#include <cstring>
 #include <cstdint>
 #include <vector>
 
 namespace ofquack {
+
+namespace {
+
+bool WordIs(const SqlToken &token, const char *word) {
+	if (token.kind != SqlToken::Kind::WORD || token.text.size() != std::strlen(word)) {
+		return false;
+	}
+	for (size_t i = 0; i < token.text.size(); i++) {
+		if (std::toupper(static_cast<unsigned char>(token.text[i])) != word[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! OFFSET n ROW(S) or FETCH FIRST|NEXT, anywhere: not a column that happens to
+//! be called offset (t.offset, or offset as an alias).
+bool HasRowLimitingClause(const std::string &sql) {
+	const auto tokens = Tokenize(sql);
+	for (size_t i = 0; i < tokens.size(); i++) {
+		const bool qualified = i > 0 && tokens[i - 1].text == ".";
+		if (qualified) {
+			continue;
+		}
+		if (WordIs(tokens[i], "FETCH") && i + 1 < tokens.size() &&
+		    (WordIs(tokens[i + 1], "FIRST") || WordIs(tokens[i + 1], "NEXT"))) {
+			return true;
+		}
+		if (WordIs(tokens[i], "OFFSET")) {
+			// The count can be an expression; ROW or ROWS ends it.
+			for (size_t j = i + 1; j < tokens.size() && j <= i + 16; j++) {
+				if (WordIs(tokens[j], "ROW") || WordIs(tokens[j], "ROWS")) {
+					return true;
+				}
+				if (WordIs(tokens[j], "FROM") || WordIs(tokens[j], "WHERE") || tokens[j].text == ",") {
+					break;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+} // namespace
 
 PaginationVerdict ClassifyForPagination(const std::string &normalized_sql, uint64_t fetch_size) {
 	if (fetch_size == 0) {
@@ -18,7 +63,7 @@ PaginationVerdict ClassifyForPagination(const std::string &normalized_sql, uint6
 	// Keyword search, not substring search: SELECT 'OFFSET' FROM t is pageable.
 	// In a subquery too: each page executes the statement again, and nothing
 	// here can tell whether such a limit would pick the same rows every time.
-	if (FindKeyword(normalized_sql, "OFFSET") != std::string::npos || FindKeyword(normalized_sql, "FETCH") != std::string::npos) {
+	if (HasRowLimitingClause(normalized_sql)) {
 		return PaginationVerdict::ALREADY_LIMITED;
 	}
 	if (FindKeyword(normalized_sql, "ROWNUM") != std::string::npos) {
@@ -161,11 +206,31 @@ bool LooksNumeric(const std::string &text) {
 			digits = true;
 		} else if (c == '.' && !dot) {
 			dot = true;
+		} else if ((c == 'e' || c == 'E') && digits) {
+			// Oracle writes 1E+20 for a large NUMBER; the exponent is an integer.
+			i++;
+			if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+				i++;
+			}
+			const auto exponent = i;
+			while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+				i++;
+			}
+			return i > exponent && i == text.size();
 		} else {
 			return false;
 		}
 	}
 	return digits;
+}
+
+//! Nothing after the seconds but an optional .digits: a zone, a stray dot or
+//! digits run on would change the value or fail Oracle's format.
+bool SecondsEndCleanly(const std::string &text) {
+	if (text.size() == 19) {
+		return true;
+	}
+	return text[19] == '.' && text.size() > 20 && text.find_first_not_of("0123456789", 20) == std::string::npos;
 }
 
 std::string Quoted(const std::string &text) {
@@ -203,7 +268,8 @@ std::string KeyLiteral(KeyKind kind, const std::string &text) {
 		if (text.size() == 10) {
 			return "TO_DATE(" + Quoted(text) + ", 'YYYY-MM-DD')";
 		}
-		if (text.size() >= 19) {
+		if (text.size() >= 19 && SecondsEndCleanly(text)) {
+			// A DATE has whole seconds; a fraction dbms_xmlgen prints is zeros.
 			return "TO_DATE(" + Quoted(IsoWithSpace(text).substr(0, 19)) + ", 'YYYY-MM-DD HH24:MI:SS')";
 		}
 		return {};
@@ -213,9 +279,9 @@ std::string KeyLiteral(KeyKind kind, const std::string &text) {
 		}
 		if (text.size() >= 19) {
 			const auto spaced = IsoWithSpace(text);
-			const bool fraction = spaced.find('.', 19) != std::string::npos;
+			const bool fraction = text.size() > 19;
 			// An offset is a zone this literal cannot carry.
-			if (spaced.find_first_not_of("0123456789", fraction ? 20 : 19) != std::string::npos) {
+			if (!SecondsEndCleanly(text)) {
 				return {};
 			}
 			return "TO_TIMESTAMP(" + Quoted(spaced) +

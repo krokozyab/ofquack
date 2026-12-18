@@ -348,18 +348,25 @@ void InferColumnTypes(const ofquack::ParsedReport &page, const vector<string> &c
 	for (const auto &column : columns) {
 		std::vector<std::string> samples;
 		samples.reserve(ofquack::TYPE_SAMPLE_ROWS);
+		bool saw_empty = false;
 		for (const auto &row : page.rows) {
 			if (samples.size() >= ofquack::TYPE_SAMPLE_ROWS) {
 				break;
 			}
 			const auto entry = row.find(column);
-			if (entry != row.end()) {
-				samples.push_back(entry->second);
+			if (entry == row.end()) {
+				continue;
 			}
+			// An empty value says nothing about the type, and must not use up the
+			// samples that would.
+			if (entry->second.empty()) {
+				saw_empty = true;
+				continue;
+			}
+			samples.push_back(entry->second);
 		}
 		// An empty CLOB is a value, and only text holds it.
-		const bool has_empty_text =
-		    page.empty_is_text && std::find(samples.begin(), samples.end(), std::string()) != samples.end();
+		const bool has_empty_text = page.empty_is_text && saw_empty;
 		column_types.push_back(has_empty_text ? LogicalType::VARCHAR : ToLogicalType(ofquack::InferColumnType(samples)));
 	}
 }

@@ -637,7 +637,14 @@ unique_ptr<FunctionData> CacheInvalidateBind(ClientContext &context, TableFuncti
                                              vector<LogicalType> &return_types, vector<Identifier> &names) {
 	FusionScanOptions options;
 	const auto config = ResolveFusionConfig(context, input.named_parameters, options);
-	const auto endpoint_key = EndpointKey(config, options.schema, CachePrincipal(config));
+	const auto principal = CachePrincipal(config);
+	if (principal.empty()) {
+		// Whose cache it is cannot be told without a token: clearing another
+		// key's would report success and leave the right one in place.
+		throw InvalidInputException("Sign in first (fusion_scanner_sso_login()): the cache is kept per person, and "
+		                            "without a token there is no telling whose to invalidate");
+	}
+	const auto endpoint_key = EndpointKey(config, options.schema, principal);
 
 	std::string table_name;
 	const auto table_name_parameter = input.named_parameters.find("table_name");
@@ -666,8 +673,12 @@ unique_ptr<FunctionData> CacheInvalidateBind(ClientContext &context, TableFuncti
 	}
 
 	auto bind_data = make_uniq<MaterialisedBindData>();
-	bind_data->rows.push_back({Value::BIGINT(static_cast<int64_t>(tables_before - cache.CountTables(endpoint_key))),
-	                           Value::BIGINT(static_cast<int64_t>(columns_before - cache.CountColumns(endpoint_key)))});
+	// Another connection may have added rows meanwhile: never a negative count.
+	const auto removed = [](idx_t before, idx_t after) {
+		return Value::BIGINT(before > after ? static_cast<int64_t>(before - after) : 0);
+	};
+	bind_data->rows.push_back(
+	    {removed(tables_before, cache.CountTables(endpoint_key)), removed(columns_before, cache.CountColumns(endpoint_key))});
 
 	names = {"tables_removed", "columns_removed"};
 	return_types = {LogicalType::BIGINT, LogicalType::BIGINT};

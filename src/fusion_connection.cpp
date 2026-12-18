@@ -271,7 +271,9 @@ ofquack::FusionConfig ResolveFusionConfig(ClientContext &context, const named_ar
 	} else if (!endpoint_override.empty()) {
 		// A scoped secret is optional here: endpoint plus username and password
 		// as named parameters is a complete configuration on its own.
-		entry = LookupByEndpoint(context, endpoint_override);
+		// Matched the way the endpoint will be used: a bare host finds the
+		// secret scoped to https://host.
+		entry = LookupByEndpoint(context, ofquack::NormalizeFusionEndpoint(endpoint_override));
 	} else {
 		entry = LookupSoleSecret(context);
 	}
@@ -388,6 +390,11 @@ ofquack::FusionConfig ResolveFusionConfig(ClientContext &context, const named_ar
 	const auto password_override = NamedString(named_parameters, "password");
 	if (!password_override.empty()) {
 		config.password = password_override;
+	}
+	if (!username_override.empty() && !password_override.empty()) {
+		// Credentials given here are what the caller means to use, also over a
+		// browser or OAuth secret.
+		config.auth = ofquack::AuthMode::BASIC;
 	}
 	const auto fetch_size_override = NamedParameter(named_parameters, "fetch_size");
 	if (!fetch_size_override.IsNull()) {

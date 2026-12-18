@@ -126,7 +126,8 @@ bool IsValidEntity(const std::string &xml, size_t at) {
 }
 
 bool IsNameStart(char c) {
-	return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == ':';
+	// A byte of a UTF-8 sequence: XML names take letters of any script.
+	return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == ':' || static_cast<unsigned char>(c) >= 0x80;
 }
 
 bool IsNameChar(char c) {
@@ -213,7 +214,10 @@ std::string SanitizeInnerXml(const std::string &xml) {
 			// Prolog, comment and CDATA are copied through outside a column;
 			// inside one they are text, the report never writes them there.
 			if (!in_column() && i + 1 < xml.size() && (xml[i + 1] == '?' || xml[i + 1] == '!')) {
-				const char *terminator = xml[i + 1] == '?' ? "?>" : (xml.compare(i, 9, "<![CDATA[") == 0 ? "]]>" : ">");
+				const char *terminator = xml[i + 1] == '?'                      ? "?>"
+				                         : xml.compare(i, 9, "<![CDATA[") == 0 ? "]]>"
+				                         : xml.compare(i, 4, "<!--") == 0      ? "-->"
+				                                                                : ">";
 				const auto end = xml.find(terminator, i);
 				const auto stop = end == std::string::npos ? xml.size() : end + std::char_traits<char>::length(terminator);
 				sanitized.append(xml, i, stop - i);
@@ -561,10 +565,17 @@ ParsedReport ParseRows(const std::string &xml) {
 				// by the rows it received carry on from the right place. Only
 				// complete rows are kept: a cut anywhere else still fails, so a
 				// block damaged in the middle is not passed off as whole.
-				const auto complete = CompleteRowsOf(sanitized);
+				// A block that ends with </ROWSET> was not cut: it is damaged
+				// in the middle, and its rows before the damage are not the result.
+				// Asked of the block as it came: the repair escapes a </ROWSET> it
+				// finds inside an unclosed value.
+				const auto last = inner_xml.find_last_not_of(" \t\r\n");
+				const bool ends_properly =
+				    last != std::string::npos && last >= 8 && inner_xml.compare(last - 8, 9, "</ROWSET>") == 0;
+				const auto complete = ends_properly ? std::string() : CompleteRowsOf(sanitized);
 				inner_doc.Clear();
 				if (complete.empty() || inner_doc.Parse(complete.c_str()) != tx2::XML_SUCCESS) {
-					if (complete.empty() && sanitized.find("<ROW>") != std::string::npos) {
+					if (complete.empty() && !ends_properly && sanitized.find("<ROW>") != std::string::npos) {
 						throw std::runtime_error(
 						    "The report's response was cut off before its first row was complete (" +
 						    std::to_string(sanitized.size()) +
@@ -576,9 +587,6 @@ ParsedReport ParseRows(const std::string &xml) {
 					// structurally damaged has to be reported as damaged: a
 					// partial result that looks whole is the one failure the
 					// caller cannot detect.
-					// Whether the block ends properly says whether this is a cut
-					// (it does not) or damage in the middle (it does).
-					const bool ends_properly = sanitized.find("</ROWSET>") != std::string::npos;
 					const std::string rows_state =
 					    complete.empty() ? "no complete row" : "the rows before the last </ROW> do not parse either";
 					throw std::runtime_error(

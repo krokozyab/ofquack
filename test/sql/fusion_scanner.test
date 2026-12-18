@@ -90,6 +90,12 @@ SELECT * FROM oracle_fusion_query('SELECT 1 FROM DUAL', secret := 'sso');
 ----
 fusion_scanner_sso_login
 
+# Whose cache to clear is unknown without a token: an error, not someone else's.
+statement error
+SELECT * FROM fusion_scanner_cache_invalidate(secret := 'sso');
+----
+Sign in first
+
 # ---------------------------------------------------------------------------
 # Binder errors: everything here fails before any network access
 # ---------------------------------------------------------------------------

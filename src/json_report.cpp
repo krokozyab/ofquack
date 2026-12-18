@@ -24,6 +24,41 @@ bool IsDigit(char c) {
 	return c >= '0' && c <= '9';
 }
 
+//! -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)? -- "---" or "1.2.3" is no number.
+bool IsJsonNumber(const std::string &text) {
+	size_t i = 0;
+	const auto digits = [&]() {
+		const auto start = i;
+		while (i < text.size() && IsDigit(text[i])) {
+			i++;
+		}
+		return i - start;
+	};
+	if (i < text.size() && text[i] == '-') {
+		i++;
+	}
+	const auto whole = digits();
+	if (whole == 0 || (whole > 1 && text[i - whole] == '0')) {
+		return false;
+	}
+	if (i < text.size() && text[i] == '.') {
+		i++;
+		if (digits() == 0) {
+			return false;
+		}
+	}
+	if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
+		i++;
+		if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+			i++;
+		}
+		if (digits() == 0) {
+			return false;
+		}
+	}
+	return i == text.size();
+}
+
 void AppendUtf8(std::string &out, uint32_t code) {
 	if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
 		code = 0xFFFD;
@@ -171,7 +206,7 @@ private:
 		while (IsDigit(Peek()) || std::string("+-.eE").find(Peek()) != std::string::npos) {
 			number.push_back(Next());
 		}
-		if (number.empty()) {
+		if (!IsJsonNumber(number)) {
 			Fail("a value");
 		}
 		return OracleNumberText(number);
@@ -225,14 +260,16 @@ private:
 				break;
 			case 'u': {
 				auto code = ReadHex4();
-				if (code >= 0xD800 && code <= 0xDBFF && Accept("\\u")) {
+				// A lone high surrogate before a valid pair must not take the
+				// pair's high half with it: each high one tries the next escape.
+				while (code >= 0xD800 && code <= 0xDBFF && Accept("\\u")) {
 					const auto low = ReadHex4();
 					if (low >= 0xDC00 && low <= 0xDFFF) {
 						code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-					} else {
-						AppendUtf8(out, code);
-						code = low;
+						break;
 					}
+					AppendUtf8(out, code);
+					code = low;
 				}
 				AppendUtf8(out, code);
 				break;

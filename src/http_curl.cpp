@@ -55,7 +55,8 @@ size_t CollectHeaderOrThrow(char *buffer, size_t size, size_t nitems, void *user
 
 	auto value = header_value("www-authenticate:");
 	if (!value.empty()) {
-		response.www_authenticate = std::move(value);
+		// A server may offer several schemes, one header each: keep them all.
+		response.www_authenticate += (response.www_authenticate.empty() ? "" : ", ") + value;
 	}
 	value = header_value("location:");
 	if (!value.empty()) {
