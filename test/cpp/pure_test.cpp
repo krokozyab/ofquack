@@ -2542,6 +2542,13 @@ void TestColumnsHoldWhatParsedInside() {
 	CHECK(mixed.rows[0].at("X") == "<a title=\"say &quot;hi&quot;\">1</a>");
 }
 
+void TestColumnOrderSurvivesALeadingNull() {
+	// dbms_xmlgen leaves A out of the first row; it still comes before B.
+	const auto report = ParseRows(MakeReportXML(EscapedForResult(
+	    "<ROWSET><ROW><B>1</B></ROW><ROW><A>2</A><B>3</B></ROW><ROW><A>4</A><C>5</C></ROW></ROWSET>")));
+	CHECK(report.columns.size() == 3 && report.columns[0] == "A" && report.columns[1] == "B" && report.columns[2] == "C");
+}
+
 void TestReview13Parsers() {
 	using ofquack::PaginationVerdict;
 	// A column called offset: a window's ROWS BETWEEN, an alias rows without AS.
@@ -2691,6 +2698,7 @@ const TestCase TESTS[] = {
     {"review 12 parsers", TestReview12Parsers},
     {"columns hold what parsed inside", TestColumnsHoldWhatParsedInside},
     {"review 13 parsers", TestReview13Parsers},
+    {"column order survives a leading null", TestColumnOrderSurvivesALeadingNull},
     {"secured views review 12", TestSecuredViewsReview12},
     {"fault text is found where it is", TestFaultTextIsFoundWhereItIs},
     {"token from a clock ahead still lasts", TestTokenFromAClockAheadStillLasts},

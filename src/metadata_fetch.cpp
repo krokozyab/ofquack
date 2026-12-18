@@ -97,6 +97,11 @@ ParsedReport QueryReport(FusionTransport &transport, const RequestContext &conte
 
 std::vector<ReportRow> Query(FusionTransport &transport, const RequestContext &context, const std::string &sql) {
 	auto report = QueryReport(transport, context, sql);
+	// Unpaged, so a cut answer is a part taken for the whole: half a key is no key.
+	if (report.truncated) {
+		throw RetryableError("Oracle Fusion cut off the answer to a metadata query after " +
+		                     std::to_string(report.rows.size()) + " rows.\nSQL: " + sql);
+	}
 	return std::move(report.rows);
 }
 

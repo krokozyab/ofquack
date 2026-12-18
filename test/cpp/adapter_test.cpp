@@ -1835,6 +1835,80 @@ void TestCastErrorModeInQueryFunction() {
 	CHECK(failed->GetError().find("on_cast_error := 'null'") != std::string::npos);
 }
 
+//! A value after the type sample that the cast would round, strip of its
+//! leading zeros or cut short is no value of that type: NULL, or the error.
+void TestInferredTypesLoseNothing() {
+	Script script;
+	std::string rows;
+	for (int i = 0; i < 20; i++) {
+		rows += "&lt;ROW&gt;&lt;N&gt;" + std::to_string(i + 1) + "&lt;/N&gt;&lt;M&gt;1.5&lt;/M&gt;&lt;/ROW&gt;";
+	}
+	rows += "&lt;ROW&gt;&lt;N&gt;1.75&lt;/N&gt;&lt;M&gt;1.239&lt;/M&gt;&lt;/ROW&gt;";
+	rows += "&lt;ROW&gt;&lt;N&gt;00012&lt;/N&gt;&lt;M&gt;2&lt;/M&gt;&lt;/ROW&gt;";
+	script.response = MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + rows + "&lt;/ROWSET&gt;"));
+	auto installed = InstallFake(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	auto counted = RunQuery(connection, "SELECT count(*), count(N), count(M) FROM "
+	                                    "oracle_fusion_query('SELECT N, M FROM T', fetch_size := 0)");
+	CHECK(counted->GetValue(0, 0).GetValue<int64_t>() == 22);
+	CHECK(counted->GetValue(1, 0).GetValue<int64_t>() == 20);
+	// A finer fraction is rounded rather than lost whole, unless errors are asked for.
+	CHECK(counted->GetValue(2, 0).GetValue<int64_t>() == 22);
+	auto failed = connection.Query("SELECT * FROM oracle_fusion_query('SELECT N, M FROM T', fetch_size := 0, "
+	                               "on_cast_error := 'error')");
+	CHECK(failed->HasError() && failed->GetError().find("1.75") != std::string::npos);
+	std::string only_m;
+	for (int i = 0; i < 20; i++) {
+		only_m += "&lt;ROW&gt;&lt;M&gt;1.5&lt;/M&gt;&lt;/ROW&gt;";
+	}
+	script.response = MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + only_m + "&lt;ROW&gt;&lt;M&gt;1.239&lt;/M&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+	auto finer = connection.Query("SELECT * FROM oracle_fusion_query('SELECT M FROM T', fetch_size := 0, "
+	                              "on_cast_error := 'error')");
+	CHECK(finer->HasError() && finer->GetError().find("1.239") != std::string::npos);
+}
+
+//! dbms_xmlgen leaves out a column NULL in every row of a page: one that turns
+//! up on a later page has no place in the schema, and is an error, not lost.
+void TestColumnFirstSeenOnALaterPageIsAnError() {
+	struct Pages : FusionTransport {
+		std::string Execute(const std::string &sql, const RequestContext &) override {
+			if (sql.find("OFFSET 1 ") != std::string::npos) {
+				return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;&lt;ROW&gt;&lt;A&gt;99&lt;/A&gt;&lt;B&gt;2&lt;/B&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+			}
+			if (AsksForALaterPage(sql)) {
+				return MakeSoapResponse(MakeReportXML("&lt;ROWSET/&gt;"));
+			}
+			return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;&lt;ROW&gt;&lt;B&gt;1&lt;/B&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+		}
+	};
+	auto transport = std::make_shared<Pages>();
+	ScopedTransportFactory installed([transport](const FusionConfig &) { return transport; });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	auto result = connection.Query("SELECT * FROM oracle_fusion_query('SELECT A, B FROM DEMO ORDER BY B', fetch_size := 1)");
+	CHECK(result->HasError() && result->GetError().find("first appeared after the first page") != std::string::npos);
+}
+
+//! An unpaged metadata answer cut short is not the answer: half a composite key
+//! seeks past rows that share its first part.
+void TestCutMetadataAnswerIsAnError() {
+	Script script;
+	script.response = MakeSoapResponse(MakeReportXML(
+	    "&lt;ROWSET&gt;\n &lt;ROW&gt;\n  &lt;COLUMN_NAME&gt;JE_HEADER_ID&lt;/COLUMN_NAME&gt;\n &lt;/ROW&gt;\n"
+	    " &lt;ROW&gt;\n  &lt;COLUMN_NAME&gt;JE_LI"));
+	FakeTransport transport(script, FusionConfig());
+	bool refused = false;
+	try {
+		ofquack::FetchPrimaryKey(transport, RequestContext(), ofquack::metadata::DICTIONARY_SCHEMA, "GL_JE_LINES");
+	} catch (const ofquack::FusionError &) {
+		refused = true;
+	}
+	CHECK(refused);
+}
+
 //! The same choice has to reach the attached catalog, where the type comes from
 //! the dictionary rather than a sample. A setting that silently does not apply
 //! to half the extension is worse than no setting.
@@ -4808,6 +4882,9 @@ const TestCase TESTS[] = {
     {"prepared metadata is only for who read it", TestPreparedMetadataIsOnlyForWhoReadIt},
     {"lossy columns are filtered here", TestLossyColumnsAreFilteredHere},
     {"dictionary failures are translated", TestDictionaryFailuresAreTranslated},
+    {"inferred types lose nothing", TestInferredTypesLoseNothing},
+    {"column first seen on a later page is an error", TestColumnFirstSeenOnALaterPageIsAnError},
+    {"cut metadata answer is an error", TestCutMetadataAnswerIsAnError},
     {"rods schema in an attached catalog", TestRodsSchemaInAnAttachedCatalog},
     {"explain shows what is sent", TestExplainShowsWhatIsSent},
     {"check setup says what is missing", TestCheckSetupSaysWhatIsMissing},

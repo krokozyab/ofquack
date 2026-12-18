@@ -58,6 +58,8 @@ struct FusionQueryBindData : public TableFunctionData {
 	string principal;
 	//! The query that bound this, whose first page is the one kept.
 	idx_t bound_in_query = 0;
+	//! Types read off the first page rather than declared with columns :=.
+	bool inferred = false;
 };
 
 struct FusionQueryGlobalState : public GlobalTableFunctionState {
@@ -421,6 +423,7 @@ unique_ptr<FunctionData> FusionQueryBind(ClientContext &context, TableFunctionBi
 		ReadDeclaredColumns(context, declared->second, bind_data->first_page, bind_data->columns, bind_data->column_types);
 	} else {
 		bind_data->columns.assign(bind_data->first_page.columns.begin(), bind_data->first_page.columns.end());
+		bind_data->inferred = true;
 
 		if (bind_data->columns.empty()) {
 			// An empty report carries no schema at all. Guessing column names by
@@ -463,6 +466,23 @@ unique_ptr<FunctionData> FusionQueryBind(ClientContext &context, TableFunctionBi
 		return_types.push_back(bind_data->column_types[i]);
 	}
 	return std::move(bind_data);
+}
+
+//! dbms_xmlgen leaves out a column NULL in every row of a page, so a column the
+//! first page did not show can appear on a later one, with no place in the
+//! schema already given to DuckDB: an error, not its values silently dropped.
+void RefuseNewColumns(const FusionQueryBindData &bind_data, const ofquack::ParsedReport &page) {
+	if (!bind_data.inferred || page.empty_is_text) {
+		return;
+	}
+	for (const auto &column : page.columns) {
+		if (std::find(bind_data.columns.begin(), bind_data.columns.end(), column) == bind_data.columns.end()) {
+			throw IOException("Column \"%s\" first appeared after the first page: dbms_xmlgen leaves out a column "
+			                  "that is NULL in every row of a page, so the schema taken from the first page lacks it. "
+			                  "Read through the JSON model (RP_ARB2_V3), declare columns := {...}, or use fetch_size := 0",
+			                  column);
+		}
+	}
 }
 
 unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
@@ -555,14 +575,38 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 			state->page = FetchPageOf(bind_data, state->paged_sql, context, 0);
 		}
 	}
+	RefuseNewColumns(bind_data, state->page);
 	state->more_pages = !state->page.rows.empty();
 	return std::move(state);
+}
+
+//! Whether a value cast to a type inferred from a sample keeps all it says:
+//! DuckDB's cast rounds 1.75 into an INTEGER, reads 00012 as 12 and cuts the
+//! time off a timestamp read as a DATE, without an error.
+bool KeepsEverything(const LogicalType &type, const string &text) {
+	using ofquack::InferredType;
+	const auto fit = ofquack::InferColumnType({text});
+	switch (type.id()) {
+	case LogicalTypeId::INTEGER:
+		return fit.type == InferredType::INTEGER;
+	case LogicalTypeId::BIGINT:
+		return fit.type == InferredType::INTEGER || fit.type == InferredType::BIGINT;
+	case LogicalTypeId::DECIMAL:
+		return fit.type == InferredType::INTEGER || fit.type == InferredType::BIGINT ||
+		       (fit.type == InferredType::DECIMAL && fit.scale <= DecimalType::GetScale(type));
+	case LogicalTypeId::DATE:
+		return fit.type == InferredType::DATE;
+	case LogicalTypeId::TIMESTAMP:
+		return fit.type == InferredType::DATE || fit.type == InferredType::TIMESTAMP;
+	default:
+		return true;
+	}
 }
 
 //! Writes one column of the current page into the output vector.
 void EmitColumn(Vector &vector, const ofquack::ParsedReport &page, idx_t from, idx_t count,
                 const string &column_name, const LogicalType &type, CastErrorMode on_cast_error,
-                const string &source) {
+                const string &source, bool inferred) {
 	auto &validity = FlatVector::ValidityMutable(vector);
 	const bool as_varchar = type.id() == LogicalTypeId::VARCHAR;
 	auto entries = as_varchar ? FlatVector::GetDataMutable<string_t>(vector) : nullptr;
@@ -592,7 +636,14 @@ void EmitColumn(Vector &vector, const ofquack::ParsedReport &page, idx_t from, i
 		// The error string is not optional: passing nullptr makes TryCast
 		// throw rather than report, which is the opposite of what is wanted.
 		string conversion_error;
-		const auto converted = Value(entry->second).DefaultTryCastAs(type, &conversion_error);
+		auto converted = Value(entry->second).DefaultTryCastAs(type, &conversion_error);
+		// A finer fraction than the sample showed is an error only when errors
+		// were asked for: as NULL the whole of a long rate would go, not its tail.
+		if (converted && inferred && !KeepsEverything(type, entry->second) &&
+		    (type.id() != LogicalTypeId::DECIMAL || on_cast_error == CastErrorMode::FAIL)) {
+			converted.reset();
+			conversion_error = "the value does not fit the type inferred from the first rows without losing part of it";
+		}
 		if (!converted) {
 			if (on_cast_error == CastErrorMode::FAIL) {
 				ThrowConversionError(source, column_name, type, entry->second, conversion_error);
@@ -618,6 +669,7 @@ void FusionQueryScan(ClientContext &context, TableFunctionInput &data, DataChunk
 		auto fetched = FetchPageOf(bind_data, state.paged_sql, context, state.rows_emitted);
 		RefuseIgnoredOffset(bind_data, state, state.paged_sql, context, fetched, state.rows_emitted);
 		RefuseTieAtBoundary(state, fetched);
+		RefuseNewColumns(bind_data, fetched);
 		state.page = std::move(fetched);
 		state.offset_in_page = 0;
 		// Only an empty page ends the scan; see FusionQueryInitGlobal.
@@ -630,7 +682,7 @@ void FusionQueryScan(ClientContext &context, TableFunctionInput &data, DataChunk
 	for (idx_t column_index = 0; column_index < bind_data.columns.size(); column_index++) {
 		EmitColumn(output.data[column_index], state.page, state.offset_in_page, to_emit,
 		           bind_data.columns[column_index], bind_data.column_types[column_index],
-		           bind_data.options.on_cast_error, bind_data.sql);
+		           bind_data.options.on_cast_error, bind_data.sql, bind_data.inferred);
 	}
 	state.offset_in_page += to_emit;
 	state.rows_emitted += to_emit;

@@ -257,7 +257,11 @@ for. It also leaves string literals byte for byte intact; the naive `\s+` replac
 Types are inferred from the first page (first `TYPE_SAMPLE_ROWS` values per column). One value
 that does not fit drops the whole column to VARCHAR. Leading zeros keep a column VARCHAR:
 `'00123'` is an account code. A later row that contradicts the inferred type becomes NULL rather
-than failing the query — `all_varchar := true` turns inference off entirely.
+than failing the query — `all_varchar := true` turns inference off entirely. "Contradicts" includes what DuckDB's
+cast would accept with a loss (`KeepsEverything`): 1.75 into an INTEGER, 00012, a time cut off into a DATE. A finer
+fraction than the sample showed is the one exception: rounded unless `on_cast_error := 'error'`, because as NULL a
+long exchange rate (40 characters on dev1) loses all of itself, not its tail. A column dbms_xmlgen first shows on a
+later page (NULL in every row of the first) fails the scan: the schema is already fixed.
 
 ## Metadata and its cache
 

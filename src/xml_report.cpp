@@ -134,6 +134,23 @@ bool IsNameChar(char c) {
 	return IsNameStart(c) || std::isdigit(static_cast<unsigned char>(c)) || c == '-' || c == '.';
 }
 
+//! Adds a row's new columns where the row puts them: dbms_xmlgen leaves out a
+//! NULL, so the first row need not show the first column, and a column seen
+//! later goes before the next one the row has that is already known.
+void AddColumns(std::vector<std::string> &columns, std::unordered_set<std::string> &seen,
+                const std::vector<std::string> &row_names) {
+	for (size_t i = 0; i < row_names.size(); i++) {
+		if (!seen.insert(row_names[i]).second) {
+			continue;
+		}
+		auto at = columns.end();
+		for (size_t j = i + 1; j < row_names.size() && at == columns.end(); j++) {
+			at = std::find(columns.begin(), columns.end(), row_names[j]);
+		}
+		columns.insert(at, row_names[i]);
+	}
+}
+
 //! A column's value. Markup that parsed inside it -- <NOTE>See <a>x</a></NOTE>
 //! from a value holding tags the report did not escape -- is part of the
 //! value, written back as it came rather than lost to GetText, which sees only
@@ -343,11 +360,7 @@ public:
 			if (!ReadRow(row, names)) {
 				return Broken();
 			}
-			for (const auto &name : names) {
-				if (seen_columns.insert(name).second) {
-					report.columns.push_back(name);
-				}
-			}
+			AddColumns(report.columns, seen_columns, names);
 			report.rows.push_back(std::move(row));
 		}
 		if (!Accept("</ROWSET>")) {
@@ -644,16 +657,16 @@ ParsedReport ParseRows(const std::string &xml) {
 		}
 		for (auto row = rowset->FirstChildElement("ROW"); row; row = row->NextSiblingElement("ROW")) {
 			ReportRow parsed;
+			std::vector<std::string> names;
 			for (auto col = row->FirstChildElement(); col; col = col->NextSiblingElement()) {
 				auto name = LocalName(*col);
 				const auto text = ColumnText(*col);
-				if (seen_columns.insert(name).second) {
-					report.columns.push_back(name);
-				}
 				if (!parsed.emplace(name, text).second) {
 					ThrowDuplicateColumn(name);
 				}
+				names.push_back(std::move(name));
 			}
+			AddColumns(report.columns, seen_columns, names);
 			report.rows.push_back(std::move(parsed));
 		}
 	}

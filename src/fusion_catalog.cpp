@@ -610,7 +610,8 @@ unique_ptr<GlobalTableFunctionState> InitPushedAggregate(ClientContext &context,
 		positions.push_back(i);
 	}
 	state->base_sql = ofquack::AppendOrderByPositions(bind_data.pushed_sql, positions);
-	if (state->paginate || bind_data.pushed_compares_text) {
+	// Text groups are among pushed_compares_text; numbers and dates order alike under any NLS_SORT.
+	if (bind_data.pushed_compares_text) {
 		RequireBinarySort(EndpointKey(bind_data.state->config, string(), bind_data.state->principal),
 		                  [&](const string &sql) { return FetchCatalogStatement(bind_data, *state, context, sql); });
 	}
@@ -783,8 +784,14 @@ unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &contex
 		}
 	}
 
-	// Text equality sent to Oracle is exact only when it compares byte by byte.
-	if ((state->paginate && bind_data.state->options.stable_paging) || compares_text) {
+	// Text equality sent to Oracle is exact only when it compares byte by byte,
+	// and text orders a page boundary only so. A key of numbers needs neither.
+	bool orders_text = state->paginate && bind_data.state->options.stable_paging &&
+	                   state->mode != FusionCatalogScanState::PagingMode::KEYSET;
+	for (const auto &part : state->key) {
+		orders_text = orders_text || (state->paginate && part.kind == ofquack::KeyKind::TEXT);
+	}
+	if (orders_text || compares_text) {
 		RequireBinarySort(EndpointKey(bind_data.state->config, string(), bind_data.state->principal),
 		                  [&](const string &sql) { return FetchCatalogStatement(bind_data, *state, context, sql); });
 	}
