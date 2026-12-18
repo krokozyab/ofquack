@@ -94,10 +94,15 @@ std::string TokenCollectionScript(const std::string &boss_scope) {
     };
     const bossScope = BOSS_SCOPE;
     if (bossScope) {
+      // A fresh anti-CSRF token, as the JDBC driver asks one right before this relay.
+      const bossCsrf = await (await fetch('/fscmRestApi/anticsrf', {
+        method: 'GET', credentials: 'same-origin', cache: 'no-store', headers: {'Accept': 'application/json'}
+      })).json();
       const bossResponse = await fetch('/fscmRestApi/tokenrelay?scopesfq=' + encodeURIComponent(bossScope), {
         method: 'GET',
         credentials: 'same-origin',
-        headers: {'X-XSRF-TOKEN': csrf.xsrftoken}
+        cache: 'no-store',
+        headers: {'Accept': 'application/json', 'X-XSRF-TOKEN': bossCsrf.xsrftoken}
       });
       const boss = bossResponse.ok ? await bossResponse.json() : {};
       result.bossToken = boss.access_token || '';

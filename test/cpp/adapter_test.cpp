@@ -4189,7 +4189,7 @@ public:
 			row = "&lt;ID&gt;42&lt;/ID&gt;";
 		} else if (sql.find("'BusinessView'") != std::string::npos) {
 			row = "&lt;P&gt;build/model/self/modules/oraErp/businessObjects/JournalLine/views/journalLinesExtract&lt;/P&gt;"
-			      "&lt;F&gt;{\"journalHeaderId\":{},\"periodName\":{},\"accountingDate\":{},\"lineLabel\":{}}&lt;/F&gt;";
+			      "&lt;F&gt;[\"journalHeaderId\",\"periodName\",\"accountingDate\",\"lineLabel\"]&lt;/F&gt;";
 		} else if (sql.find("JournalLine/bo'") != std::string::npos) {
 			row = "&lt;F&gt;{\"journalHeaderId\":{\"type\":\"int64\",\"nullable\":false},\"periodName\":{\"type\":"
 			      "\"string\"},\"lineLabel\":{\"type\":\"string\",\"dataStoreMapping\":{\"rdbms\":{\"translatable\":"

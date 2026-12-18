@@ -479,6 +479,8 @@ its own HttpClient, no BI Publisher cookie). Load-bearing, each checked live by 
 - The BOSS token comes only from `/fscmRestApi/tokenrelay?scopesfq=<RodsScope(BOSS_POD)>` in a page
   with a live Fusion session: `fusion_scanner_sso_login()` collects it beside the Fusion token
   (`TokenCache` key `RodsTokenKey(host)`). No renewal without a browser: expiry means a new sign-in.
+  It needs an anti-CSRF token of its own: reusing the one the plain relay took answered 401. On dev1 it
+  lived about an hour, against about four for the Fusion token.
 - The request shape: fields through `fieldAliases` (`<field>Value`), a filtered read through a
   `namedSelects` entry, text and numbers as `:sN` parameters, a date only inline as
   `DATE 'yyyy-mm-dd'` (BOSS answered 500 to every parameter form). Text only by `=`/`IN`.
@@ -493,10 +495,11 @@ its own HttpClient, no BI Publisher cookie). Load-bearing, each checked live by 
 - Fields with `accessModifier` other than public or readable `module` are never asked (BOSS refused the
   whole read); translatable ones neither (a whole read came back empty).
 - The catalog: `FND_BOSS_DEPLOYMENT_CACHE` of the one ACTIVE, defaulted deployment whose namespace is
-  `https://<host>`; a view's fields from its BusinessView, described by the nearest BusinessObject up
-  `$.inherits.from` (≤ 10).
+  `https://<host>`; a view's fields from its BusinessView (`$.fields` is an array of names there),
+  described by the nearest BusinessObject up `$.inherits.from` (≤ 10).
 
-**Not verified live in this extension**; not done: an `ATTACH` schema, a view listing, OAuth tokens
+**Verified live on dev1** (2026-12-18): sign-in with the BOSS token, a view described and read, types,
+text `=`/`IN` and an inline date sent, a local filter, a count matching BI Publisher's. Not done: an `ATTACH` schema, a view listing, OAuth tokens
 for BOSS, pushing `count(*)`.
 
 ## Still outstanding

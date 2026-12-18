@@ -174,6 +174,17 @@ bool SplitRodsViewPath(const std::string &path, std::string &module, std::string
 
 std::vector<std::string> RodsViewFieldNames(const std::string &fields_json) {
 	std::vector<std::string> names;
+	const auto start = fields_json.find_first_not_of(" \t\r\n");
+	if (start != std::string::npos && fields_json[start] == '[') {
+		// On a live instance: an array of names. A nested field (an object) is
+		// not read.
+		for (const auto &element : ReadJsonArray(fields_json)) {
+			if (element && !element->empty() && element->front() != '{' && element->front() != '[') {
+				names.push_back(*element);
+			}
+		}
+		return names;
+	}
 	for (const auto &member : ObjectOrEmpty(fields_json)) {
 		names.push_back(member.first);
 	}

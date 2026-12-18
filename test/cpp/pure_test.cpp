@@ -2238,6 +2238,9 @@ void TestRodsViewResolvesThroughItsObjects() {
 }
 
 void TestRodsCatalogSql() {
+	// A live instance lists a view's fields as an array of names.
+	CHECK(ofquack::RodsViewFieldNames("[\"id\",\"code\",{\"lines\":[\"x\"]}]") == std::vector<std::string>({"id", "code"}));
+	CHECK(ofquack::RodsViewFieldNames("{\"id\":{},\"code\":{}}") == std::vector<std::string>({"id", "code"}));
 	CHECK(ofquack::RodsDeploymentSql("https://h.example.com").find(
 	          "d.namespace = 'https://h.example.com' AND d.defaulted = 'Y' AND d.status = 'ACTIVE'") != std::string::npos);
 	const auto sql = ofquack::RodsViewSql("https://h.example.com", "42", "a_b");

@@ -325,7 +325,7 @@ WHERE periodName = 'Dec-26' AND accountingDate >= DATE '2026-12-01';
   first label of the host. Finding it needs an identity domain administrator.
 - **Browser sign-in only.** The token relay gives a BOSS token only to a page with a
   live Fusion session, so the token cannot be renewed without one: when it
-  expires, run `fusion_scanner_sso_login(force := true)` again.
+  expires (about an hour), run `fusion_scanner_sso_login(force := true)` again.
   `fusion_scanner_sso_status()` shows when (`boss_expires_at`).
 - A view's name alone, or `module.businessObject.view` when several modules have it.
 - **Sent to BOSS:** the columns read, and `=`/`IN` on text, `=`, `<`, `<=`, `>`,
