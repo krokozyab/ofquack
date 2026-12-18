@@ -36,6 +36,7 @@
 #include "ofquack/xml_report.hpp"
 
 #include <atomic>
+#include <optional>
 #include <cstdint>
 #include <iterator>
 #include <memory>
@@ -257,7 +258,33 @@ struct FusionAttachedState {
 		return order_keys.emplace(key, std::move(as_duckdb)).first->second;
 	}
 
-	std::vector<ofquack::ColumnInfo> Columns(ClientContext &context, const ofquack::TableInfo &table) {
+	//! Puts the table's columns in the cache file, reading Fusion if they are
+	//! not there. Touches nothing the metadata lock guards, so a resolve can
+	//! call it without the lock and leave other lookups free during the read.
+	//! What it read from Fusion, if it read: a read-only cache keeps nothing,
+	//! and Columns must not read the same again.
+	std::optional<std::vector<ofquack::ColumnInfo>> WarmColumns(ClientContext &context, const ofquack::TableInfo &table) {
+		auto &cache = MetadataCache::Get();
+		std::vector<ofquack::ColumnInfo> columns;
+		if (cache.TryGetColumns(endpoint_key, table.name, CATALOG_CACHE_TTL_SECONDS, columns)) {
+			return std::nullopt;
+		}
+		auto population = cache.PopulationMutex("columns:" + endpoint_key + ":" + StringUtil::Upper(table.name));
+		std::lock_guard<std::mutex> population_guard(*population);
+		if (cache.TryGetColumns(endpoint_key, table.name, CATALOG_CACHE_TTL_SECONDS, columns)) {
+			return std::nullopt;
+		}
+		const auto request_context = RequestContextFor(context);
+		// Views are not in FND_COLUMNS; tables are looked up by TABLE_ID.
+		columns = StringUtil::CIEquals(table.type, "VIEW") || table.table_id.empty()
+		              ? ofquack::FetchColumnsOfView(*transport, request_context, options.schema, table.name)
+		              : ofquack::FetchColumnsOfTables(*transport, request_context, options.schema, {table});
+		cache.PutColumns(endpoint_key, table.name, columns);
+		return columns;
+	}
+
+	std::vector<ofquack::ColumnInfo> Columns(ClientContext &context, const ofquack::TableInfo &table,
+	                                         const std::vector<ofquack::ColumnInfo> *read = nullptr) {
 		const auto key = StringUtil::Upper(table.name);
 		SynchronizeColumns(table.name);
 		const auto known = columns_by_table.find(key);
@@ -271,7 +298,10 @@ struct FusionAttachedState {
 			auto population = cache.PopulationMutex("columns:" + endpoint_key + ":" + key);
 			std::lock_guard<std::mutex> population_guard(*population);
 			columns.clear();
-			if (!cache.TryGetColumns(endpoint_key, table.name, CATALOG_CACHE_TTL_SECONDS, columns)) {
+			if (read && !cache.TryGetColumns(endpoint_key, table.name, CATALOG_CACHE_TTL_SECONDS, columns)) {
+				// Just read by WarmColumns and not kept: a read-only cache.
+				columns = *read;
+			} else if (!read && !cache.TryGetColumns(endpoint_key, table.name, CATALOG_CACHE_TTL_SECONDS, columns)) {
 				const auto request_context = RequestContextFor(context);
 				// Views are not in FND_COLUMNS; tables are looked up by TABLE_ID.
 				columns = StringUtil::CIEquals(table.type, "VIEW") || table.table_id.empty()
@@ -942,17 +972,28 @@ public:
 		if (!unresolved) {
 			return;
 		}
+		ofquack::TableInfo source;
+		{
+			std::lock_guard<std::mutex> guard(state->metadata_lock);
+			if (!unresolved) {
+				return;
+			}
+			auto table = state->FindTable(context, name.GetIdentifierName());
+			if (!table) {
+				throw BinderException("Oracle Fusion no longer lists \"%s\"", object_name);
+			}
+			source = state->SourceOf(*table);
+		}
+		// The read itself without the lock: it takes seconds, and every other
+		// lookup in this catalog -- a listing, another table -- would wait.
+		const auto read = state->WarmColumns(context, source);
 		std::lock_guard<std::mutex> guard(state->metadata_lock);
 		// Another binder may have resolved it while this one waited; replacing
 		// the columns again would pull them out from under that binder.
 		if (!unresolved) {
 			return;
 		}
-		auto table = state->FindTable(context, name.GetIdentifierName());
-		if (!table) {
-			throw BinderException("Oracle Fusion no longer lists \"%s\"", object_name);
-		}
-		auto fetched = state->Columns(context, state->SourceOf(*table));
+		auto fetched = state->Columns(context, source, read ? &*read : nullptr);
 		if (fetched.empty()) {
 			throw BinderException(
 			    "Oracle Fusion lists \"%s\" but returned no column information for it, so it cannot be "

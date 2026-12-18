@@ -179,6 +179,8 @@ struct RodsBindData : public TableFunctionData {
 	ofquack::FusionConfig config;
 	FusionScanOptions options;
 	string principal;
+	//! Whose BOSS token the read began with; every page is asked as them.
+	string boss_principal;
 	ofquack::RodsView view;
 	vector<FusionColumn> columns;
 };
@@ -342,12 +344,14 @@ unique_ptr<FunctionData> RodsBind(ClientContext &context, TableFunctionBindInput
 	bind_data->config = ResolveFusionConfig(context, input.named_parameters, bind_data->options);
 	RequireUsableCredentials(bind_data->config);
 	const auto host = ofquack::HostOf(bind_data->config.endpoint);
-	if (!ofquack::TokenCache::Get().Lookup(ofquack::RodsTokenKey(host)).Valid()) {
+	const auto boss_token = ofquack::TokenCache::Get().Lookup(ofquack::RodsTokenKey(host));
+	if (!boss_token.Valid()) {
 		throw IOException("No BOSS token is held for %s, or it has expired: set BOSS_POD on the secret and run "
 		                  "SELECT * FROM fusion_scanner_sso_login(force := true)",
 		                  host);
 	}
 	bind_data->principal = CachePrincipal(bind_data->config);
+	bind_data->boss_principal = ofquack::TokenPrincipal(boss_token.access_token);
 	try {
 		auto transport = ofquack::CreateTransport(bind_data->config);
 		bind_data->view = DescribeRodsView(*transport, RodsContext(context, bind_data->principal),
@@ -419,7 +423,9 @@ void RodsFetchPage(ClientContext &context, const RodsBindData &bind_data, RodsSc
 	const auto body = ofquack::BuildRodsRequest(state.read, state.offset, ofquack::RODS_PAGE_ROWS);
 	string response;
 	try {
-		response = state.transport->ExtractRods(body, RodsContext(context, bind_data.principal));
+		auto request_context = RodsContext(context, bind_data.principal);
+		request_context.principal = bind_data.boss_principal;
+		response = state.transport->ExtractRods(body, request_context);
 		std::vector<std::string> types;
 		for (const auto &column : state.read.columns) {
 			types.push_back(bind_data.view.Field(column)->type);

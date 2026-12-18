@@ -1,3 +1,4 @@
+#include "ofquack/error_codes.hpp"
 #include "ofquack/metadata_functions.hpp"
 
 #include "duckdb/function/table_function.hpp"
@@ -46,6 +47,11 @@ constexpr int64_t DEFAULT_TTL_SECONDS = 0;
 //! a cursor over rows that bind already assembled.
 struct MaterialisedBindData : public TableFunctionData {
 	vector<vector<Value>> rows;
+	//! Set for what a person may see: a prepared statement runs these rows
+	//! again later, and only for the person they were read for.
+	bool pinned = false;
+	ofquack::FusionConfig config;
+	std::string principal;
 };
 
 struct MaterialisedState : public GlobalTableFunctionState {
@@ -56,7 +62,13 @@ struct MaterialisedState : public GlobalTableFunctionState {
 	}
 };
 
-unique_ptr<GlobalTableFunctionState> InitMaterialised(ClientContext &, TableFunctionInitInput &) {
+unique_ptr<GlobalTableFunctionState> InitMaterialised(ClientContext &, TableFunctionInitInput &input) {
+	const auto &bind_data = input.bind_data->Cast<MaterialisedBindData>();
+	if (bind_data.pinned && CachePrincipal(bind_data.config) != bind_data.principal) {
+		throw InvalidInputException(WithErrorCode(ofquack::error_code::NOT_SIGNED_IN),
+		                            "The signed-in user changed, or signed out, since this statement was prepared; "
+		                            "prepare it again");
+	}
 	return make_uniq<MaterialisedState>();
 }
 
@@ -174,6 +186,9 @@ unique_ptr<FunctionData> TablesBind(ClientContext &context, TableFunctionBindInp
 	                         MetadataPageSize(context, input.named_parameters), refresh);
 
 	auto bind_data = make_uniq<MaterialisedBindData>();
+	bind_data->pinned = true;
+	bind_data->config = config;
+	bind_data->principal = principal;
 	for (const auto &table : tables) {
 		bind_data->rows.push_back({Value(table.name), Value(table.type), Value(table.remarks), Value(table.table_id)});
 	}
@@ -257,6 +272,9 @@ unique_ptr<FunctionData> ColumnsBind(ClientContext &context, TableFunctionBindIn
 	}
 
 	auto bind_data = make_uniq<MaterialisedBindData>();
+	bind_data->pinned = true;
+	bind_data->config = config;
+	bind_data->principal = principal;
 	for (const auto &column : columns) {
 		// `lossy` is the closest thing to a warning this can give: DuckDB v1.5.5
 		// has no channel an extension can put a notice on, and a column that

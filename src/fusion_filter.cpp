@@ -571,7 +571,9 @@ FusionFilterSplit SplitFusionFilters(const TableFilterSet &filters, const vector
 			// only here.
 			const bool text_as_oracle = column.type.id() != LogicalTypeId::VARCHAR ||
 			                            column.oracle_type_name == "VARCHAR2" || column.oracle_type_name == "NVARCHAR2";
-			if (!translate && shape && column.type_from_dictionary && text_as_oracle) {
+			// A lossy column holds values rounded on the way in: Oracle compares
+			// the exact NUMBER, DuckDB the rounded one, and they disagree.
+			if (!translate && shape && column.type_from_dictionary && text_as_oracle && !column.lossy) {
 				string ranges;
 				if (optional && KeyRanges(*shape, column, QuoteIdentifier(column.name), ranges)) {
 					split.where += (split.where.empty() ? "" : " AND ") + ranges;

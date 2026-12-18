@@ -243,6 +243,12 @@ public:
 			                        ", or it has expired: set BOSS_POD on the secret and run SELECT * FROM "
 			                        "fusion_scanner_sso_login(force := true)");
 		}
+		// Every page as the person the read began as: a sign-in between pages
+		// would otherwise mix two people's rows in one result.
+		if (!context.principal.empty() && TokenPrincipal(token.access_token) != context.principal) {
+			throw AuthenticationError("Another user has signed in to Oracle Fusion since this RODS read began; run it "
+			                          "again");
+		}
 		HttpRequest request;
 		request.url = "https://" + host + "/api/boss/extraction/extract";
 		request.body = body;
@@ -377,7 +383,8 @@ private:
 	//! person may see other reports; a renewed token is still the same person.
 	std::string Principal() {
 		if (config.auth == AuthMode::OAUTH) {
-			return "oauth:" + config.oauth.client_id + "@" + config.oauth.token_endpoint;
+			// The scope too: one client with another scope may see other reports.
+			return "oauth:" + config.oauth.client_id + " " + config.oauth.scope + "@" + config.oauth.token_endpoint;
 		}
 		const auto header = AuthorizationHeader();
 		if (config.auth == AuthMode::BEARER) {

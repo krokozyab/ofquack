@@ -374,8 +374,10 @@ written exactly goes into the Oracle `WHERE`, and the rest comes back as an expr
 evaluates over each chunk (`FusionCatalogScan`; a chunk it empties is not the end of the scan).
 A refusal costs speed, never rows. Kept in DuckDB: ordered comparison on text (`NLS_SORT`), the
 empty string (Oracle stores `''` as NULL), strings over 4,000 bytes, dates before 1582-10-15,
-functions of a column, multi-column predicates, and any column whose type was inferred rather
-than read from the dictionary. Text equality triggers `RequireBinarySort` even without paging.
+functions of a column, multi-column predicates, any column whose type was inferred rather
+than read from the dictionary, text that is not VARCHAR2/NVARCHAR2 (CHAR pads, a LOB refuses =),
+and a lossy column -- a NUMBER without precision read as DOUBLE or DECIMAL(38,6), which Oracle
+compares exact and DuckDB rounded. Text equality triggers `RequireBinarySort` even without paging.
 An optional filter (a join's hint) is sent when it translates and dropped when it does not.
 A contiguous `IN` arrives from DuckDB as a range; a scattered one longer than 1,000 is sent as
 several lists joined by `OR`.

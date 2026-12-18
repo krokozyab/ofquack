@@ -147,11 +147,12 @@ std::string ColumnsByTableIds(const std::string &schema, const std::vector<std::
 	    << " c.description AS REMARKS,"
 	    << " c.table_id AS TABLE_ID"
 	    << " FROM FND_COLUMNS c"
-	    << " JOIN FND_TABLES t ON c.table_id = t.table_id AND c.application_id = t.application_id"
+	    // Fusion's FND_TABLES has no APPLICATION_ID (ORA-00904 on dev1): table_id alone.
+	    << " JOIN FND_TABLES t ON c.table_id = t.table_id"
 	    << " WHERE c.table_id IN (" << JoinNumeric(table_ids) << ")"
 	    // Unique to the end: pages cut by OFFSET would repeat or skip a column
 	    // that ties with its neighbour, and the result is cached for good.
-	    << " ORDER BY c.table_id, COALESCE(c.column_sequence, c.column_id), c.application_id, c.column_id";
+	    << " ORDER BY c.table_id, COALESCE(c.column_sequence, c.column_id), c.column_id, c.column_name";
 	return oss.str();
 }
 

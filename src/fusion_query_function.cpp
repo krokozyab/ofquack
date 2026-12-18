@@ -237,8 +237,10 @@ void CollectUnsortable(const FusionQueryBindData &bind_data, ClientContext &cont
 
 //! The columns Oracle agrees to order by. Called only after it refused the order
 //! over every column, which is what a CLOB or LONG in the select list does.
-std::vector<string> SortableColumns(const FusionQueryBindData &bind_data, ClientContext &context) {
-	const auto &all = bind_data.first_page.columns;
+//! `all`: the columns of the order that was refused -- this run's, which a
+//! prepared statement bound to an empty result did not know at bind.
+std::vector<string> SortableColumns(const FusionQueryBindData &bind_data, ClientContext &context,
+                                    const std::vector<string> &all) {
 	// The whole set is already known to be refused; the search starts from
 	// its halves.
 	std::vector<string> unsortable;
@@ -543,7 +545,7 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 				                  "own, or fetch it in one request with fetch_size := 0.\nSQL: %s",
 				                  bind_data.sql);
 			}
-			state->order_columns = SortableColumns(bind_data, context);
+			state->order_columns = SortableColumns(bind_data, context, order_columns);
 			state->paged_sql = ofquack::WrapWithOrderBy(bind_data.sql, OrderTerms(bind_data, state->order_columns));
 			state->page = FetchPageOf(bind_data, state->paged_sql, context, 0);
 		}

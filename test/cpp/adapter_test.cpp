@@ -989,6 +989,9 @@ public:
 				                              "datatypes: expected - got CLOB");
 			}
 		}
+		if (empty) {
+			return MakeSoapResponse(MakeReportXML("&lt;ROWSET/&gt;"));
+		}
 		if (sql.find("WHERE ROWNUM <= 1") != std::string::npos) {
 			return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;&lt;ROW&gt;&lt;ID&gt;0&lt;/ID&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
 		}
@@ -1006,6 +1009,7 @@ public:
 	}
 
 	int probes = 0;
+	bool empty = false;
 
 private:
 	Script &script;
@@ -4241,8 +4245,9 @@ public:
 		return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;&lt;ROW&gt;" + row + "&lt;/ROW&gt;&lt;/ROWSET&gt;"));
 	}
 
-	std::string ExtractRods(const std::string &body, const RequestContext &) override {
+	std::string ExtractRods(const std::string &body, const RequestContext &context) override {
 		script.executed_sql.push_back(body);
+		script.subjects.push_back(context.principal);
 		int offset = 0;
 		const auto at = body.find(" OFFSET ");
 		if (at != std::string::npos) {
@@ -4337,6 +4342,9 @@ void TestRodsPagesByKey() {
 		reads += request.find("\"viewQueries\"") != std::string::npos;
 	}
 	CHECK(reads == 3);
+	// Every page asked as whose BOSS token the read began with.
+	const auto boss = ofquack::TokenPrincipal(std::string(60, 'b'));
+	CHECK(!script.subjects.empty() && script.subjects.back() == boss);
 	ofquack::TokenCache::Get().Clear();
 }
 
@@ -4404,6 +4412,54 @@ void TestNullMatchingJoinSendsNoKeys() {
 	                     "t(i) UNION ALL SELECT NULL) v ON h.JE_HEADER_ID IS NOT DISTINCT FROM v.k");
 	CHECK(script.executed_sql.back().find("IN (2, 102") == std::string::npos);
 	CHECK(script.executed_sql.back().find("BETWEEN") == std::string::npos);
+}
+
+
+//! Review 11.
+void TestPreparedOnEmptyResultFindsItsLobs() {
+	Script script;
+	std::shared_ptr<ClobTransport> transport;
+	ScopedTransportFactory installed([&](const FusionConfig &) {
+		if (!transport) {
+			transport = std::make_shared<ClobTransport>(script);
+			transport->empty = true;
+		}
+		return transport;
+	});
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	RunQuery(connection, "PREPARE s AS SELECT * FROM oracle_fusion_query('SELECT ID, NAME, TEXT, STATUS FROM V', "
+	                     "fetch_size := 10, columns := {'ID': 'BIGINT', 'NAME': 'VARCHAR', 'TEXT': 'VARCHAR', "
+	                     "'STATUS': 'VARCHAR'})");
+	transport->empty = false;
+	CHECK(RunQuery(connection, "EXECUTE s")->RowCount() == 25);
+}
+
+void TestPreparedMetadataIsOnlyForWhoReadIt() {
+	ResetCache();
+	Script script;
+	auto installed = InstallCatalog(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateBrowserSecret(connection);
+	ofquack::TokenCache::Get().Clear();
+	ofquack::TokenCache::Get().Store("sso.example.com", "aaa.bbb.ccc", "", 3600);
+	RunQuery(connection, "PREPARE t AS SELECT count(*) FROM oracle_fusion_tables(secret := 'sso')");
+	RunQuery(connection, "EXECUTE t");
+	ofquack::TokenCache::Get().Clear();
+	auto after = connection.Query("EXECUTE t");
+	CHECK(after->HasError() && after->GetError().find("prepare it again") != std::string::npos);
+}
+
+void TestLossyColumnsAreFilteredHere() {
+	duckdb::TableFilterSet filters;
+	filters.PushFilter(duckdb::ProjectionIndex(0), duckdb::ExpressionFilter::CreateComparisonFilter(
+	                                                   duckdb::ExpressionType::COMPARE_EQUAL, duckdb::Value::DOUBLE(1.5)));
+	duckdb::vector<duckdb::FusionColumn> columns = {{"AMOUNT", duckdb::LogicalType::DOUBLE, "NUMBER", true, true}};
+	duckdb::vector<duckdb::column_t> scanned = {0};
+	const auto split = duckdb::SplitFusionFilters(filters, columns, scanned);
+	CHECK(split.where.empty() && split.local);
 }
 
 struct TestCase {
@@ -4541,6 +4597,9 @@ const TestCase TESTS[] = {
     {"rods repeated key is an error", TestRodsRepeatedKeyIsAnError},
     {"text filters go only to varchar2", TestTextFiltersGoOnlyToVarchar2},
     {"null matching join sends no keys", TestNullMatchingJoinSendsNoKeys},
+    {"prepared on empty result finds its lobs", TestPreparedOnEmptyResultFindsItsLobs},
+    {"prepared metadata is only for who read it", TestPreparedMetadataIsOnlyForWhoReadIt},
+    {"lossy columns are filtered here", TestLossyColumnsAreFilteredHere},
 };
 
 } // namespace

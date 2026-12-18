@@ -128,7 +128,16 @@ std::string TokenPrincipal(const std::string &token) {
 		return {};
 	}
 	const auto subject = ParseJwtClaims(token).subject;
-	return subject.empty() ? "token:" + std::to_string(std::hash<std::string>()(token)) : "bearer:" + subject;
+	if (!subject.empty()) {
+		return "bearer:" + subject;
+	}
+	// FNV-1a, not std::hash: this lands in the cache file's keys, and std::hash
+	// is free to differ between standard libraries and releases of one.
+	uint64_t hash = UINT64_C(14695981039346656037);
+	for (const char c : token) {
+		hash = (hash ^ static_cast<unsigned char>(c)) * UINT64_C(1099511628211);
+	}
+	return "token:" + std::to_string(hash);
 }
 
 } // namespace ofquack

@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <functional>
 #include <mutex>
+#include <memory>
+#include <map>
+#include <chrono>
 
 namespace ofquack {
 
@@ -78,10 +81,27 @@ std::string OAuthAccessToken(const OAuthClient &client, HttpClient &http, uint64
 	if (const auto held = cache.Lookup(key); held.Valid()) {
 		return held.access_token;
 	}
-	// One request at a time: a burst of callers with no token would otherwise
-	// each ask the identity provider, and the first answer serves them all.
-	static std::mutex fetching;
-	std::lock_guard<std::mutex> guard(fetching);
+	// One request at a time per client: a burst of callers with no token would
+	// otherwise each ask the identity provider, and the first answer serves
+	// them all. Per client, so a stalled provider holds up only its own, and
+	// the wait stays cancellable.
+	static std::mutex registry_lock;
+	static std::map<std::string, std::shared_ptr<std::timed_mutex>> fetching;
+	std::shared_ptr<std::timed_mutex> mine;
+	{
+		std::lock_guard<std::mutex> guard(registry_lock);
+		auto &slot = fetching[key];
+		if (!slot) {
+			slot = std::make_shared<std::timed_mutex>();
+		}
+		mine = slot;
+	}
+	while (!mine->try_lock_for(std::chrono::milliseconds(100))) {
+		if (is_cancelled && is_cancelled()) {
+			throw CancelledError("The OAuth token request was cancelled");
+		}
+	}
+	std::lock_guard<std::timed_mutex> guard(*mine, std::adopt_lock);
 	if (const auto held = cache.Lookup(key); held.Valid()) {
 		return held.access_token;
 	}

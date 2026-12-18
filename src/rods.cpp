@@ -368,6 +368,7 @@ std::vector<std::vector<std::optional<std::string>>> ParseRodsRows(const std::st
 	for (const auto &element : ReadJsonArray(body)) {
 		std::vector<std::optional<std::string>> row(columns.size());
 		std::vector<char> kinds;
+		std::vector<bool> seen(columns.size(), false);
 		auto members = ReadJsonObject(element.value_or(""), &kinds);
 		for (size_t m = 0; m < members.size(); m++) {
 			auto &member = members[m];
@@ -376,6 +377,11 @@ std::vector<std::vector<std::optional<std::string>>> ParseRodsRows(const std::st
 				throw PermanentError("RODS: BOSS returned a field that was not asked for: " + member.first);
 			}
 			const auto index = static_cast<size_t>(at - columns.begin());
+			// A repeated key would leave one value silently in place of the other.
+			if (seen[index]) {
+				throw PermanentError("RODS: BOSS returned " + member.first + " twice in one row");
+			}
+			seen[index] = true;
 			if (kinds[m] != 'z' && !FitsType(kinds[m], member.second.value_or(""), types[index])) {
 				throw PermanentError("RODS: BOSS returned " + member.first + " = " + member.second->substr(0, 50) +
 				                     ", which is no " + types[index]);

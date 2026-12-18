@@ -103,7 +103,38 @@ std::string TextOfElement(const std::string &xml, const std::string &local_name)
 					return Trim(xml.substr(content_start + 1 + CDATA.size(), cdata_end - content_start - 1 - CDATA.size()));
 				}
 			}
-			const auto close = xml.find('<', content_start + 1);
+			// To the element's own end tag, markup inside it dropped:
+			// <Text>Error <b>here</b></Text> says all of that.
+			const auto end_tag = FindIgnoringCase(xml, "</", content_start + 1);
+			size_t close = std::string::npos;
+			for (auto at = end_tag; at != std::string::npos; at = FindIgnoringCase(xml, "</", at + 2)) {
+				auto name_at = at + 2;
+				const auto name_end = xml.find_first_of(" \t\r\n>", name_at);
+				const auto prefix = xml.rfind(':', name_end);
+				if (prefix != std::string::npos && prefix > at) {
+					name_at = prefix + 1;
+				}
+				if (name_end != std::string::npos && name_end - name_at == local_name.size() &&
+				    MatchesIgnoringCase(xml, name_at, local_name)) {
+					close = at;
+					break;
+				}
+			}
+			if (close != std::string::npos) {
+				std::string text;
+				bool in_tag = false;
+				for (auto i = content_start + 1; i < close; i++) {
+					if (xml[i] == '<') {
+						in_tag = true;
+					} else if (xml[i] == '>') {
+						in_tag = false;
+					} else if (!in_tag) {
+						text.push_back(xml[i]);
+					}
+				}
+				return Trim(text);
+			}
+			close = xml.find('<', content_start + 1);
 			if (close == std::string::npos) {
 				return {};
 			}

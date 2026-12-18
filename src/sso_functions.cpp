@@ -126,6 +126,9 @@ unique_ptr<FunctionData> SsoLoginBind(ClientContext &context, TableFunctionBindI
 	}
 
 	ofquack::TokenCache::Get().Store(host, result.access_token, result.refresh_token, result.expires_in_seconds);
+	// The BOSS token of whoever signed in before is not this person's: gone,
+	// whether or not this sign-in gets one.
+	ofquack::TokenCache::Get().Forget(ofquack::RodsTokenKey(host));
 	if (!settings.boss_scope.empty()) {
 		if (result.boss_token.size() < 50) {
 			throw IOException(WithErrorCode(ofquack::error_code::NOT_SIGNED_IN),

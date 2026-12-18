@@ -2207,6 +2207,9 @@ void TestRodsRowsAreReadByName() {
 	CHECK(Throws([]() { ofquack::ParseRodsRows("[{\"x\":9223372036854775808}]", {"x"}, {"int64"}); }));
 	CHECK(Throws([]() { ofquack::ParseRodsRows("[{\"x\":\"true\"}]", {"x"}, {"boolean"}); }));
 	CHECK(Throws([]() { ofquack::ParseRodsRows("[{\"x\":5}]", {"x"}, {"string"}); }));
+	// A key twice would leave one value silently in place of the other.
+	CHECK(Throws([]() { ofquack::ParseRodsRows("[{\"x\":1,\"x\":2}]", {"x"}, {"int64"}); }));
+	CHECK(Throws([]() { ofquack::ParseRodsRows("[{\"x\":null,\"x\":2}]", {"x"}, {"int64"}); }));
 	CHECK(ofquack::ParseRodsRows("[{\"x\":0.50}]", {"x"}, {"double"})[0][0] == std::optional<std::string>(".5"));
 	CHECK(ofquack::ParseRodsRows("[{\"x\":true}]", {"x"}, {"boolean"})[0][0] == std::optional<std::string>("true"));
 }
@@ -2346,8 +2349,8 @@ void TestWebSocketUrlRefusesAPortOutOfRange() {
 
 void TestColumnsByTableIdsPagesByAUniqueOrder() {
 	const auto sql = ofquack::metadata::ColumnsByTableIds("FUSION", {"1"});
-	CHECK(sql.find("c.application_id = t.application_id") != std::string::npos);
-	CHECK(sql.find("ORDER BY c.table_id, COALESCE(c.column_sequence, c.column_id), c.application_id, c.column_id") !=
+	CHECK(sql.find("application_id") == std::string::npos); // Fusion's FND_TABLES has none
+	CHECK(sql.find("ORDER BY c.table_id, COALESCE(c.column_sequence, c.column_id), c.column_id, c.column_name") !=
 	      std::string::npos);
 }
 
@@ -2444,6 +2447,11 @@ void TestFaultTextIsFoundWhereItIs() {
 	                               "</faultstring></env:Fault></env:Body></env:Envelope>") == "Report <x> missing");
 	CHECK(ofquack::DescribeFailure("<env:Envelope><env:Fault><faultstring/><env:Reason><env:Text>Bad request</env:Text>"
 	                               "</env:Reason></env:Fault></env:Envelope>") == "Bad request");
+	// Markup inside the message is dropped, not the text after it.
+	CHECK(ofquack::DescribeFailure("<env:Envelope><env:Fault><env:Reason><env:Text>Report <b>RP</b> not found</env:Text>"
+	                               "</env:Reason></env:Fault></env:Envelope>") == "Report RP not found");
+	// A token with no subject is keyed the same in every build.
+	CHECK(ofquack::TokenPrincipal("opaque") == "token:8726718400214209214");
 	// An HTML page's SVG text is not the page's message.
 	CHECK(ofquack::DescribeFailure("<html><head><title>Sign in</title></head><body><svg><text>logo</text></svg>"
 	                               "</body></html>") == "Sign in");
