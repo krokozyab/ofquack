@@ -587,6 +587,27 @@ than reporting a successful no-op.
 
 ---
 
+## Diagnostics
+
+### `fusion_scanner_check_setup()`
+
+Each step of reaching Fusion with the secret, its outcome and what to do about a failure:
+`secret`, `credentials`, `report` (the old report runs a statement), `json report`
+(`RP_ARB2_V3.xdo` runs one), `text order` (NLS_SORT and NLS_COMP are BINARY) and `boss` (a BOSS
+token is held and the deployment is found, when the secret has `BOSS_POD`). A step that cannot run
+says which one stopped it. Takes the same `secret :=` and other parameters as the query functions.
+
+```sql
+SELECT * FROM fusion_scanner_check_setup();
+```
+
+### What `EXPLAIN` shows
+
+`EXPLAIN` of a query over an attached table, `oracle_fusion_query` or a RODS view shows what is
+sent: the Oracle statement before paging, with the WHERE that went to Oracle, or the first BOSS
+request as JSON (the form OIC and Postman take). When some filters stay with DuckDB, the plan says
+so. Nothing is sent to Fusion to produce it, beyond what binding the query already costs.
+
 ## Housekeeping
 
 ### Finding the functions from SQL

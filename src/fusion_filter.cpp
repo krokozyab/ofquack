@@ -519,6 +519,11 @@ void AddLocal(unique_ptr<Expression> &local, unique_ptr<Expression> piece) {
 
 } // namespace
 
+bool IsVarchar2(const string &oracle_type_name) {
+	// FND_COLUMNS spells the type as one letter: V is VARCHAR2, C is CHAR.
+	return oracle_type_name == "VARCHAR2" || oracle_type_name == "NVARCHAR2" || oracle_type_name == "V";
+}
+
 FusionFilterSplit SplitFusionFilters(const TableFilterSet &filters, const vector<FusionColumn> &columns,
                                      const vector<column_t> &scanned_columns,
                                      const FusionFilterTranslator &translate) {
@@ -569,8 +574,7 @@ FusionFilterSplit SplitFusionFilters(const TableFilterSet &filters, const vector
 			// text compares the same only as VARCHAR2: CHAR pads, a NUMBER read as
 			// text converts the literal, a LOB refuses = and an empty LOB is NULL
 			// only here.
-			const bool text_as_oracle = column.type.id() != LogicalTypeId::VARCHAR ||
-			                            column.oracle_type_name == "VARCHAR2" || column.oracle_type_name == "NVARCHAR2";
+			const bool text_as_oracle = column.type.id() != LogicalTypeId::VARCHAR || IsVarchar2(column.oracle_type_name);
 			// A lossy column holds values rounded on the way in: Oracle compares
 			// the exact NUMBER, DuckDB the rounded one, and they disagree.
 			if (!translate && shape && column.type_from_dictionary && text_as_oracle && !column.lossy) {

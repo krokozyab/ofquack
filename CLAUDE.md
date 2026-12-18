@@ -375,7 +375,9 @@ evaluates over each chunk (`FusionCatalogScan`; a chunk it empties is not the en
 A refusal costs speed, never rows. Kept in DuckDB: ordered comparison on text (`NLS_SORT`), the
 empty string (Oracle stores `''` as NULL), strings over 4,000 bytes, dates before 1582-10-15,
 functions of a column, multi-column predicates, any column whose type was inferred rather
-than read from the dictionary, text that is not VARCHAR2/NVARCHAR2 (CHAR pads, a LOB refuses =),
+than read from the dictionary, text that is not VARCHAR2/NVARCHAR2 (CHAR pads, a LOB refuses =; `IsVarchar2` -- FND_COLUMNS
+spells VARCHAR2 as `V` and CHAR as `C`, and testing for "VARCHAR2" alone kept every table's text
+filters local),
 and a lossy column -- a NUMBER without precision read as DOUBLE or DECIMAL(38,6), which Oracle
 compares exact and DuckDB rounded. Text equality triggers `RequireBinarySort` even without paging.
 An optional filter (a join's hint) is sent when it translates and dropped when it does not.
@@ -398,6 +400,15 @@ left nothing local), no sample, no join filter. Grouped results page by `ORDER B
 pages of `PUSHED_AGGREGATE_PAGE_ROWS` (10,000): each page reruns the grouping, so 500-row pages
 made 14,626 groups take 53 s instead of 8. Sums come back as `TO_CHAR(…, 'TM9')` with the
 decimal point spelled out. Tests that mean the scan itself turn it off.
+
+## EXPLAIN and diagnostics
+
+A scan's `to_string` sees only its bind data, while the filters and columns arrive at init. So
+`OptimizeFusionPlan` ends with `ExplainScans`: over the final plan it works out each attached scan's
+Oracle statement (`SplitFusionFilters` on the LogicalGet's filters) and each RODS scan's first BOSS
+request (`ExplainRodsScan`, the same `PlanRodsRead` the scan uses) and stores them in the bind data
+for `EXPLAIN`. `fusion_scanner_check_setup()` (`src/check_setup.cpp`) runs each step of the setup and
+reports what failed and why.
 
 ## SSO
 

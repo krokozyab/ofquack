@@ -1,0 +1,207 @@
+#include "ofquack/check_setup.hpp"
+
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "ofquack/errors.hpp"
+#include "ofquack/function_docs.hpp"
+#include "ofquack/fusion_connection.hpp"
+#include "ofquack/host_throttle.hpp"
+#include "ofquack/metadata_cache.hpp"
+#include "ofquack/metadata_fetch.hpp"
+#include "ofquack/report_call.hpp"
+#include "ofquack/rods.hpp"
+#include "ofquack/rods_function.hpp"
+#include "ofquack/token_cache.hpp"
+
+namespace duckdb {
+
+namespace {
+
+struct CheckRow {
+	string step;
+	string status; //!< ok, failed, skipped
+	string detail;
+};
+
+struct CheckBindData : public TableFunctionData {
+	vector<CheckRow> rows;
+};
+
+struct CheckState : public GlobalTableFunctionState {
+	idx_t offset = 0;
+};
+
+ofquack::RequestContext CheckContext(ClientContext &context, const string &principal) {
+	ofquack::RequestContext request_context;
+	request_context.is_cancelled = [&context]() {
+		return context.IsInterrupted();
+	};
+	PinTo(request_context, principal);
+	return request_context;
+}
+
+bool IsJsonReportPath(const string &path) {
+	return StringUtil::Contains(StringUtil::Upper(path), "RP_ARB2_V3");
+}
+
+//! Each step runs only when the ones it needs passed; a step that cannot run
+//! says which one stopped it.
+vector<CheckRow> CheckSetup(ClientContext &context, const named_argument_map_t &named_parameters) {
+	vector<CheckRow> rows;
+	const auto run = [&](const string &step, const std::function<string()> &check) {
+		try {
+			rows.push_back({step, "ok", check()});
+			return true;
+		} catch (const std::exception &error) {
+			ErrorData data(error);
+			rows.push_back({step, "failed", data.RawMessage()});
+			return false;
+		}
+	};
+	const auto skip = [&](const string &step, const string &because) {
+		rows.push_back({step, "skipped", "needs " + because});
+	};
+
+	ofquack::FusionConfig config;
+	FusionScanOptions options;
+	if (!run("secret", [&]() {
+		    config = ResolveFusionConfig(context, named_parameters, options);
+		    const char *mode = config.auth == ofquack::AuthMode::BASIC    ? "username and password"
+		                       : config.auth == ofquack::AuthMode::OAUTH ? "OAuth client"
+		                                                                 : "browser sign-in or token";
+		    return config.endpoint + ", report " + config.report_path + ", " + mode;
+	    })) {
+		for (const auto *step : {"credentials", "report", "json report", "text order", "boss"}) {
+			skip(step, "a secret");
+		}
+		return rows;
+	}
+	string principal;
+	const bool signed_in = run("credentials", [&]() {
+		RequireUsableCredentials(config);
+		principal = CachePrincipal(config);
+		return config.auth == ofquack::AuthMode::BEARER ? "a token is held" : "given on the secret";
+	});
+	const auto query = [&](const ofquack::FusionConfig &with, const string &sql) {
+		auto transport = ofquack::CreateTransport(with);
+		return ofquack::RunMetadataQuery(*transport, CheckContext(context, principal), sql);
+	};
+	bool reachable = false;
+	if (!signed_in) {
+		skip("report", "credentials");
+	} else {
+		reachable = run("report", [&]() {
+			// The report on its own: the JSON model's own check follows.
+			auto plain = config;
+			plain.json_report = IsJsonReportPath(config.report_path) ? config.report_path : "false";
+			const auto answer = query(plain, "SELECT 'ok' A FROM DUAL");
+			if (answer.rows.empty()) {
+				throw ofquack::PermanentError("the report answered, but with no rows: is it the ofjdbc report?");
+			}
+			return config.report_path + " runs a statement";
+		});
+	}
+	if (!reachable) {
+		skip("json report", "the report");
+		skip("text order", "the report");
+	} else {
+		const auto json_path =
+		    config.json_report.empty() ? ofquack::JsonReportNextTo(config.report_path) : config.json_report;
+		if (ofquack::SameReport(config.json_report, "false")) {
+			rows.push_back({"json report", "skipped", "turned off by JSON_REPORT 'false'"});
+		} else {
+			run("json report", [&]() {
+				auto json = config;
+				json.json_report = json_path;
+				try {
+					query(json, "SELECT 'ok' A FROM DUAL");
+				} catch (const std::exception &error) {
+					throw ofquack::PermanentError(json_path + " is not usable (" + ErrorData(error).RawMessage() +
+					                              "). Without it the old report serves every query: deploy "
+					                              "DM_ARB2_V3.xdmz and RP_ARB2_V3.xdoz next to RP_ARB for wide and "
+					                              "large results");
+				}
+				return json_path + " runs a statement";
+			});
+		}
+		run("text order", [&]() {
+			const auto answer = query(config, "SELECT parameter, value FROM nls_session_parameters WHERE parameter IN "
+			                                  "('NLS_SORT', 'NLS_COMP')");
+			string said;
+			bool binary = answer.rows.size() == 2;
+			for (const auto &row : answer.rows) {
+				const auto parameter = row.find("PARAMETER");
+				const auto value = row.find("VALUE");
+				const auto text = value == row.end() ? string("?") : value->second;
+				said += (said.empty() ? "" : ", ") + (parameter == row.end() ? string("?") : parameter->second) + "=" + text;
+				binary = binary && text == "BINARY";
+			}
+			if (!binary) {
+				throw ofquack::PermanentError((said.empty() ? string("no answer") : said) +
+				                              ": text is not compared byte by byte, so paging by an order the scan "
+				                              "chooses is refused; give queries an ORDER BY of their own");
+			}
+			return said;
+		});
+	}
+	if (options.sso.boss_scope.empty()) {
+		rows.push_back({"boss", "skipped", "no BOSS_POD on the secret: RODS views are not read"});
+	} else if (!reachable) {
+		skip("boss", "the report");
+	} else {
+		run("boss", [&]() {
+			const auto host = ofquack::HostOf(config.endpoint);
+			const auto token = ofquack::TokenCache::Get().Lookup(ofquack::RodsTokenKey(host));
+			if (!token.Valid()) {
+				throw ofquack::PermanentError("no BOSS token is held: SELECT * FROM fusion_scanner_sso_login(force := "
+				                              "true). If sign-in reports a 401 for the BOSS token, BOSS_POD is wrong: "
+				                              "it is the Primary audience of Oracle BOSS Cloud in the identity domain");
+			}
+			const auto deployment = RodsDeploymentOf(context, config, principal);
+			return "token held until " + Timestamp::ToString(Timestamp::FromEpochSeconds(token.expires_at_epoch)) +
+			       " (UTC), deployment " + deployment;
+		});
+	}
+	return rows;
+}
+
+unique_ptr<FunctionData> CheckBind(ClientContext &context, TableFunctionBindInput &input,
+                                   vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto bind_data = make_uniq<CheckBindData>();
+	bind_data->rows = CheckSetup(context, input.named_parameters);
+	names = {"step", "status", "detail"};
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+	return std::move(bind_data);
+}
+
+unique_ptr<GlobalTableFunctionState> CheckInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<CheckState>();
+}
+
+void CheckScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	const auto &rows = data.bind_data->Cast<CheckBindData>().rows;
+	auto &state = data.global_state->Cast<CheckState>();
+	const auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, rows.size() - state.offset);
+	for (idx_t i = 0; i < count; i++) {
+		const auto &row = rows[state.offset + i];
+		output.data[0].SetValue(i, Value(row.step));
+		output.data[1].SetValue(i, Value(row.status));
+		output.data[2].SetValue(i, Value(row.detail));
+	}
+	output.SetChildCardinality(count);
+	state.offset += count;
+}
+
+} // namespace
+
+void RegisterCheckSetupFunction(ExtensionLoader &loader) {
+	TableFunction check("fusion_scanner_check_setup", {}, CheckScan, CheckBind, CheckInit);
+	AddFusionNamedParameters(check);
+	RegisterDocumented(loader, std::move(check), {},
+	                   {"Checks each step of reaching Oracle Fusion -- the secret, the credentials, the report, the "
+	                    "JSON report, the text order and BOSS -- and says what to do about a failure.",
+	                    "SELECT * FROM fusion_scanner_check_setup()",
+	                    {"oracle_fusion", "diagnostics"}});
+}
+
+} // namespace duckdb

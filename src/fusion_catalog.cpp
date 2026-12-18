@@ -357,7 +357,20 @@ struct FusionCatalogScanBindData : public TableFunctionData {
 	string pushed_sql;
 	idx_t pushed_groups = 0;
 	bool pushed_compares_text = false;
+	//! The statement Oracle is sent, as the optimizer worked it out for EXPLAIN.
+	string explained;
 };
+
+InsertionOrderPreservingMap<string> FusionCatalogScanToString(TableFunctionToStringInput &input) {
+	InsertionOrderPreservingMap<string> result;
+	const auto &bind = input.bind_data->Cast<FusionCatalogScanBindData>();
+	result["Function"] = "ORACLE_FUSION_SCAN";
+	result["Table"] = bind.object_name;
+	if (!bind.explained.empty()) {
+		result["Oracle SQL (before paging)"] = bind.explained;
+	}
+	return result;
+}
 
 struct FusionCatalogScanState : public GlobalTableFunctionState {
 	//! Positions in `columns` that this scan actually reads, in output order.
@@ -1046,6 +1059,7 @@ public:
 		TableFunction function({}, FusionCatalogScan, nullptr, FusionCatalogScanInit);
 		function.name = "fusion_scanner_attached_scan";
 		function.get_table_entry = FusionCatalogScanTableEntry;
+		function.to_string = FusionCatalogScanToString;
 		function.projection_pushdown = true;
 		// Unknown, and DuckDB took that for one row: it then built a join's hash
 		// table on the Fusion side and never handed the scan the other side's
@@ -1527,7 +1541,7 @@ void PushAggregate(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 		// Grouping needs only equality: by value for numbers and timestamps, by
 		// bytes for VARCHAR2 (CHAR pads; a double can merge distinct NUMBERs).
 		const auto &type = column->type;
-		const bool text = type.id() == LogicalTypeId::VARCHAR && column->oracle_type_name == "VARCHAR2";
+		const bool text = type.id() == LogicalTypeId::VARCHAR && IsVarchar2(column->oracle_type_name);
 		if ((!ExactNumber(type) && type.id() != LogicalTypeId::TIMESTAMP && !text) || column->lossy) {
 			return;
 		}
@@ -1639,17 +1653,70 @@ void Walk(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &op, Colum
 	}
 }
 
-void OptimizeFusionPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
-	Value enabled;
-	if (!plan || (input.context.TryGetCurrentSetting("fusion_scanner_aggregate_pushdown", enabled) &&
-	              !enabled.IsNull() && !BooleanValue::Get(enabled))) {
+//! Works out what each Fusion and RODS scan of the final plan sends, for
+//! EXPLAIN: the filters and columns are known only now, after the optimizer,
+//! and the scan's to_string sees nothing but its bind data.
+void ExplainScans(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		ExplainScans(*child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_GET) {
 		return;
 	}
-	ColumnBindingReplacer replacer;
-	Walk(input, plan, replacer);
-	if (!replacer.replacement_bindings.empty()) {
-		replacer.VisitOperator(*plan);
+	auto &get = op.Cast<LogicalGet>();
+	if (!get.bind_data) {
+		return;
 	}
+	vector<column_t> ids;
+	for (const auto &column : get.GetColumnIds()) {
+		ids.push_back(column.GetPrimaryIndex());
+	}
+	const optional_ptr<TableFilterSet> filters = get.table_filters.HasFilters() ? &get.table_filters : nullptr;
+	if (ExplainRodsScan(*get.bind_data, ids, filters)) {
+		return;
+	}
+	auto *scan = dynamic_cast<FusionCatalogScanBindData *>(get.bind_data.get());
+	if (!scan) {
+		return;
+	}
+	if (!scan->pushed_sql.empty()) {
+		scan->explained = scan->pushed_sql;
+		return;
+	}
+	string select_list;
+	for (const auto id : ids) {
+		if (id < scan->columns.size()) {
+			select_list += (select_list.empty() ? "" : ", ") +
+			               KeywordHelper::WriteQuotedAndEscaped(scan->columns[id].name, '"');
+		}
+	}
+	scan->explained = "SELECT " + (select_list.empty() ? string("*") : select_list) + " FROM " +
+	                  KeywordHelper::WriteQuotedAndEscaped(scan->object_name, '"');
+	if (filters) {
+		const auto split = SplitFusionFilters(*filters, scan->columns, ids);
+		if (!split.where.empty()) {
+			scan->explained += " WHERE " + split.where;
+		}
+		if (split.local) {
+			scan->explained += "\n(and filters Oracle is not sent, applied by DuckDB)";
+		}
+	}
+}
+
+void OptimizeFusionPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	if (!plan) {
+		return;
+	}
+	Value enabled;
+	if (!(input.context.TryGetCurrentSetting("fusion_scanner_aggregate_pushdown", enabled) && !enabled.IsNull() &&
+	      !BooleanValue::Get(enabled))) {
+		ColumnBindingReplacer replacer;
+		Walk(input, plan, replacer);
+		if (!replacer.replacement_bindings.empty()) {
+			replacer.VisitOperator(*plan);
+		}
+	}
+	ExplainScans(*plan);
 }
 
 } // namespace

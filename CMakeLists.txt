@@ -41,6 +41,7 @@ set(EXTENSION_SOURCES
         src/fusion_filter.cpp
         src/rods.cpp
         src/rods_function.cpp
+        src/check_setup.cpp
         src/proc.cpp
         src/jwt.cpp
         src/token_cache.cpp

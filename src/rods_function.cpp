@@ -191,6 +191,8 @@ struct RodsBindData : public TableFunctionData {
 	string boss_principal;
 	//! Set when the read is of an attached catalog's rods schema.
 	optional_ptr<TableCatalogEntry> table_entry;
+	//! The first request, as the optimizer worked it out for EXPLAIN.
+	string explained;
 	ofquack::RodsView view;
 	vector<FusionColumn> columns;
 };
@@ -396,10 +398,12 @@ unique_ptr<FunctionData> RodsBind(ClientContext &context, TableFunctionBindInput
 	return std::move(bind_data);
 }
 
-unique_ptr<GlobalTableFunctionState> RodsInit(ClientContext &context, TableFunctionInitInput &input) {
-	const auto &bind_data = input.bind_data->Cast<RodsBindData>();
+//! The read a scan of these columns under these filters makes: shared by the
+//! scan and by EXPLAIN, which shows its first request.
+void PlanRodsRead(const RodsBindData &bind_data, const vector<column_t> &column_ids,
+                  optional_ptr<TableFilterSet> filters, RodsScanState &read_state) {
 	const auto &view = bind_data.view;
-	auto state = make_uniq<RodsScanState>();
+	auto *state = &read_state;
 	state->read.view = &view;
 	const auto position_of = [&](const string &field) {
 		const auto at = std::find(state->read.columns.begin(), state->read.columns.end(), field);
@@ -409,7 +413,7 @@ unique_ptr<GlobalTableFunctionState> RodsInit(ClientContext &context, TableFunct
 		state->read.columns.push_back(field);
 		return static_cast<int64_t>(state->read.columns.size() - 1);
 	};
-	for (const auto id : input.column_ids) {
+	for (const auto id : column_ids) {
 		state->output.push_back(id < view.fields.size() ? position_of(view.fields[id].name) : -1);
 	}
 	if (state->read.columns.empty()) {
@@ -420,10 +424,10 @@ unique_ptr<GlobalTableFunctionState> RodsInit(ClientContext &context, TableFunct
 	for (const auto &key : view.key) {
 		state->key_positions.push_back(static_cast<idx_t>(position_of(key)));
 	}
-	if (input.filters) {
+	if (filters) {
 		auto &read = state->read;
 		auto split = SplitFusionFilters(
-		    *input.filters, bind_data.columns, input.column_ids,
+		    *filters, bind_data.columns, column_ids,
 		    [&](const Expression &expression, const FusionColumn &column, string &out) {
 			    const auto *field = view.Field(column.name);
 			    vector<std::pair<string, string>> parameters;
@@ -437,8 +441,25 @@ unique_ptr<GlobalTableFunctionState> RodsInit(ClientContext &context, TableFunct
 		read.where = std::move(split.where);
 		state->local_filter = std::move(split.local);
 	}
+}
+
+unique_ptr<GlobalTableFunctionState> RodsInit(ClientContext &context, TableFunctionInitInput &input) {
+	const auto &bind_data = input.bind_data->Cast<RodsBindData>();
+	auto state = make_uniq<RodsScanState>();
+	PlanRodsRead(bind_data, input.column_ids, input.filters, *state);
 	state->transport = ofquack::CreateTransport(bind_data.config);
 	return std::move(state);
+}
+
+InsertionOrderPreservingMap<string> RodsToString(TableFunctionToStringInput &input) {
+	InsertionOrderPreservingMap<string> result;
+	const auto &bind_data = input.bind_data->Cast<RodsBindData>();
+	result["Function"] = "ORACLE_FUSION_RODS";
+	result["View"] = bind_data.view.module + "." + bind_data.view.business_object + "." + bind_data.view.view;
+	if (!bind_data.explained.empty()) {
+		result["BOSS request (first page)"] = bind_data.explained;
+	}
+	return result;
 }
 
 void RodsFetchPage(ClientContext &context, const RodsBindData &bind_data, RodsScanState &state) {
@@ -687,6 +708,7 @@ TableFunction RodsScanFunction() {
 	function.projection_pushdown = true;
 	function.filter_pushdown = true;
 	function.get_table_entry = RodsTableEntryOf;
+	function.to_string = RodsToString;
 	return function;
 }
 
@@ -831,6 +853,25 @@ private:
 
 } // namespace
 
+string RodsDeploymentOf(ClientContext &context, const ofquack::FusionConfig &config, const string &principal) {
+	auto transport = ofquack::CreateTransport(config);
+	return RodsDeployment(*transport, RodsContext(context, principal), RodsListKey(config, principal), Origin(config));
+}
+
+bool ExplainRodsScan(FunctionData &bind_data, const vector<column_t> &column_ids, optional_ptr<TableFilterSet> filters) {
+	auto *rods = dynamic_cast<RodsBindData *>(&bind_data);
+	if (!rods) {
+		return false;
+	}
+	RodsScanState planned;
+	PlanRodsRead(*rods, column_ids, filters, planned);
+	rods->explained = ofquack::BuildRodsRequest(planned.read, 0, ofquack::RODS_PAGE_ROWS);
+	if (planned.local_filter) {
+		rods->explained += "\n(and filters BOSS is not sent, applied by DuckDB)";
+	}
+	return true;
+}
+
 unique_ptr<DefaultGenerator> MakeRodsViewGenerator(Catalog &catalog, SchemaCatalogEntry &schema,
                                                     const ofquack::FusionConfig &config,
                                                     const FusionScanOptions &options, const string &principal) {
@@ -841,6 +882,7 @@ void RegisterFusionRodsFunction(ExtensionLoader &loader) {
 	TableFunction function("oracle_fusion_rods", {LogicalType::VARCHAR}, RodsScan, RodsBind, RodsInit);
 	function.projection_pushdown = true;
 	function.filter_pushdown = true;
+	function.to_string = RodsToString;
 	AddFusionNamedParameters(function);
 	RegisterDocumented(loader, std::move(function), {"view"},
 	                   {"Reads a Fusion business object view (RODS) through BOSS, with the BOSS token the browser "

@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -4401,6 +4402,9 @@ void TestTextFiltersGoOnlyToVarchar2() {
 	}
 	const auto sent = split_for("VARCHAR2");
 	CHECK(sent.where == "\"FLAG\" = 'A'" && !sent.local);
+	// FND_COLUMNS spells VARCHAR2 as V (seen on dev1: ENABLED_FLAG stayed local).
+	CHECK(split_for("V").where == "\"FLAG\" = 'A'");
+	CHECK(split_for("C").where.empty());
 }
 
 
@@ -4494,6 +4498,14 @@ void TestRodsSchemaInAnAttachedCatalog() {
 	                                    "WHERE periodName = 'Dec-26'");
 	CHECK(counted->GetValue(0, 0).GetValue<int64_t>() == 20);
 	CHECK(script.executed_sql.back().find("u.periodNameValue = :s1") != std::string::npos);
+	// EXPLAIN shows the BOSS request with the filter it carries.
+	auto explained = RunQuery(connection, "EXPLAIN SELECT journalHeaderId FROM f.rods.journalLinesExtract WHERE periodName = 'Dec-26'");
+	std::string bql;
+	for (idx_t row = 0; row < explained->RowCount(); row++) {
+		bql += explained->GetValue(1, row).ToString();
+	}
+	CHECK(bql.find("BOSS request") != std::string::npos);
+	CHECK(bql.find("periodNameValue = :s1") != std::string::npos);
 	// Its fields are the view's now.
 	auto described = RunQuery(connection, "DESCRIBE f.rods.journalLinesExtract");
 	CHECK(described->RowCount() == 3);
@@ -4505,6 +4517,81 @@ void TestRodsSchemaInAnAttachedCatalog() {
 	                                    "schema_name = 'rods'");
 	CHECK(schemas->GetValue(0, 0).GetValue<int64_t>() == 0);
 	ofquack::TokenCache::Get().Clear();
+}
+
+
+//! EXPLAIN shows what goes to Oracle and to BOSS, worked out from the final plan.
+void TestExplainShowsWhatIsSent() {
+	ResetCache();
+	Script script;
+	auto installed = InstallCatalog(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	Attach(connection);
+	const auto plan = [&](const std::string &sql) {
+		auto result = RunQuery(connection, "EXPLAIN " + sql);
+		std::string text;
+		for (idx_t row = 0; row < result->RowCount(); row++) {
+			text += result->GetValue(1, row).ToString();
+		}
+		return text;
+	};
+	const auto table = plan("SELECT NAME FROM fus.main.GL_JE_HEADERS WHERE JE_HEADER_ID = 1 AND NAME > 'B'");
+	CHECK(table.find("Oracle SQL") != std::string::npos);
+	CHECK(table.find("\"JE_HEADER_ID\" = 1") != std::string::npos);
+	// Ordered text stays with DuckDB (NLS_SORT), and the plan says so.
+	CHECK(table.find("applied by DuckDB") != std::string::npos);
+	const auto query = plan("SELECT * FROM oracle_fusion_query('SELECT NAME FROM T')");
+	CHECK(query.find("SELECT NAME FROM T") != std::string::npos);
+	// Nothing is sent to Oracle to EXPLAIN an attached table.
+	const auto sent = script.executed_sql.size();
+	plan("SELECT NAME FROM fus.main.GL_JE_HEADERS WHERE JE_HEADER_ID = 2");
+	CHECK(script.executed_sql.size() == sent);
+}
+
+
+//! Each step of the setup, its outcome and what to do: here the JSON report is
+//! missing and everything else answers.
+void TestCheckSetupSaysWhatIsMissing() {
+	struct SetupTransport : FusionTransport {
+		explicit SetupTransport(std::string json_p) : json(std::move(json_p)) {
+		}
+		std::string Execute(const std::string &sql, const RequestContext &) override {
+			if (!json.empty() && json != "false") {
+				throw ofquack::ReportUnusableError("Report definition not found");
+			}
+			if (sql.find("nls_session_parameters") != std::string::npos) {
+				return MakeSoapResponse(MakeReportXML(
+				    "&lt;ROWSET&gt;&lt;ROW&gt;&lt;PARAMETER&gt;NLS_SORT&lt;/PARAMETER&gt;&lt;VALUE&gt;BINARY&lt;/VALUE&gt;&lt;/ROW&gt;"
+				    "&lt;ROW&gt;&lt;PARAMETER&gt;NLS_COMP&lt;/PARAMETER&gt;&lt;VALUE&gt;BINARY&lt;/VALUE&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+			}
+			return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;&lt;ROW&gt;&lt;A&gt;ok&lt;/A&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+		}
+		std::string json;
+	};
+	ScopedTransportFactory installed(
+	    [](const FusionConfig &config) { return std::make_shared<SetupTransport>(config.json_report); });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	auto result = RunQuery(connection, "SELECT step, status, detail FROM fusion_scanner_check_setup()");
+	std::map<std::string, std::pair<std::string, std::string>> steps;
+	for (idx_t row = 0; row < result->RowCount(); row++) {
+		steps[result->GetValue(0, row).ToString()] = {result->GetValue(1, row).ToString(),
+		                                              result->GetValue(2, row).ToString()};
+	}
+	CHECK(steps["secret"].first == "ok" && steps["credentials"].first == "ok" && steps["report"].first == "ok");
+	CHECK(steps["json report"].first == "failed");
+	CHECK(steps["json report"].second.find("RP_ARB2_V3.xdo") != std::string::npos);
+	CHECK(steps["text order"].first == "ok" && steps["text order"].second == "NLS_SORT=BINARY, NLS_COMP=BINARY");
+	CHECK(steps["boss"].first == "skipped");
+
+	// Without a secret every step after it says what it needs.
+	DuckDB empty_db(nullptr);
+	Connection empty(empty_db);
+	auto none = RunQuery(empty, "SELECT status FROM fusion_scanner_check_setup() WHERE step = 'report'");
+	CHECK(none->GetValue(0, 0).ToString() == "skipped");
 }
 
 struct TestCase {
@@ -4646,6 +4733,8 @@ const TestCase TESTS[] = {
     {"prepared metadata is only for who read it", TestPreparedMetadataIsOnlyForWhoReadIt},
     {"lossy columns are filtered here", TestLossyColumnsAreFilteredHere},
     {"rods schema in an attached catalog", TestRodsSchemaInAnAttachedCatalog},
+    {"explain shows what is sent", TestExplainShowsWhatIsSent},
+    {"check setup says what is missing", TestCheckSetupSaysWhatIsMissing},
 };
 
 } // namespace

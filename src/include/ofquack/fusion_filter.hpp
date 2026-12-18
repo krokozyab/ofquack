@@ -21,6 +21,10 @@ struct FusionColumn {
 	bool lossy = false;
 };
 
+//! Whether Oracle compares this column's text as DuckDB does, byte by byte with
+//! no padding: VARCHAR2 and NVARCHAR2, however the dictionary spells them.
+bool IsVarchar2(const string &oracle_type_name);
+
 //! The filters DuckDB handed a scan, split between Oracle and the scan.
 struct FusionFilterSplit {
 	//! What Oracle is sent, written exactly; empty for nothing.

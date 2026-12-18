@@ -9,6 +9,7 @@
 #include "ofquack/fusion_catalog.hpp"
 #include "ofquack/function_docs.hpp"
 #include "ofquack/metadata_functions.hpp"
+#include "ofquack/check_setup.hpp"
 #include "ofquack/rods_function.hpp"
 #include "ofquack/sso_functions.hpp"
 
@@ -64,6 +65,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterFusionCatalog(loader);
 	RegisterFusionSsoFunctions(loader);
 	RegisterFusionRodsFunction(loader);
+	RegisterCheckSetupFunction(loader);
 }
 
 void FusionScannerExtension::Load(ExtensionLoader &loader) {

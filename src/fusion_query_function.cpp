@@ -631,11 +631,23 @@ void FusionQueryScan(ClientContext &context, TableFunctionInput &data, DataChunk
 	state.rows_emitted += to_emit;
 }
 
+//! EXPLAIN shows the statement as it goes to Oracle: normalised, and ordered
+//! for paging when a first page could already tell the order.
+InsertionOrderPreservingMap<string> FusionQueryToString(TableFunctionToStringInput &input) {
+	InsertionOrderPreservingMap<string> result;
+	const auto &bind_data = input.bind_data->Cast<FusionQueryBindData>();
+	result["Function"] = "ORACLE_FUSION_QUERY";
+	result["Oracle SQL (before paging)"] = bind_data.paged_sql.empty() ? bind_data.sql : bind_data.paged_sql;
+	result["Pages"] = bind_data.paginate ? std::to_string(bind_data.options.fetch_size) + " rows" : string("one request");
+	return result;
+}
+
 } // namespace
 
 void RegisterFusionQueryFunction(ExtensionLoader &loader) {
 	TableFunction query("oracle_fusion_query", {LogicalType::VARCHAR}, FusionQueryScan, FusionQueryBind,
 	                    FusionQueryInitGlobal);
+	query.to_string = FusionQueryToString;
 	AddFusionNamedParameters(query);
 	// Only on this function, deliberately. An attached table's schema comes from
 	// the dictionary, so a `columns` accepted there would be accepted and
