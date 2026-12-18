@@ -363,7 +363,8 @@ private:
 			throw AuthenticationError("Another user has signed in to Oracle Fusion since this catalog was attached. "
 			                          "DETACH it and ATTACH it again");
 		}
-		ProbeRelease probe(*breaker, breaker->RequireClosed(host));
+		const bool is_probe = breaker->RequireClosed(host);
+		ProbeRelease probe(*breaker, is_probe);
 
 		HttpRequest request;
 		request.url = config.endpoint;
@@ -385,7 +386,7 @@ private:
 			// A cancellation, a bad CA file or an unusable proxy says nothing
 			// about the instance; see CountsAgainstBreaker.
 			if (CountsAgainstBreaker(error)) {
-				breaker->RecordFailure();
+				breaker->RecordFailure(is_probe);
 				probe.Recorded();
 			}
 			throw;
@@ -409,7 +410,7 @@ private:
 				ThrowForStatus(response, config.endpoint);
 			} catch (const FusionError &error) {
 				if (CountsAgainstBreaker(error)) {
-					breaker->RecordFailure();
+					breaker->RecordFailure(is_probe);
 					probe.Recorded();
 				}
 				throw;

@@ -35,7 +35,11 @@ public:
 	bool RequireClosed(const std::string &host);
 
 	void RecordSuccess();
-	void RecordFailure();
+	//! `probe`: whether the caller was the half-open probe (RequireClosed said
+	//! so). Any other request failing once the breaker is no longer closed began
+	//! before it opened: its failure is counted already, and must not overturn
+	//! the probe's verdict or free its slot.
+	void RecordFailure(bool probe = false);
 	//! The probe ended without saying anything about the instance -- a refusal,
 	//! a cancellation. The breaker stays half-open and the next caller probes.
 	//! Without this the flag stayed set, and every later request was told a

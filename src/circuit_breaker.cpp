@@ -67,10 +67,15 @@ void CircuitBreaker::RecordSuccess() {
 	state = State::CLOSED;
 }
 
-void CircuitBreaker::RecordFailure() {
+void CircuitBreaker::RecordFailure(bool probe) {
 	std::lock_guard<std::mutex> guard(lock);
-	probe_in_flight = false;
-	if (state == State::HALF_OPEN) {
+	if (!probe && state != State::CLOSED) {
+		return;
+	}
+	if (probe) {
+		probe_in_flight = false;
+	}
+	if (probe && state == State::HALF_OPEN) {
 		// The probe failed: the instance is still unwell, so wait again from now.
 		state = State::OPEN;
 		opened_at = now_fn();

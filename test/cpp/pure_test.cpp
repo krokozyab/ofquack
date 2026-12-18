@@ -1419,7 +1419,7 @@ void TestBreakerProbesAfterRecoveryWindow() {
 	CHECK(breaker.CurrentState() == ofquack::CircuitBreaker::State::HALF_OPEN);
 
 	// The probe failed, so the wait starts again rather than admitting a flood.
-	breaker.RecordFailure();
+	breaker.RecordFailure(true);
 	CHECK(breaker.CurrentState() == ofquack::CircuitBreaker::State::OPEN);
 	CHECK(Throws([&]() { breaker.RequireClosed("host"); }));
 
@@ -1482,6 +1482,35 @@ void TestBreakerReleasedProbeLetsNextCallerProbe() {
 
 	breaker.RecordSuccess();
 	CHECK(!breaker.RequireClosed("host"));
+}
+
+//! A request let through while the breaker was closed can fail after it opened.
+//! That failure used to free the probe's slot and restart the wait under a
+//! probe still out, so a second probe went in beside it, and a failed probe
+//! after a late success reopened nothing.
+void TestBreakerLateFailureLeavesProbeAlone() {
+	ofquack::CircuitBreaker breaker(ofquack::CircuitBreakerSettings {1, 60000});
+	TestClock clock;
+	breaker.SetClockForTesting(clock.Fn());
+
+	CHECK(!breaker.RequireClosed("host")); // the late one, sent while closed
+	breaker.RecordFailure();               // another request opens it
+	clock.Advance(61000);
+	CHECK(breaker.RequireClosed("host")); // the probe
+
+	breaker.RecordFailure(); // the late one fails now
+	CHECK(breaker.CurrentState() == ofquack::CircuitBreaker::State::HALF_OPEN);
+	CHECK(Throws([&]() { breaker.RequireClosed("host"); })); // the probe still holds the slot
+
+	breaker.RecordFailure(true); // the probe's own verdict counts
+	CHECK(breaker.CurrentState() == ofquack::CircuitBreaker::State::OPEN);
+
+	// A probe failing after a late success closed the breaker is an ordinary failure.
+	clock.Advance(61000);
+	CHECK(breaker.RequireClosed("host"));
+	breaker.RecordSuccess();
+	breaker.RecordFailure(true);
+	CHECK(breaker.CurrentState() == ofquack::CircuitBreaker::State::OPEN);
 }
 
 //! A refusal is not a failure. A token without the Access SOAP privilege used
@@ -2193,6 +2222,7 @@ const TestCase TESTS[] = {
     {"breaker probes after recovery window", TestBreakerProbesAfterRecoveryWindow},
     {"breaker admits only one probe", TestBreakerAdmitsOnlyOneProbe},
     {"breaker released probe lets next caller probe", TestBreakerReleasedProbeLetsNextCallerProbe},
+    {"breaker late failure leaves probe alone", TestBreakerLateFailureLeavesProbeAlone},
     {"breaker counts only instance failures", TestBreakerCountsOnlyInstanceFailures},
     {"breaker error is informative", TestBreakerErrorIsInformative},
     {"order by detection", TestOrderByDetection},
