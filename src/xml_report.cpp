@@ -492,13 +492,47 @@ private:
 //! Carriage returns between the first RESULT and the last as references, which
 //! the XML parser does not normalise; outside the root it takes no references.
 std::string KeepCarriageReturns(const std::string &xml) {
+	// Only in a RESULT's text (any prefix, any attributes), outside CDATA, where
+	// a reference would be read literally: between elements and inside a tag a
+	// carriage return is markup, and a reference there breaks the document.
+	const auto result_tag = [&](size_t at, bool closing) -> size_t {
+		// The end of <[p:]RESULT ...> or </[p:]RESULT> starting at `at`, or npos.
+		size_t name = at + (closing ? 2 : 1);
+		const auto end = xml.find_first_of(" \t\r\n/>", name);
+		if (end == std::string::npos) {
+			return std::string::npos;
+		}
+		const auto colon = xml.rfind(':', end);
+		const auto local = colon != std::string::npos && colon >= name ? colon + 1 : name;
+		if (xml.compare(local, end - local, "RESULT") != 0 || end - local != 6) {
+			return std::string::npos;
+		}
+		const auto close = xml.find('>', end);
+		return close == std::string::npos || (!closing && xml[close - 1] == '/') ? std::string::npos : close;
+	};
 	std::string kept;
 	kept.reserve(xml.size());
-	const auto first = xml.find("<RESULT>");
-	const auto last = xml.rfind("</RESULT>");
+	bool in_result = false;
 	for (size_t i = 0; i < xml.size(); i++) {
 		const char c = xml[i];
-		if (c == '\r' && first != std::string::npos && last != std::string::npos && i > first && i < last) {
+		if (c == '<') {
+			const bool closing = i + 1 < xml.size() && xml[i + 1] == '/';
+			const auto tag_end = result_tag(i, closing);
+			if (tag_end != std::string::npos) {
+				in_result = !closing;
+				kept.append(xml, i, tag_end - i + 1);
+				i = tag_end;
+				continue;
+			}
+			if (in_result && xml.compare(i, 9, "<![CDATA[") == 0) {
+				const auto cdata_end = xml.find("]]>", i);
+				const auto stop = cdata_end == std::string::npos ? xml.size() : cdata_end + 3;
+				kept.append(xml, i, stop - i);
+				i = stop - 1;
+				continue;
+			}
+		}
+		if (c == '\r' && in_result) {
 			kept += "&#13;";
 		} else {
 			kept.push_back(c);

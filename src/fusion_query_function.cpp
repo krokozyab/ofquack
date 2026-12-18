@@ -472,7 +472,28 @@ unique_ptr<FunctionData> FusionQueryBind(ClientContext &context, TableFunctionBi
 //! first page did not show can appear on a later one, with no place in the
 //! schema already given to DuckDB: an error, not its values silently dropped.
 void RefuseNewColumns(const FusionQueryBindData &bind_data, const ofquack::ParsedReport &page) {
-	if (!bind_data.inferred || page.empty_is_text) {
+	if (page.empty_is_text) {
+		// The JSON model names every column, rows or none: a prepared run whose
+		// statement now returns others must not read them as NULLs of the old.
+		if (page.columns.empty()) {
+			return;
+		}
+		for (const auto &column : bind_data.columns) {
+			if (std::find(page.columns.begin(), page.columns.end(), column) == page.columns.end()) {
+				throw IOException("Column \"%s\" is no longer in the statement's result: prepare it again", column);
+			}
+		}
+		if (!bind_data.inferred) {
+			return;
+		}
+		for (const auto &column : page.columns) {
+			if (std::find(bind_data.columns.begin(), bind_data.columns.end(), column) == bind_data.columns.end()) {
+				throw IOException("Column \"%s\" is new in the statement's result: prepare it again", column);
+			}
+		}
+		return;
+	}
+	if (!bind_data.inferred) {
 		return;
 	}
 	for (const auto &column : page.columns) {
@@ -614,7 +635,15 @@ idx_t FractionDigits(const string &text) {
 //! (the range is the cast's to check; this is only about the form).
 bool KeepsEverything(const LogicalType &type, const string &text) {
 	using ofquack::InferredType;
-	const auto fit = ofquack::InferColumnType({text});
+	// Zeros that end a fraction say nothing, and would push it past 38 digits.
+	auto plain = text;
+	if (plain.find('.') != string::npos && plain.find_first_of("eE") == string::npos) {
+		plain.erase(plain.find_last_not_of('0') + 1);
+		if (!plain.empty() && plain.back() == '.') {
+			plain.pop_back();
+		}
+	}
+	const auto fit = ofquack::InferColumnType({plain});
 	const bool whole = fit.type == InferredType::INTEGER || fit.type == InferredType::BIGINT ||
 	                   (fit.type == InferredType::DECIMAL && fit.scale == 0);
 	switch (type.id()) {
@@ -622,7 +651,7 @@ bool KeepsEverything(const LogicalType &type, const string &text) {
 	case LogicalTypeId::BIGINT:
 		return whole;
 	case LogicalTypeId::DECIMAL:
-		return whole || (fit.type == InferredType::DECIMAL && FractionDigits(text) <= DecimalType::GetScale(type));
+		return whole || (fit.type == InferredType::DECIMAL && FractionDigits(plain) <= DecimalType::GetScale(type));
 	case LogicalTypeId::DATE:
 		return fit.type == InferredType::DATE;
 	case LogicalTypeId::TIMESTAMP:

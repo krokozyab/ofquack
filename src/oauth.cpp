@@ -4,6 +4,9 @@
 #include "ofquack/errors.hpp"
 #include "ofquack/host_throttle.hpp"
 #include "ofquack/json_util.hpp"
+
+#include <algorithm>
+#include <cctype>
 #include "ofquack/token_cache.hpp"
 
 #include <cctype>
@@ -43,7 +46,7 @@ std::string Described(const std::string &body) {
 	const auto error = json::StringField(body, "error");
 	const auto description = json::StringField(body, "error_description");
 	if (error.empty() && description.empty()) {
-		return body.substr(0, 300);
+		return json::Utf8Prefix(body, 300);
 	}
 	return error + (error.empty() || description.empty() ? "" : ": ") + description;
 }
@@ -106,8 +109,11 @@ std::string OAuthAccessToken(const OAuthClient &client, HttpClient &http, uint64
 		return held.access_token;
 	}
 	const auto host = HostOf(client.token_endpoint);
-	const auto bare = host.substr(0, host.find(':'));
-	if (client.token_endpoint.rfind("https://", 0) != 0 && bare != "127.0.0.1" && bare != "localhost") {
+	// [::1]:8080 is one host with its port, and HTTPS:// is https.
+	const auto bare = host.rfind('[', 0) == 0 ? host.substr(0, host.find(']') + 1) : host.substr(0, host.find(':'));
+	std::string scheme = client.token_endpoint.substr(0, 8);
+	std::transform(scheme.begin(), scheme.end(), scheme.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	if (scheme != "https://" && bare != "127.0.0.1" && bare != "localhost" && bare != "[::1]") {
 		throw AuthenticationError("TOKEN_ENDPOINT " + client.token_endpoint +
 		                          " is not https, and the request would carry the client secret in the clear");
 	}
@@ -143,6 +149,11 @@ std::string OAuthAccessToken(const OAuthClient &client, HttpClient &http, uint64
 
 void ForgetOAuthToken(const OAuthClient &client) {
 	TokenCache::Get().Forget(CacheKey(client));
+}
+
+std::string OAuthCachedToken(const OAuthClient &client) {
+	const auto held = TokenCache::Get().Lookup(CacheKey(client));
+	return held.Valid() ? held.access_token : std::string();
 }
 
 void ForgetOAuthTokenIf(const OAuthClient &client, const std::string &access_token) {

@@ -65,17 +65,8 @@ bool FindField(const std::string &json, const std::string &name, std::string &va
 			return false;
 		}
 		if (json[cursor] == '"') {
-			const auto start = ++cursor;
-			std::string text;
-			while (cursor < json.size() && json[cursor] != '"') {
-				if (json[cursor] == '\\' && cursor + 1 < json.size()) {
-					cursor++;
-				}
-				text.push_back(json[cursor]);
-				cursor++;
-			}
-			(void)start;
-			value = text;
+			// Unescaped as JSON: an escaped A is "A", the same subject.
+			value = json::StringField(json.substr(at), name);
 			is_string = true;
 			return true;
 		}

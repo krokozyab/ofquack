@@ -17,6 +17,7 @@ struct LastRequest {
 	int64_t elapsed_ms = 0;
 	int http_status = 0; //!< 0 when no answer came
 	std::string error; //!< empty on success
+	uint64_t sequence = 0; //!< in the order requests began: a later one is never replaced by an earlier
 };
 
 //! Measures one request from construction and records it when Finish is called.
@@ -30,8 +31,13 @@ private:
 	int64_t started_ms;
 };
 
+//! Called just before each HTTP attempt: the request went out (a statement
+//! refused before any attempt is not recorded), and its status is that of
+//! this attempt, not an earlier one's.
+void NoteAttempt();
+
 //! The status of the last HTTP answer on this thread, for the record of the
-//! request that caused it; 0 resets it.
+//! request that caused it.
 void NoteHttpStatus(int status);
 int LastHttpStatus();
 

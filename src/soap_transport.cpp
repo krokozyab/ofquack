@@ -91,7 +91,7 @@ void SleepRespectingCancellation(uint64_t delay_ms, const RequestContext &contex
 		}
 		// A 403 is a token that works but may not do this -- unless the server
 		// says the token itself is bad. Only a bad token is worth a new one.
-		if (response.status_code == 401 || offered.find("invalid_token") != std::string::npos) {
+		if (response.status_code == 401 || (auth != AuthMode::BASIC && offered.find("invalid_token") != std::string::npos)) {
 			throw TokenExpiredError("Oracle Fusion rejected the bearer token" + suffix);
 		}
 		throw PermanentError("Oracle Fusion refused the request (HTTP 403): the signed-in user may not do this" +
@@ -281,6 +281,7 @@ public:
 				    // Its own handle, kept between pages: BI Publisher's session
 				    // cookie is no business of BOSS's.
 				    std::lock_guard<std::mutex> guard(rods_client_lock);
+				    NoteAttempt();
 				    response = rods_client->Post(request);
 			    }
 			    NoteHttpStatus(static_cast<int>(response.status_code));
@@ -303,7 +304,7 @@ public:
 		}
 		const auto title = json::StringField(response.body, "title");
 		const auto detail = json::StringField(response.body, "detail");
-		const auto said = (title + (title.empty() || detail.empty() ? "" : ": ") + detail).substr(0, 300);
+		const auto said = json::Utf8Prefix(title + (title.empty() || detail.empty() ? "" : ": ") + detail, 300);
 		if (status == 429 || status == 502 || status == 503) {
 			throw RetryableError("BOSS is not available (HTTP " + std::to_string(status) + ")");
 		}
@@ -479,23 +480,36 @@ private:
 	std::string Attempt(const std::string &body, const RequestContext &context) {
 		// Held for the whole request: the point is to bound how many BI
 		// Publisher sessions exist at once, not how many we start per second.
-		if (config.auth == AuthMode::OAUTH) {
-			// Asked before the slot: a slow identity provider must not hold the
-			// host's one request; after it, the header below reads the cache.
-			AuthorizationHeader(context);
+		// An OAuth token is asked for outside the slot: a slow identity provider
+		// must not hold the host's one request. Inside, only the cache is read;
+		// a token gone while waiting is asked for again, the slot let go.
+		std::unique_ptr<HostThrottle::Slot> slot;
+		std::string authorization;
+		while (authorization.empty()) {
+			slot.reset();
+			if (config.auth == AuthMode::OAUTH && breaker->CurrentState() != CircuitBreaker::State::OPEN) {
+				AuthorizationHeader(context);
+			}
+			slot = std::make_unique<HostThrottle::Slot>(*throttle, [&context]() { ThrowIfCancelled(context); });
+			// Read after the wait for the slot, during which someone else may have signed in.
+			if (config.auth != AuthMode::OAUTH) {
+				authorization = AuthorizationHeader(context);
+			} else if (const auto cached = OAuthCachedToken(config.oauth); !cached.empty()) {
+				authorization = "Authorization: Bearer " + cached;
+			} else if (breaker->CurrentState() == CircuitBreaker::State::OPEN) {
+				break; // RequireClosed below says why, without asking the identity provider
+			}
 		}
-		HostThrottle::Slot slot(*throttle, [&context]() { ThrowIfCancelled(context); });
-		// Checked after the slot, not before. A queue of callers that all passed
-		// the check while the breaker was closed would otherwise run one after
-		// another into an instance that failed on the first of them.
-		// Read after the wait for the slot, during which someone else may have signed in.
-		const auto authorization = AuthorizationHeader(context);
 		if (!context.principal.empty() && config.auth == AuthMode::BEARER &&
 		    TokenPrincipal(authorization.substr(std::string("Authorization: Bearer ").size())) != context.principal) {
 			throw AuthenticationError("Another user has signed in to Oracle Fusion since this catalog was attached. "
 			                          "DETACH it and ATTACH it again");
 		}
-		const bool is_probe = breaker->RequireClosed(host);
+		// Checked after the slot, not before. A queue of callers that all passed
+		// the check while the breaker was closed would otherwise run one after
+		// another into an instance that failed on the first of them.
+		uint64_t admitted = 0;
+		const bool is_probe = breaker->RequireClosed(host, &admitted);
 		ProbeRelease probe(*breaker, is_probe);
 
 		HttpRequest request;
@@ -516,6 +530,7 @@ private:
 			// One handle, one transfer at a time: the catalog shares this transport
 			// across threads, and ResetSession replaces the handle.
 			std::lock_guard<std::mutex> guard(client_lock);
+			NoteAttempt();
 			response = client->Post(request);
 			NoteHttpStatus(static_cast<int>(response.status_code));
 		} catch (const FusionError &error) {
@@ -585,7 +600,9 @@ private:
 			                     (described.empty() ? std::string() : ": " + described));
 		}
 
-		breaker->RecordSuccess();
+		// Of this generation only: a request let in before the breaker opened says
+		// nothing about the instance the probe is asking after.
+		breaker->RecordSuccess(admitted);
 		probe.Recorded();
 		return response.body;
 	}

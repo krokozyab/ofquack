@@ -26,7 +26,7 @@ CircuitBreaker::State CircuitBreaker::StateAtLocked(std::chrono::steady_clock::t
 	return State::OPEN;
 }
 
-bool CircuitBreaker::RequireClosed(const std::string &host) {
+bool CircuitBreaker::RequireClosed(const std::string &host, uint64_t *admitted) {
 	std::lock_guard<std::mutex> guard(lock);
 	const auto now = now_fn();
 	const auto effective = StateAtLocked(now);
@@ -52,6 +52,9 @@ bool CircuitBreaker::RequireClosed(const std::string &host) {
 		probe_in_flight = true;
 	}
 	state = effective;
+	if (admitted) {
+		*admitted = generation;
+	}
 	return effective == State::HALF_OPEN;
 }
 
@@ -60,8 +63,12 @@ void CircuitBreaker::ReleaseProbe() {
 	probe_in_flight = false;
 }
 
-void CircuitBreaker::RecordSuccess() {
+void CircuitBreaker::RecordSuccess(uint64_t admitted) {
 	std::lock_guard<std::mutex> guard(lock);
+	if (admitted != UINT64_MAX && admitted != generation) {
+		// Let in before the breaker opened: it neither closes it nor ends the probe.
+		return;
+	}
 	probe_in_flight = false;
 	consecutive_failures = 0;
 	state = State::CLOSED;
@@ -79,12 +86,14 @@ void CircuitBreaker::RecordFailure(bool probe) {
 		// The probe failed: the instance is still unwell, so wait again from now.
 		state = State::OPEN;
 		opened_at = now_fn();
+		generation++;
 		return;
 	}
 	consecutive_failures++;
 	if (consecutive_failures >= settings.failure_threshold) {
 		state = State::OPEN;
 		opened_at = now_fn();
+		generation++;
 	}
 }
 

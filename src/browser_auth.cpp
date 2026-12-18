@@ -343,6 +343,9 @@ BrowserAuthResult PollForToken(WebSocket &socket, const BrowserAuthSettings &set
 		// evaluation result turns up or the poll interval runs out.
 		const auto poll_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(POLL_INTERVAL_MS);
 		while (std::chrono::steady_clock::now() < poll_until) {
+			if (settings.is_cancelled && settings.is_cancelled()) {
+				throw CancelledError("The sign-in was cancelled");
+			}
 			std::string message;
 			if (!socket.ReceiveText(message, 500)) {
 				if (socket.Closed()) {

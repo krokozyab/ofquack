@@ -366,7 +366,8 @@ std::string RodsRequestSelect(const std::string &request) {
 
 std::string RodsRequestParameters(const std::string &request) {
 	// Written last, as an object of strings and numbers: up to the closing brace.
-	const auto at = request.rfind("\"parameters\":");
+	// The top-level object; a field called parameters is "parameters":"…" in fieldAliases.
+	const auto at = request.rfind(",\"parameters\":{");
 	if (at == std::string::npos) {
 		return {};
 	}

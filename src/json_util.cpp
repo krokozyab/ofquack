@@ -150,6 +150,47 @@ int64_t IntegerField(const std::string &document, const std::string &name) {
 	return static_cast<int64_t>(ParseNumber(document.substr(cursor, end == std::string::npos ? end : end - cursor)));
 }
 
+std::string Utf8Prefix(const std::string &text, size_t max) {
+	if (text.size() <= max) {
+		return text;
+	}
+	size_t end = max;
+	// Back over continuation bytes to the start of the character cut in two.
+	while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
+		end--;
+	}
+	return text.substr(0, end);
+}
+
+std::string ValidUtf8(const std::string &text) {
+	std::string out;
+	out.reserve(text.size());
+	for (size_t i = 0; i < text.size();) {
+		const auto c = static_cast<unsigned char>(text[i]);
+		const size_t length = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
+		bool valid = length > 0 && i + length <= text.size() && !(length == 2 && c < 0xC2);
+		for (size_t k = 1; valid && k < length; k++) {
+			valid = (static_cast<unsigned char>(text[i + k]) & 0xC0) == 0x80;
+		}
+		if (valid && length == 3) {
+			const auto c1 = static_cast<unsigned char>(text[i + 1]);
+			valid = !(c == 0xE0 && c1 < 0xA0) && !(c == 0xED && c1 >= 0xA0); // overlong, surrogate
+		}
+		if (valid && length == 4) {
+			const auto c1 = static_cast<unsigned char>(text[i + 1]);
+			valid = !(c == 0xF0 && c1 < 0x90) && !(c == 0xF4 && c1 >= 0x90) && c <= 0xF4;
+		}
+		if (valid) {
+			out.append(text, i, length);
+			i += length;
+		} else {
+			out.push_back('?');
+			i++;
+		}
+	}
+	return out;
+}
+
 double ParseNumber(const std::string &text) {
 	// The classic locale: under de_DE strtod reads 1.7e9 as 1.
 	std::istringstream in(text);

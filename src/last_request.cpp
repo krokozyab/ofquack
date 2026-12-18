@@ -1,6 +1,7 @@
 #include "ofquack/last_request.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <mutex>
@@ -20,6 +21,8 @@ std::map<std::string, LastRequest> &Recorded() {
 }
 
 thread_local int last_status = 0;
+thread_local bool attempted = false;
+std::atomic<uint64_t> next_sequence {0};
 
 int64_t SteadyMs() {
 	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -32,18 +35,32 @@ RequestRecord::RequestRecord(std::string kind, std::string target, std::string r
 	entry.kind = std::move(kind);
 	entry.target = std::move(target);
 	entry.request = std::move(request);
+	entry.sequence = ++next_sequence;
+	attempted = false;
 	entry.sent_at_epoch_ms =
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
 	        .count();
-	NoteHttpStatus(0);
+	last_status = 0;
 }
 
 void RequestRecord::Finish(int http_status, const std::string &error) {
 	entry.elapsed_ms = SteadyMs() - started_ms;
 	entry.http_status = http_status;
 	entry.error = error;
+	if (!attempted) {
+		// Refused here (too long, no token, the breaker open): nothing was sent.
+		return;
+	}
 	std::lock_guard<std::mutex> guard(Lock());
-	Recorded()[entry.kind] = entry;
+	auto &kept = Recorded()[entry.kind];
+	if (kept.sequence < entry.sequence) {
+		kept = entry;
+	}
+}
+
+void NoteAttempt() {
+	attempted = true;
+	last_status = 0;
 }
 
 void NoteHttpStatus(int status) {

@@ -2198,17 +2198,82 @@ void TestRodsRequestWithoutFilterReadsTheView() {
 }
 
 //! The last request of each kind, kept with how it ended.
+void TestReview16Parsers() {
+	using ofquack::PaginationVerdict;
+	// A cut never splits a character; what is not UTF-8 becomes '?'.
+	CHECK(ofquack::json::Utf8Prefix("ab\xC3\xA9", 3) == "ab");
+	CHECK(ofquack::json::Utf8Prefix("ab\xC3\xA9", 4) == "ab\xC3\xA9");
+	CHECK(ofquack::json::ValidUtf8(std::string("a\xC3") + "b\xFF\xC3\xA9") == "a?b?\xC3\xA9");
+	// "ORA-" quoted inside a message does not end it.
+	CHECK(ofquack::ExtractOracleErrors("ORA-00904: \"ORA-CODE\": invalid identifier") ==
+	      "ORA-00904: \"ORA-CODE\": invalid identifier");
+	// A column called offset in a condition.
+	CHECK(ofquack::ClassifyForPagination("SELECT * FROM t WHERE offset = rows", 500) == PaginationVerdict::YES);
+	CHECK(ofquack::ClassifyForPagination("SELECT * FROM t WHERE offset = 0 AND kind = row", 500) == PaginationVerdict::YES);
+	CHECK(ofquack::ClassifyForPagination("SELECT * FROM t OFFSET 5 ROWS", 500) == PaginationVerdict::ALREADY_LIMITED);
+	// An escaped subject is the same subject.
+	CHECK(ofquack::ParseJwtClaims(MakeJwt("{\"sub\":\"\\u0041\"}")).subject == "A");
+	// A field called parameters is no parameters object.
+	const std::string request = "{\"viewQueries\":{\"rodsView\":{\"fieldAliases\":{\"parameters\":\"parametersValue\"}}},"
+	                            "\"select\":\"SELECT t.parametersValue AS parameters FROM rodsView t\","
+	                            "\"return\":[{\"name\":\"parameters\",\"type\":\"string\"}]}";
+	CHECK(ofquack::RodsRequestParameters(request).empty());
+	CHECK(ofquack::RodsRequestSelect(request) == "SELECT t.parametersValue AS parameters FROM rodsView t");
+}
+
+//! A success from a request let in before the breaker opened neither closes it
+//! nor speaks for the probe.
+void TestBreakerIgnoresAStaleSuccess() {
+	ofquack::CircuitBreakerSettings settings;
+	settings.failure_threshold = 1;
+	settings.recovery_ms = 0;
+	ofquack::CircuitBreaker breaker(settings);
+	uint64_t stale = 0;
+	breaker.RequireClosed("h", &stale);
+	breaker.RecordFailure(false); // another request opens it
+	uint64_t probe_generation = 0;
+	CHECK(breaker.RequireClosed("h", &probe_generation)); // the probe
+	breaker.RecordSuccess(stale);
+	CHECK(breaker.CurrentState() != ofquack::CircuitBreaker::State::CLOSED);
+	breaker.RecordFailure(true);
+	CHECK(probe_generation != stale);
+}
+
+//! A carriage return is kept only in a RESULT's text: inside a tag between two
+//! RESULT blocks it is markup, and a reference there broke the document.
+void TestCarriageReturnsOnlyInResultText() {
+	// dbms_xmlgen's own layout, which is read as text, carriage returns and all.
+	const std::string escaped = "&lt;ROWSET&gt;\n &lt;ROW&gt;\n  &lt;N&gt;X\rY&lt;/N&gt;\n &lt;/ROW&gt;\n&lt;/ROWSET&gt;\n";
+	const auto xml = "<DATA_DS><G_1><RESULT>" + escaped + "</RESULT></G_1\r\n><G_1><RESULT>" + escaped +
+	                 "</RESULT></G_1></DATA_DS>";
+	const auto report = ParseRows(xml);
+	CHECK(report.rows.size() == 2 && report.rows[0].at("N") == "X\rY" && report.rows[1].at("N") == "X\rY");
+}
+
 void TestLastRequestIsKept() {
 	ofquack::RequestRecord first("report", "/r.xdo", "SELECT 1 FROM DUAL");
+	ofquack::NoteAttempt();
 	ofquack::NoteHttpStatus(500);
 	first.Finish(ofquack::LastHttpStatus(), "ORA-00942");
+	// Began before the second, ended after it: not the last.
+	ofquack::RequestRecord older("report", "/r.xdo", "SELECT 0 FROM DUAL");
 	ofquack::RequestRecord second("report", "/r.xdo", "SELECT 2 FROM DUAL");
+	ofquack::NoteAttempt();
 	ofquack::NoteHttpStatus(200);
 	second.Finish(ofquack::LastHttpStatus(), "");
+	ofquack::NoteAttempt();
+	older.Finish(0, "Could not connect");
+	// Refused before it was sent: not recorded.
+	ofquack::RequestRecord refused("report", "/r.xdo", "SELECT 3 FROM DUAL");
+	refused.Finish(0, "too long");
 	const auto all = ofquack::LastRequests();
 	const auto report = std::find_if(all.begin(), all.end(), [](const ofquack::LastRequest &r) { return r.kind == "report"; });
 	CHECK(report != all.end() && report->request == "SELECT 2 FROM DUAL" && report->http_status == 200 &&
 	      report->error.empty());
+	// A new attempt has no status until it is answered.
+	ofquack::NoteHttpStatus(503);
+	ofquack::NoteAttempt();
+	CHECK(ofquack::LastHttpStatus() == 0);
 }
 
 void TestRodsRowsAreReadByName() {
@@ -2717,6 +2782,9 @@ const TestCase TESTS[] = {
     {"rods request matches the checked shape", TestRodsRequestMatchesTheCheckedShape},
     {"rods request without filter reads the view", TestRodsRequestWithoutFilterReadsTheView},
     {"last request is kept", TestLastRequestIsKept},
+    {"carriage returns only in result text", TestCarriageReturnsOnlyInResultText},
+    {"review 16 parsers", TestReview16Parsers},
+    {"breaker ignores a stale success", TestBreakerIgnoresAStaleSuccess},
     {"rods rows are read by name", TestRodsRowsAreReadByName},
     {"rods view resolves through its objects", TestRodsViewResolvesThroughItsObjects},
     {"rods catalog sql", TestRodsCatalogSql},

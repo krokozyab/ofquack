@@ -1,4 +1,5 @@
 #include "ofquack/error_decoder.hpp"
+#include "ofquack/json_util.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -37,8 +38,7 @@ std::string CollapseWhitespace(const std::string &text) {
 
 std::string Truncate(std::string text) {
 	if (text.size() > MAX_REPORTED_ERROR_LENGTH) {
-		text.resize(MAX_REPORTED_ERROR_LENGTH);
-		text += "… (truncated)";
+		text = json::Utf8Prefix(text, MAX_REPORTED_ERROR_LENGTH) + "… (truncated)";
 	}
 	return text;
 }
@@ -178,7 +178,15 @@ std::string ExtractOracleErrors(const std::string &text) {
 		// or to the end of the text -- whichever comes first. Without the '<'
 		// bound a code inside <faultstring> would drag the closing tags and
 		// everything after them into the message.
-		const auto next = text.find("ORA-", digits_start + 5);
+		// The next code proper (ORA-NNNNN:), not "ORA-" quoted inside this one.
+		auto next = text.find("ORA-", digits_start + 5);
+		while (next != std::string::npos &&
+		       !(next + 9 < text.size() && std::all_of(text.begin() + static_cast<std::ptrdiff_t>(next) + 4,
+		                                               text.begin() + static_cast<std::ptrdiff_t>(next) + 9,
+		                                               [](char d) { return std::isdigit(static_cast<unsigned char>(d)) != 0; }) &&
+		         text[next + 9] == ':')) {
+			next = text.find("ORA-", next + 4);
+		}
 		const auto markup = text.find('<', digits_start + 5);
 		auto message_end = std::min(next, markup);
 		const auto message = Trim(CollapseWhitespace(

@@ -32,9 +32,11 @@ public:
 	//! Called before a request. Throws CircuitOpenError if it must not proceed.
 	//! `host` only shapes the error message. Returns true when the caller is the
 	//! half-open probe, which then owes the breaker an outcome or a release.
-	bool RequireClosed(const std::string &host);
+	//! `admitted`, when given, receives the generation the request was let in
+	//! under: RecordSuccess ignores a success from before the breaker opened.
+	bool RequireClosed(const std::string &host, uint64_t *admitted = nullptr);
 
-	void RecordSuccess();
+	void RecordSuccess(uint64_t admitted = UINT64_MAX);
 	//! `probe`: whether the caller was the half-open probe (RequireClosed said
 	//! so). Any other request failing once the breaker is no longer closed began
 	//! before it opened: its failure is counted already, and must not overturn
@@ -61,6 +63,8 @@ private:
 	//! Set while a half-open probe is out, so only one request is let through.
 	bool probe_in_flight = false;
 	std::chrono::steady_clock::time_point opened_at;
+	//! One more each time the breaker opens.
+	uint64_t generation = 0;
 	std::function<std::chrono::steady_clock::time_point()> now_fn;
 };
 

@@ -26,6 +26,9 @@ std::string OAuthAccessToken(const OAuthClient &client, HttpClient &http, uint64
 //! expires.
 void ForgetOAuthToken(const OAuthClient &client);
 
+//! The client's cached, still valid token, or empty: never a request.
+std::string OAuthCachedToken(const OAuthClient &client);
+
 //! The same, only while the cached token is still access_token: another
 //! thread's newer one stays.
 void ForgetOAuthTokenIf(const OAuthClient &client, const std::string &access_token);

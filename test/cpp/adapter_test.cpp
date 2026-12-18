@@ -1890,6 +1890,17 @@ void TestInferredTypesLoseNothing() {
 	auto exact = connection.Query("SELECT count(*) FROM oracle_fusion_query('SELECT I, L, D FROM T', fetch_size := 0, "
 	                              "on_cast_error := 'error') WHERE D = 1.5");
 	CHECK(exact->HasError() && exact->GetError().find("00012") != std::string::npos);
+
+	// Zeros that end a fraction are no precision: past 38 digits all the same.
+	std::string zeros;
+	for (int i = 0; i < 20; i++) {
+		zeros += "&lt;ROW&gt;&lt;D&gt;1.5&lt;/D&gt;&lt;/ROW&gt;";
+	}
+	zeros += "&lt;ROW&gt;&lt;D&gt;0.5" + std::string(38, '0') + "&lt;/D&gt;&lt;/ROW&gt;";
+	script.response = MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + zeros + "&lt;/ROWSET&gt;"));
+	auto padded = RunQuery(connection, "SELECT count(D) FROM oracle_fusion_query('SELECT D FROM T', fetch_size := 0, "
+	                                   "on_cast_error := 'error')");
+	CHECK(padded->GetValue(0, 0).GetValue<int64_t>() == 21);
 }
 
 //! dbms_xmlgen leaves out a column NULL in every row of a page: one that turns
@@ -1960,6 +1971,26 @@ void TestCutListingPageIsContinued() {
 	CreateSecret(connection);
 	auto tables = RunQuery(connection, "SELECT count(*) FROM oracle_fusion_tables()");
 	CHECK(tables->GetValue(0, 0).GetValue<int64_t>() == 2);
+}
+
+//! The JSON model names every column: a prepared run whose statement now
+//! returns other columns is an error, not the old ones read as NULL.
+void TestPreparedJsonRunWithOtherColumnsIsAnError() {
+	const auto json = [](const std::string &name) {
+		return MakeSoapResponse("<DATA_DS><DS_COLS><ROW><C>{\"" + name + "\":null}</C></ROW></DS_COLS><DS_ROWS><ROW><J>{\"" +
+		                        name + "\":5}</J></ROW></DS_ROWS></DATA_DS>");
+	};
+	Script script;
+	script.response = json("A");
+	auto installed = InstallFake(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	RunQuery(connection, "PREPARE p AS SELECT * FROM oracle_fusion_query('SELECT * FROM V', fetch_size := 0)");
+	CHECK(RunQuery(connection, "EXECUTE p")->GetValue(0, 0).ToString() == "5");
+	script.response = json("B");
+	auto result = connection.Query("EXECUTE p");
+	CHECK(result->HasError() && result->GetError().find("prepare it again") != std::string::npos);
 }
 
 //! An unpaged metadata answer cut short is not the answer: half a composite key
@@ -4984,6 +5015,7 @@ const TestCase TESTS[] = {
     {"inferred types lose nothing", TestInferredTypesLoseNothing},
     {"column first seen on a later page is an error", TestColumnFirstSeenOnALaterPageIsAnError},
     {"prepared run with a new column is an error", TestPreparedRunWithANewColumnIsAnError},
+    {"prepared json run with other columns is an error", TestPreparedJsonRunWithOtherColumnsIsAnError},
     {"cut listing page is continued", TestCutListingPageIsContinued},
     {"cut metadata answer is an error", TestCutMetadataAnswerIsAnError},
     {"rods schema in an attached catalog", TestRodsSchemaInAnAttachedCatalog},

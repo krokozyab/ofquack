@@ -6,6 +6,7 @@
 #include "ofquack/function_docs.hpp"
 #include "ofquack/fusion_connection.hpp"
 #include "ofquack/host_throttle.hpp"
+#include "ofquack/json_util.hpp"
 #include "ofquack/last_request.hpp"
 #include "ofquack/metadata_cache.hpp"
 #include "ofquack/metadata_fetch.hpp"
@@ -52,6 +53,15 @@ ofquack::RequestContext CheckContext(ClientContext &context, const string &princ
 bool IsJsonReportPath(const ofquack::FusionConfig &config) {
 	return ofquack::SameReport(ofquack::JsonReportNextTo(config.report_path), config.report_path) ||
 	       ofquack::SameReport(config.json_report, config.report_path);
+}
+
+//! One row whose A is 'ok': the statement asked, answered, not just any rows.
+bool SaidOk(const ofquack::ParsedReport &answer) {
+	if (answer.rows.size() != 1) {
+		return false;
+	}
+	const auto a = answer.rows[0].find("A");
+	return a != answer.rows[0].end() && a->second == "ok";
 }
 
 //! Each step runs only when the ones it needs passed; a step that cannot run
@@ -114,8 +124,9 @@ vector<CheckRow> CheckSetup(ClientContext &context, const named_argument_map_t &
 	} else {
 		reachable = run("report", [&]() {
 			const auto answer = query(plain, "SELECT 'ok' A FROM DUAL");
-			if (answer.rows.empty()) {
-				throw ofquack::PermanentError("the report answered, but with no rows: is it the ofjdbc report?");
+			if (!SaidOk(answer)) {
+				throw ofquack::PermanentError("the report answered, but not with the one row asked for: is it the "
+				                              "ofjdbc report?");
 			}
 			return config.report_path + " runs a statement";
 		});
@@ -136,7 +147,7 @@ vector<CheckRow> CheckSetup(ClientContext &context, const named_argument_map_t &
 					const auto answer = query(json, "SELECT 'ok' A FROM DUAL");
 					// Answered as the old report answers: JSON_REPORT names a report
 					// of the other model.
-					if (answer.rows.empty() || !answer.empty_is_text) {
+					if (!SaidOk(answer) || !answer.empty_is_text) {
 						throw ofquack::PermanentError("it answered, but not as the JSON model does");
 					}
 				} catch (const ofquack::CancelledError &) {
@@ -154,6 +165,7 @@ vector<CheckRow> CheckSetup(ClientContext &context, const named_argument_map_t &
 			const auto answer = query(plain, "SELECT parameter, value FROM nls_session_parameters WHERE parameter IN "
 			                                  "('NLS_SORT', 'NLS_COMP')");
 			string said;
+			std::set<string> named;
 			bool binary = answer.rows.size() == 2;
 			for (const auto &row : answer.rows) {
 				const auto parameter = row.find("PARAMETER");
@@ -161,7 +173,10 @@ vector<CheckRow> CheckSetup(ClientContext &context, const named_argument_map_t &
 				const auto text = value == row.end() ? string("?") : value->second;
 				said += (said.empty() ? "" : ", ") + (parameter == row.end() ? string("?") : parameter->second) + "=" + text;
 				binary = binary && text == "BINARY";
+				named.insert(parameter == row.end() ? string() : parameter->second);
 			}
+			// Both of them, as RequireBinarySort asks: NLS_SORT twice is not NLS_COMP.
+			binary = binary && named.count("NLS_SORT") == 1 && named.count("NLS_COMP") == 1;
 			if (!binary) {
 				throw ofquack::PermanentError((said.empty() ? string("no answer") : said) +
 				                              ": text is not compared byte by byte, so paging by an order the scan "
@@ -216,7 +231,7 @@ void CheckScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
 		const auto &row = rows[state.offset + i];
 		output.data[0].SetValue(i, Value(row.step));
 		output.data[1].SetValue(i, Value(row.status));
-		output.data[2].SetValue(i, Value(row.detail));
+		output.data[2].SetValue(i, Value(ofquack::json::ValidUtf8(row.detail)));
 	}
 	output.SetChildCardinality(count);
 	state.offset += count;
@@ -252,8 +267,9 @@ unique_ptr<GlobalTableFunctionState> LastRequestInit(ClientContext &, TableFunct
 void LastRequestScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
 	auto &state = data.global_state->Cast<LastRequestState>();
 	const auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
+	// What a server said can cut a character in two, or not be UTF-8 at all.
 	const auto text = [](const string &value) {
-		return value.empty() ? Value(LogicalType::VARCHAR) : Value(value);
+		return value.empty() ? Value(LogicalType::VARCHAR) : Value(ofquack::json::ValidUtf8(value));
 	};
 	for (idx_t i = 0; i < count; i++) {
 		const auto &row = state.rows[state.offset + i];
@@ -265,7 +281,7 @@ void LastRequestScan(ClientContext &, TableFunctionInput &data, DataChunk &outpu
 		output.data[4].SetValue(i, row.http_status == 0 ? Value(LogicalType::INTEGER) : Value::INTEGER(row.http_status));
 		output.data[5].SetValue(i, boss ? text(ofquack::RodsRequestSelect(row.request)) : Value(LogicalType::VARCHAR));
 		output.data[6].SetValue(i, boss ? text(ofquack::RodsRequestParameters(row.request)) : Value(LogicalType::VARCHAR));
-		output.data[7].SetValue(i, Value(row.request));
+		output.data[7].SetValue(i, text(row.request));
 		output.data[8].SetValue(i, text(row.error));
 	}
 	output.SetChildCardinality(count);

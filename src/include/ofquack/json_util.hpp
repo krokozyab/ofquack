@@ -26,6 +26,13 @@ int64_t IntegerField(const std::string &document, const std::string &name);
 //! it is none or out of int64 range.
 double ParseNumber(const std::string &text);
 
+//! At most `max` bytes of `text`, never ending inside a UTF-8 character.
+std::string Utf8Prefix(const std::string &text, size_t max);
+
+//! `text` with every byte that is no part of valid UTF-8 replaced by '?':
+//! what a server says goes into a DuckDB value, which refuses anything else.
+std::string ValidUtf8(const std::string &text);
+
 //! Splits a top-level JSON array into its elements, as raw text.
 std::vector<std::string> ParseArray(const std::string &document);
 

@@ -36,7 +36,18 @@ bool HasRowLimitingClause(const std::string &sql) {
 		    (WordIs(tokens[i + 1], "FIRST") || WordIs(tokens[i + 1], "NEXT"))) {
 			return true;
 		}
-		if (WordIs(tokens[i], "OFFSET")) {
+		// A column called offset compared or combined (offset = rows) is an operand.
+		const auto operand = [&](size_t at) {
+			if (at >= tokens.size()) {
+				return false;
+			}
+			const auto &text = tokens[at].text;
+			return (!text.empty() && std::string("=<>!^~").find(text[0]) != std::string::npos) ||
+			       WordIs(tokens[at], "IS") || WordIs(tokens[at], "IN") || WordIs(tokens[at], "LIKE") ||
+			       WordIs(tokens[at], "BETWEEN") || WordIs(tokens[at], "AND") || WordIs(tokens[at], "OR") ||
+			       WordIs(tokens[at], "NOT");
+		};
+		if (WordIs(tokens[i], "OFFSET") && !operand(i + 1)) {
 			// The count can be an expression, parentheses and all; ROW or ROWS at
 			// its own level ends it, unless it is an alias (AS rows).
 			int depth = 0;
