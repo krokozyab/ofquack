@@ -320,7 +320,8 @@ bool AddColumn(ParsedReport &report, const std::string &name) {
 //! The object in <element>…</element>.
 Cursor::Object ReadElement(Cursor &cursor, const std::string &element) {
 	cursor.SkipSpace();
-	if (cursor.Accept("<" + element + "/>")) {
+	if (cursor.Accept("<" + element + "/>") || cursor.Accept("<" + element + " xsi:nil=\"true\"/>") ||
+	    cursor.Accept("<" + element + " xsi:nil = \"true\"/>")) {
 		return {};
 	}
 	cursor.Expect("<" + element + ">");
@@ -354,7 +355,15 @@ bool EnterRow(Cursor &cursor, const std::string &name) {
 size_t AfterRootTag(const std::string &payload) {
 	const auto root = payload.find("<DATA_DS");
 	const auto end = root == std::string::npos ? root : payload.find('>', root);
-	return end == std::string::npos ? end : payload.find_first_not_of(" \t\r\n", end + 1);
+	if (end == std::string::npos) {
+		return end;
+	}
+	// A data model with parameter tags writes them (<P_MODE>...) before the
+	// data sets: the data starts at the first of these.
+	const auto cols = payload.find("<DS_COLS", end);
+	const auto rows = payload.find("<DS_ROWS", end);
+	const auto data = std::min(cols, rows);
+	return data != std::string::npos ? data : payload.find_first_not_of(" \t\r\n", end + 1);
 }
 
 } // namespace

@@ -121,6 +121,7 @@ std::string OAuthAccessToken(const OAuthClient &client, HttpClient &http, uint64
 	}
 	request.connect_timeout_seconds = connect_timeout_seconds;
 	request.read_timeout_seconds = read_timeout_seconds;
+	request.may_resend = true;
 	const auto response = http.Post(request);
 	const auto failed = "The OAuth token request to " + client.token_endpoint + " failed (HTTP " +
 	                    std::to_string(response.status_code) + "): " + Described(response.body);

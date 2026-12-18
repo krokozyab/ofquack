@@ -321,6 +321,7 @@ string TranslateExpression(const Expression &expression, const FusionColumn &col
 // needs, and Oracle then reads only those ranges instead of the table.
 // Ported from quack-oracle's PrefixRangeSql.
 constexpr size_t MAX_KEY_INTERVALS = 2048;
+constexpr size_t MAX_KEY_RANGES_BYTES = 16384;
 constexpr size_t MAX_RANGE_QUESTIONS = 16384;
 
 // The middle of two int64 values without their sum or difference, which at the
@@ -488,6 +489,11 @@ bool KeyRanges(const Expression &expression, const FusionColumn &column, const s
 	string sql;
 	for (const auto &term : terms) {
 		sql += (sql.empty() ? "" : " OR ") + term;
+	}
+	// Only a hint: one so long it would push the statement past what the old
+	// report takes (32 KB) is dropped, not sent.
+	if (sql.size() > MAX_KEY_RANGES_BYTES) {
+		return false;
 	}
 	out = terms.size() == 1 ? sql : "(" + sql + ")";
 	return true;

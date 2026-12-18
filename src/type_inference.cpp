@@ -89,9 +89,16 @@ bool LooksLikeDate(const std::string &value) {
 	      value[7] == '-' && AllDigits(value, 8, 10))) {
 		return false;
 	}
+	const int year = Number(value, 0, 4);
 	const int month = Number(value, 5, 7);
 	const int day = Number(value, 8, 10);
-	return Number(value, 0, 4) > 0 && month >= 1 && month <= 12 && day >= 1 && day <= 31;
+	if (year <= 0 || month < 1 || month > 12 || day < 1) {
+		return false;
+	}
+	// 2024-02-31 is no date either: the cast would make every row of it NULL.
+	static const int DAYS[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+	const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+	return day <= DAYS[month - 1] + (month == 2 && leap ? 1 : 0);
 }
 
 bool LooksLikeTimestamp(const std::string &value) {
@@ -108,25 +115,22 @@ bool LooksLikeTimestamp(const std::string &value) {
 	      Number(value, 17, 19) < 60)) {
 		return false;
 	}
+	// Then a fraction of at most six digits and nothing else. A zone is text: a
+	// TIMESTAMP would drop the offset and make different moments equal; more
+	// digits than microseconds would be cut off.
 	size_t at = 19;
 	if (at < value.size() && value[at] == '.') {
 		const auto start = ++at;
 		while (at < value.size() && IsDigit(value[at])) {
 			at++;
 		}
-		if (at == start) {
+		if (at == start || at - start > 6) {
 			return false;
 		}
 	}
-	if (at == value.size()) {
-		return true;
-	}
-	if (value[at] == 'Z') {
-		return at + 1 == value.size();
-	}
-	// +HH:MM or -HH:MM
-	return (value[at] == '+' || value[at] == '-') && value.size() == at + 6 && AllDigits(value, at + 1, at + 3) &&
-	       value[at + 3] == ':' && AllDigits(value, at + 4, at + 6);
+	// Z is UTC, which a TIMESTAMP keeps as it is: every value of the column says
+	// the same zone. Only an offset that varies is lost.
+	return at == value.size() || (value[at] == 'Z' && at + 1 == value.size());
 }
 
 } // namespace

@@ -232,12 +232,13 @@ void RequireBinarySort(const std::string &key, const std::function<ofquack::Pars
 	}
 	const auto answer =
 	    run("SELECT parameter, value FROM nls_session_parameters WHERE parameter IN ('NLS_SORT', 'NLS_COMP')");
-	size_t confirmed = 0;
+	// Each of the two, once: two rows of one name confirm only that one.
+	std::set<std::string> confirmed_names;
 	for (const auto &row : answer.rows) {
 		const auto parameter = row.find("PARAMETER");
 		const auto value = row.find("VALUE");
 		if (parameter != row.end() && value != row.end() && value->second == "BINARY") {
-			confirmed++;
+			confirmed_names.insert(parameter->second);
 			continue;
 		}
 		if (parameter != row.end()) {
@@ -249,7 +250,7 @@ void RequireBinarySort(const std::string &key, const std::function<ofquack::Pars
 	}
 	// An answer that does not say BINARY for both is no answer: assuming it
 	// would page by an order that may tie rows that differ.
-	if (confirmed != 2) {
+	if (confirmed_names.size() != 2) {
 		throw IOException("Could not confirm that Oracle Fusion compares text byte by byte (NLS_SORT and NLS_COMP), "
 		                  "which paging by an order the scan chose needs.\nGive the statement an ORDER BY of its own, "
 		                  "or fetch it in one request with fetch_size := 0.");
@@ -476,6 +477,11 @@ uint64_t MetadataCache::TablesRevision(const std::string &endpoint_key) {
 	return found == table_revisions.end() ? 0 : found->second;
 }
 
+uint64_t MetadataCache::Generation() {
+	std::lock_guard<std::mutex> guard(lock);
+	return next_revision;
+}
+
 uint64_t MetadataCache::ColumnsRevision(const std::string &endpoint_key, const std::string &table_name) {
 	std::lock_guard<std::mutex> guard(lock);
 	uint64_t revision = 0;
@@ -656,8 +662,11 @@ std::unordered_set<std::string> MetadataCache::TablesWithColumns(const std::stri
 		return names;
 	}
 	try {
+		// A table recorded as having no columns is not one whose columns are known:
+		// creating its entry eagerly would fail the whole listing.
 		auto result = ReadRows(*connection, "SELECT DISTINCT upper(TABLE_NAME) FROM CACHED_COLUMNS WHERE ENDPOINT_KEY = '" +
-		                                        Escape(endpoint_key) + "'" + FreshnessPredicate(ttl_seconds));
+		                                        Escape(endpoint_key) + "' AND COLUMN_NAME <> '" + NO_COLUMNS_MARKER + "'" +
+		                                        FreshnessPredicate(ttl_seconds));
 		if (!result || result->HasError()) {
 			return names;
 		}
@@ -793,10 +802,14 @@ std::shared_ptr<std::mutex> MetadataCache::PopulationMutex(const std::string &re
 	// const reference by copy would make the member const, and moving the
 	// closure would then copy the string -- which can throw where a move must not.
 	std::shared_ptr<std::mutex> created(raw, [this, key = resource_key](std::mutex *released) {
+		// Declared before the guard, so it is released after it: were it the
+		// last owner of a replacement, its deleter would take population_lock,
+		// which must not still be held here.
+		std::shared_ptr<std::mutex> replacement;
 		std::lock_guard<std::mutex> cleanup_guard(population_lock);
 		const auto found = population_mutexes.find(key);
 		if (found != population_mutexes.end()) {
-			auto replacement = found->second.lock();
+			replacement = found->second.lock();
 			// The last owner can disappear just before another caller takes the
 			// map lock and installs a replacement. Do not let the old deleter erase
 			// that new mutex; the old object is still alive here, so pointer identity

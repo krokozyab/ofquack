@@ -220,7 +220,7 @@ bool AsksForALaterPage(const std::string &sql) {
 	// Two paging schemes are in play: the table listing seeks from the last
 	// name, and everything else offsets. A request is for a later page if it
 	// carries the seek predicate, or an offset past zero.
-	if (sql.find("t.table_name > ") != std::string::npos) {
+	if (sql.find("NLSSORT(t.table_name, 'NLS_SORT=BINARY') > ") != std::string::npos) {
 		return true;
 	}
 	const auto at = sql.find("OFFSET ");
@@ -1418,7 +1418,7 @@ void TestListTables() {
 	CHECK(script.executed_sql[0].find("COUNT(DISTINCT") != std::string::npos);
 	CHECK(script.executed_sql[1].find("FETCH FIRST") != std::string::npos);
 	// Keyset paging, so the first page carries no seek predicate.
-	CHECK(script.executed_sql[1].find("t.table_name > ") == std::string::npos);
+	CHECK(script.executed_sql[1].find("NLSSORT(t.table_name, 'NLS_SORT=BINARY') > ") == std::string::npos);
 }
 
 //! BI Publisher truncates a response without saying so, and a truncated page
@@ -1469,7 +1469,7 @@ void TestTruncatedPageDoesNotEndTheListing() {
 	// The cursor is the last name the page actually delivered, so a page the
 	// server chose to cut short resumes from where it stopped rather than from
 	// where a fixed page size would have put it.
-	CHECK(transport->executed[2].find("t.table_name > 'AAA_FIRST'") != std::string::npos);
+	CHECK(transport->executed[2].find("NLSSORT('AAA_FIRST'") != std::string::npos);
 }
 
 //! An empty page is retried on a fresh session before it is believed.
@@ -1689,7 +1689,10 @@ void TestInvalidateForcesARefetch() {
 	RunQuery(connection, "SELECT * FROM oracle_fusion_tables()");
 	const auto after_first = script.executed_sql.size();
 
-	auto removed = RunQuery(connection, "SELECT tables_removed FROM fusion_scanner_cache_invalidate()");
+	// EXPLAIN and PREPARE only bind: nothing is removed until it runs.
+	RunQuery(connection, "EXPLAIN SELECT * FROM fusion_scanner_cache_invalidate()");
+	RunQuery(connection, "PREPARE wipe AS SELECT tables_removed FROM fusion_scanner_cache_invalidate()");
+	auto removed = RunQuery(connection, "EXECUTE wipe");
 	CHECK(removed->GetValue(0, 0).GetValue<int64_t>() == 2);
 
 	RunQuery(connection, "SELECT * FROM oracle_fusion_tables()");
@@ -1853,7 +1856,7 @@ void TestCastErrorModeInAttachedCatalog() {
 				// The listing seeks, so a page asking for names after the last
 				// one has to come back empty or the fetcher refuses a listing
 				// that never advances.
-				if (sql.find("t.table_name >") != std::string::npos) {
+				if (sql.find("NLSSORT(t.table_name, 'NLS_SORT=BINARY') >") != std::string::npos) {
 					return MakeSoapResponse(MakeReportXML("&lt;ROWSET/&gt;"));
 				}
 				return MakeSoapResponse(MakeReportXML(
@@ -2162,6 +2165,18 @@ void TestUnconstrainedNumberIsDouble() {
 	                                     "AND column_name = 'ENTERED_DR'");
 	CHECK(attached->RowCount() == 1);
 	CHECK(attached->GetValue(0, 0).ToString() == "DECIMAL(38,6)");
+
+	// A NUMBER past DECIMAL(38,6) reads as NULL here, so Oracle's COUNT of it would differ.
+	const auto explained = [&](const std::string &query) {
+		auto plan = RunQuery(connection, "EXPLAIN " + query);
+		std::string text;
+		for (idx_t row = 0; row < plan->RowCount(); row++) {
+			text += plan->GetValue(1, row).ToString();
+		}
+		return text;
+	};
+	CHECK(explained("SELECT count(ENTERED_DR) FROM f.main.AMOUNTS").find("COUNT(") == std::string::npos);
+	CHECK(explained("SELECT count(LINE_ID) FROM f.main.AMOUNTS").find("COUNT(\"LINE_ID\")") != std::string::npos);
 
 	auto rejected = connection.Query("SELECT * FROM oracle_fusion_columns('AMOUNTS', number_mode := 'float')");
 	CHECK(rejected->HasError());
@@ -2903,6 +2918,7 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 	bool client_refused = false;
 	bool bare_401 = false;
 	bool lost_connection_once = false;
+	bool fault_once = false;
 	bool stop = false;
 	std::thread server([&]() {
 		while (true) {
@@ -2953,6 +2969,10 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 			} else if (request.find("LOST_CONNECTION") != std::string::npos && !lost_connection_once) {
 				lost_connection_once = true;
 				status = "500 Internal Server Error";
+				body = "<env:Envelope><env:Body><env:Fault><env:Reason><env:Text>ORA-03113: end-of-file on "
+				       "communication channel</env:Text></env:Reason></env:Fault></env:Body></env:Envelope>";
+			} else if (request.find("FAULT_AS_200") != std::string::npos && !fault_once) {
+				fault_once = true;
 				body = "<env:Envelope><env:Body><env:Fault><env:Reason><env:Text>ORA-03113: end-of-file on "
 				       "communication channel</env:Text></env:Reason></env:Fault></env:Body></env:Envelope>";
 			} else {
@@ -3027,6 +3047,10 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 	          ->Execute("SELECT 'LOST_CONNECTION' FROM DUAL", RequestContext::None())
 	          .find("reportBytes") != std::string::npos);
 	CHECK(requests("/soap") >= soap_before + 2);
+	// The same fault with a 200 status is retried too.
+	CHECK(ofquack::CreateSoapTransport(quick)
+	          ->Execute("SELECT 'FAULT_AS_200' FROM DUAL", RequestContext::None())
+	          .find("reportBytes") != std::string::npos);
 	// The id and secret in a Basic header instead of the form.
 	{
 		std::lock_guard<std::mutex> guard(lock);
@@ -4187,6 +4211,8 @@ void TestSsoLogoutDiscardsTheToken() {
 	Connection connection(db);
 	CreateBrowserSecret(connection);
 
+	RunQuery(connection, "EXPLAIN SELECT * FROM fusion_scanner_sso_logout()");
+	CHECK(ofquack::TokenCache::Get().Lookup("sso.example.com").Valid());
 	auto result = RunQuery(connection, "SELECT token_discarded FROM fusion_scanner_sso_logout()");
 	CHECK(result->GetValue(0, 0).GetValue<bool>());
 
@@ -4459,7 +4485,8 @@ void TestPreparedMetadataIsOnlyForWhoReadIt() {
 	RunQuery(connection, "EXECUTE t");
 	ofquack::TokenCache::Get().Clear();
 	auto after = connection.Query("EXECUTE t");
-	CHECK(after->HasError() && after->GetError().find("prepare it again") != std::string::npos);
+	// Bound again on every execution, and refused without a person signed in.
+	CHECK(after->HasError());
 }
 
 void TestLossyColumnsAreFilteredHere() {
@@ -4509,6 +4536,11 @@ void TestRodsSchemaInAnAttachedCatalog() {
 	// Its fields are the view's now.
 	auto described = RunQuery(connection, "DESCRIBE f.rods.journalLinesExtract");
 	CHECK(described->RowCount() == 3);
+	// A name the listing does not hold is no view, and does not become one.
+	CHECK(connection.Query("SELECT * FROM f.rods.journalLinesExtrakt")->HasError());
+	auto still = RunQuery(connection, "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'f' AND "
+	                                  "schema_name = 'rods'");
+	CHECK(still->GetValue(0, 0).GetValue<int64_t>() == 1);
 
 	// Without BOSS_POD there is no rods schema.
 	CreateSecret(connection, "plain");
@@ -4586,6 +4618,25 @@ void TestCheckSetupSaysWhatIsMissing() {
 	CHECK(steps["json report"].second.find("RP_ARB2_V3.xdo") != std::string::npos);
 	CHECK(steps["text order"].first == "ok" && steps["text order"].second == "NLS_SORT=BINARY, NLS_COMP=BINARY");
 	CHECK(steps["boss"].first == "skipped");
+
+	// EXPLAIN binds without running: nothing is asked.
+	struct Counting : FusionTransport {
+		std::string Execute(const std::string &, const RequestContext &) override {
+			asked++;
+			return MakeSoapResponse(MakeReportXML("&lt;ROWSET/&gt;"));
+		}
+		int asked = 0;
+	};
+	auto counting = std::make_shared<Counting>();
+	{
+		ScopedTransportFactory count_installed([counting](const FusionConfig &) { return counting; });
+		RunQuery(connection, "EXPLAIN SELECT * FROM fusion_scanner_check_setup()");
+	}
+	CHECK(counting->asked == 0);
+
+	// ATTACH takes the common options only, not another function's own.
+	auto own = connection.Query("ATTACH 'fusion' AS x (TYPE oracle_fusion, refresh true)");
+	CHECK(own->HasError() && own->GetError().find("refresh") != std::string::npos);
 
 	// Without a secret every step after it says what it needs.
 	DuckDB empty_db(nullptr);

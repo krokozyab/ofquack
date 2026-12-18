@@ -96,6 +96,15 @@ void TokenCache::Forget(const std::string &host) {
 	state.tokens.erase(host);
 }
 
+void TokenCache::ForgetIf(const std::string &host, const std::string &access_token) {
+	auto &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	const auto found = state.tokens.find(host);
+	if (found != state.tokens.end() && found->second.access_token == access_token) {
+		state.tokens.erase(found);
+	}
+}
+
 void TokenCache::Clear() {
 	auto &state = State();
 	std::lock_guard<std::mutex> guard(state.lock);

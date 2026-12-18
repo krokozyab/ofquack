@@ -7,6 +7,9 @@
 #include "ofquack/websocket.hpp"
 
 #include <chrono>
+#include <system_error>
+#include <filesystem>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -64,6 +67,27 @@ void EnsureDirectory(const std::string &path) {
 	mkdir(path.c_str(), 0700);
 #endif
 }
+
+//! Unique to this sign-in: a port number alone is reused, and a profile left by
+//! another sign-in under it would hand over that sign-in's cookies.
+std::string TemporarySuffix() {
+	static std::atomic<uint64_t> counter {0};
+	const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+	return std::to_string(now) + "-" + std::to_string(counter++);
+}
+
+//! Removes a directory tree when it goes out of scope, quietly.
+struct RemovedOnExit {
+	explicit RemovedOnExit(std::string path_p) : path(std::move(path_p)) {
+	}
+	~RemovedOnExit() {
+		std::error_code ignored;
+		std::filesystem::remove_all(std::filesystem::u8path(path), ignored);
+	}
+	RemovedOnExit(const RemovedOnExit &) = delete;
+	RemovedOnExit &operator=(const RemovedOnExit &) = delete;
+	std::string path;
+};
 
 std::string EnvironmentValue(const char *name) {
 #ifdef _WIN32
@@ -126,6 +150,8 @@ std::string TokenCollectionScript(const std::string &boss_scope) {
       }
     } catch (error) {
       result.bossStatus = 'error: ' + String(error);
+      window.__ofquackBossTries = (window.__ofquackBossTries || 0) + 1;
+      if (window.__ofquackBossTries < 6) { return {status: 'waiting', detail: 'boss ' + result.bossStatus}; }
     }
     return result;
   } catch (error) {
@@ -217,6 +243,7 @@ std::string FindPageWebSocketUrl(uint16_t port) {
 	request.url = "http://127.0.0.1:" + std::to_string(port) + "/json/list";
 	request.connect_timeout_seconds = 5;
 	request.read_timeout_seconds = 5;
+	request.may_resend = true;
 	// The debugging endpoint answers a GET; an empty POST body is not accepted,
 	// so this is issued as a GET by libcurl's default for an empty body.
 	auto response = client.Get(request);
@@ -250,7 +277,8 @@ public:
 	                              "--disable-background-networking",
 	                              "--disable-sync",
 	                              settings.login_url,
-	                          }) {
+	                          }),
+	      settings_cancelled(settings.is_cancelled) {
 	}
 
 	//! True once the debugging port answers. False when the process died first,
@@ -259,6 +287,9 @@ public:
 	bool WaitForPort(uint16_t port) {
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(PORT_WAIT_MS);
 		while (std::chrono::steady_clock::now() < deadline) {
+			if (settings_cancelled && settings_cancelled()) {
+				throw CancelledError("The sign-in was cancelled");
+			}
 			if (IsLoopbackPortOpen(port)) {
 				return true;
 			}
@@ -272,6 +303,7 @@ public:
 
 private:
 	ChildProcess process;
+	std::function<bool()> settings_cancelled;
 };
 
 BrowserAuthResult PollForToken(WebSocket &socket, const BrowserAuthSettings &settings) {
@@ -377,6 +409,8 @@ BrowserAuthResult AuthenticateThroughBrowser(const BrowserAuthSettings &settings
 	}
 
 	auto profile_dir = settings.profile_dir;
+	// A throwaway profile goes when its Chrome has: it holds a session's cookies.
+	std::unique_ptr<RemovedOnExit> throwaway;
 	if (settings.use_temp_profile) {
 		// Nothing remembered between sign-ins: a profile of its own each time.
 		const auto home = HomeDirectory();
@@ -384,7 +418,8 @@ BrowserAuthResult AuthenticateThroughBrowser(const BrowserAuthSettings &settings
 			throw PermanentError("Could not locate a home directory for the browser profile");
 		}
 		EnsureDirectory(home + "/.fusion_scanner");
-		profile_dir = home + "/.fusion_scanner/chrome-profile-temp-" + std::to_string(FindFreeLoopbackPort());
+		profile_dir = home + "/.fusion_scanner/chrome-profile-temp-" + TemporarySuffix();
+		throwaway = std::make_unique<RemovedOnExit>(profile_dir);
 	} else if (profile_dir.empty()) {
 		const auto home = HomeDirectory();
 		if (home.empty()) {
@@ -409,8 +444,9 @@ BrowserAuthResult AuthenticateThroughBrowser(const BrowserAuthSettings &settings
 	// it hands the URL to an instance that is already running under this
 	// profile. A throwaway profile gets an independent process -- at the cost
 	// of signing in again, since it carries no cookies.
-	const auto temporary_profile = profile_dir + "-temp-" + std::to_string(FindFreeLoopbackPort());
+	const auto temporary_profile = profile_dir + "-temp-" + TemporarySuffix();
 	EnsureDirectory(temporary_profile);
+	RemovedOnExit fallback(temporary_profile);
 	bool ignored = false;
 	return RunOnce(executable, settings, temporary_profile, ignored);
 }

@@ -134,6 +134,41 @@ bool IsNameChar(char c) {
 	return IsNameStart(c) || std::isdigit(static_cast<unsigned char>(c)) || c == '-' || c == '.';
 }
 
+//! A column's value. Markup that parsed inside it -- <NOTE>See <a>x</a></NOTE>
+//! from a value holding tags the report did not escape -- is part of the
+//! value, written back as it came rather than lost to GetText, which sees only
+//! a leading text node.
+std::string ColumnText(const tx2::XMLElement &column) {
+	if (!column.FirstChildElement()) {
+		const char *text = column.GetText();
+		return text ? text : "";
+	}
+	tx2::XMLPrinter printer(nullptr, true);
+	for (auto node = column.FirstChild(); node; node = node->NextSibling()) {
+		node->Accept(&printer);
+	}
+	std::string printed = printer.CStr();
+	std::string text;
+	for (size_t i = 0; i < printed.size(); i++) {
+		static const std::pair<const char *, char> ENTITIES[] = {
+		    {"&lt;", '<'}, {"&gt;", '>'}, {"&quot;", '"'}, {"&apos;", '\''}, {"&amp;", '&'}};
+		bool replaced = false;
+		for (const auto &entity : ENTITIES) {
+			const std::string name = entity.first;
+			if (printed.compare(i, name.size(), name) == 0) {
+				text.push_back(entity.second);
+				i += name.size() - 1;
+				replaced = true;
+				break;
+			}
+		}
+		if (!replaced) {
+			text.push_back(printed[i]);
+		}
+	}
+	return text;
+}
+
 //! What a '<' at `at` begins, if it is a tag at all.
 struct TagScan {
 	bool is_tag = false;
@@ -355,7 +390,7 @@ private:
 			const auto name = text.substr(at, end - at);
 			at = end;
 			std::string value;
-			if (!Accept(" xsi:nil = \"true\"/>" + eol) && !Accept("/>" + eol)) {
+			if (!Accept(" xsi:nil = \"true\"/>" + eol) && !Accept(" xsi:nil=\"true\"/>" + eol) && !Accept("/>" + eol)) {
 				if (!Accept(">")) {
 					return false;
 				}
@@ -485,7 +520,14 @@ std::string ExtractReportXML(const std::string &soap_xml) {
 	// Whitespace in the element is wrapping, not data; and a length the decoder
 	// cannot take is a damaged response, reported like any other.
 	try {
-		return base64_decode(std::string(report_bytes->GetText()), true);
+		// Any whitespace is wrapping (CRLF too), not data.
+		std::string encoded;
+		for (const char *c = report_bytes->GetText(); *c; c++) {
+			if (!std::isspace(static_cast<unsigned char>(*c))) {
+				encoded.push_back(*c);
+			}
+		}
+		return base64_decode(encoded, false);
 	} catch (const std::logic_error &error) {
 		throw std::runtime_error(std::string("The report's reportBytes are not base64: ") + error.what());
 	}
@@ -608,11 +650,11 @@ ParsedReport ParseRows(const std::string &xml) {
 			ReportRow parsed;
 			for (auto col = row->FirstChildElement(); col; col = col->NextSiblingElement()) {
 				auto name = LocalName(*col);
-				const char *text = col->GetText();
+				const auto text = ColumnText(*col);
 				if (seen_columns.insert(name).second) {
 					report.columns.push_back(name);
 				}
-				if (!parsed.emplace(name, text ? text : "").second) {
+				if (!parsed.emplace(name, text).second) {
 					ThrowDuplicateColumn(name);
 				}
 			}

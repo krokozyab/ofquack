@@ -1,5 +1,7 @@
 #include "ofquack/jwt.hpp"
 
+#include "ofquack/json_util.hpp"
+
 #include "base64.h"
 
 #include <cctype>
@@ -109,7 +111,7 @@ JwtClaims ParseJwtClaims(const std::string &token) {
 	bool is_string = false;
 	if (FindField(payload, "exp", value, is_string) && !value.empty()) {
 		// A number in JSON may be written 1.7e9; strtoll would read 1.
-		claims.expires_at_epoch = static_cast<int64_t>(std::strtod(value.c_str(), nullptr));
+		claims.expires_at_epoch = static_cast<int64_t>(json::ParseNumber(value));
 	}
 	if (FindField(payload, "sub", value, is_string)) {
 		claims.subject = value;

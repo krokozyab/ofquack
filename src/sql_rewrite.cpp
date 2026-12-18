@@ -37,12 +37,23 @@ bool HasRowLimitingClause(const std::string &sql) {
 			return true;
 		}
 		if (WordIs(tokens[i], "OFFSET")) {
-			// The count can be an expression; ROW or ROWS ends it.
-			for (size_t j = i + 1; j < tokens.size() && j <= i + 16; j++) {
-				if (WordIs(tokens[j], "ROW") || WordIs(tokens[j], "ROWS")) {
-					return true;
-				}
-				if (WordIs(tokens[j], "FROM") || WordIs(tokens[j], "WHERE") || tokens[j].text == ",") {
+			// The count can be an expression, parentheses and all; ROW or ROWS at
+			// its own level ends it, unless it is an alias (AS rows).
+			int depth = 0;
+			for (size_t j = i + 1; j < tokens.size(); j++) {
+				if (tokens[j].text == "(") {
+					depth++;
+				} else if (tokens[j].text == ")") {
+					if (--depth < 0) {
+						break;
+					}
+				} else if (depth == 0 && (WordIs(tokens[j], "ROW") || WordIs(tokens[j], "ROWS"))) {
+					if (!WordIs(tokens[j - 1], "AS")) {
+						return true;
+					}
+					break;
+				} else if (depth == 0 && (WordIs(tokens[j], "FROM") || WordIs(tokens[j], "WHERE") ||
+				                          WordIs(tokens[j], "AS") || tokens[j].text == ",")) {
 					break;
 				}
 			}
@@ -96,8 +107,18 @@ std::string ProbePastAnyEnd(const std::string &sql) {
 }
 
 bool HasOrderBy(const std::string &normalized_sql) {
+	// (SELECT ... ORDER BY b) is the caller's whole statement: its own
+	// parentheses are no subquery.
+	auto statement = Trimmed(normalized_sql);
+	while (statement.size() >= 2 && statement.front() == '(' && statement.back() == ')' &&
+	       TopLevelText(statement).find_first_not_of(' ', 1) == statement.size() - 1) {
+		statement = statement.substr(1, statement.size() - 2);
+		const auto first = statement.find_first_not_of(" \t\r\n");
+		const auto last = statement.find_last_not_of(" \t\r\n");
+		statement = first == std::string::npos ? std::string() : statement.substr(first, last - first + 1);
+	}
 	// An ORDER BY of a subquery or an OVER() orders nothing the caller sees.
-	const auto text = TopLevelText(normalized_sql);
+	const auto text = TopLevelText(statement);
 	// ORDER only introduces the clause when BY comes straight after it. On its
 	// own it is a column name in plenty of places, and BY on its own belongs to
 	// GROUP BY and PARTITION BY at least as often.
@@ -150,8 +171,9 @@ std::string OrderedBy(const std::string &sql, const std::vector<std::string> &te
 std::string DecodeXmlgenName(const std::string &reported) {
 	std::string name;
 	for (size_t i = 0; i < reported.size(); i++) {
+		// dbms_xmlgen writes the hex in capitals; my_xbeef_col is a name.
 		if (reported.compare(i, 2, "_x") == 0 && i + 7 <= reported.size() && reported[i + 6] == '_' &&
-		    reported.find_first_not_of("0123456789ABCDEFabcdef", i + 2) == i + 6) {
+		    reported.find_first_not_of("0123456789ABCDEF", i + 2) == i + 6) {
 			const auto code = std::stoul(reported.substr(i + 2, 4), nullptr, 16);
 			if (code < 0x80) {
 				name += static_cast<char>(code);

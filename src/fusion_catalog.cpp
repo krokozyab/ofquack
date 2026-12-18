@@ -84,6 +84,7 @@ struct FusionAttachedState {
 	//! Tables with cached columns, read once by GetDefaultEntries for the
 	//! entries the listing creates next; null outside a listing.
 	std::unique_ptr<std::unordered_set<string>> listed_with_columns;
+	uint64_t listed_generation = 0;
 	std::vector<ofquack::TableInfo> tables;
 	std::unordered_map<string, std::vector<ofquack::ColumnInfo>> columns_by_table;
 	std::unordered_map<string, uint64_t> column_revisions;
@@ -160,13 +161,16 @@ struct FusionAttachedState {
 		if (columns_by_table.find(key) != columns_by_table.end()) {
 			return true;
 		}
-		if (listed_with_columns) {
-			// Read once for the listing that is creating its entries now; a table
+		if (listed_with_columns && listed_generation == MetadataCache::Get().Generation()) {
+			// Read once for the listing that is creating its entries now, and
+			// trusted only while nothing in the cache has changed since; a table
 			// missed here is only created lazily, which is always safe.
 			return listed_with_columns->count(key) != 0;
 		}
 		std::vector<ofquack::ColumnInfo> columns;
-		return MetadataCache::Get().TryGetColumns(endpoint_key, table.name, CATALOG_CACHE_TTL_SECONDS, columns);
+		// Recorded as having none is not known: a lazy entry says so when queried.
+		return MetadataCache::Get().TryGetColumns(endpoint_key, table.name, CATALOG_CACHE_TTL_SECONDS, columns) &&
+		       !columns.empty();
 	}
 
 	//! What is read for this table: its secured view when those are on. By name,
@@ -255,7 +259,9 @@ struct FusionAttachedState {
 		}
 		vector<string> as_duckdb;
 		as_duckdb.assign(columns.begin(), columns.end());
-		column_revisions[key] = cache.ColumnsRevision(endpoint_key, table.name);
+		// Through SynchronizeColumns, never by setting the revision alone: that
+		// would pass columns read before an invalidation off as current.
+		SynchronizeColumns(table.name);
 		return order_keys.emplace(key, std::move(as_duckdb)).first->second;
 	}
 
@@ -426,7 +432,13 @@ struct FusionCatalogScanState : public GlobalTableFunctionState {
 
 //! How a key column's value is written back into a seek, by its DuckDB type.
 //! False for a type whose text cannot be turned into an Oracle literal safely.
-bool KeyKindOf(const LogicalType &type, ofquack::KeyKind &kind) {
+bool KeyKindOf(const LogicalType &type, const string &oracle_type_name, ofquack::KeyKind &kind) {
+	// An Oracle DATE reads as TIMESTAMP, but a TO_TIMESTAMP literal would make
+	// Oracle convert the column and lose the index on it: TO_DATE for a DATE.
+	if (type.id() == LogicalTypeId::TIMESTAMP && (oracle_type_name == "DATE" || oracle_type_name == "D")) {
+		kind = ofquack::KeyKind::DATE;
+		return true;
+	}
 	switch (type.id()) {
 	case LogicalTypeId::INTEGER:
 	case LogicalTypeId::BIGINT:
@@ -574,7 +586,7 @@ unique_ptr<GlobalTableFunctionState> InitPushedAggregate(ClientContext &context,
 	}
 	state->base_sql = ofquack::AppendOrderByPositions(bind_data.pushed_sql, positions);
 	if (state->paginate || bind_data.pushed_compares_text) {
-		RequireBinarySort(bind_data.state->config.endpoint + "\n" + bind_data.state->principal,
+		RequireBinarySort(EndpointKey(bind_data.state->config, string(), bind_data.state->principal),
 		                  [&](const string &sql) { return FetchCatalogStatement(bind_data, *state, context, sql); });
 	}
 	state->page = FetchCatalogPage(bind_data, *state, context, 0);
@@ -665,7 +677,7 @@ unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &contex
 					}
 				}
 				ofquack::KeyKind kind = ofquack::KeyKind::TEXT;
-				if (!column || !column->type_from_dictionary || !KeyKindOf(column->type, kind)) {
+				if (!column || !column->type_from_dictionary || !KeyKindOf(column->type, column->oracle_type_name, kind)) {
 					// A key of a type whose value cannot be written back as a
 					// literal: the order still holds, the seek does not.
 					seekable = false;
@@ -748,7 +760,7 @@ unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &contex
 
 	// Text equality sent to Oracle is exact only when it compares byte by byte.
 	if ((state->paginate && bind_data.state->options.stable_paging) || compares_text) {
-		RequireBinarySort(bind_data.state->config.endpoint + "\n" + bind_data.state->principal,
+		RequireBinarySort(EndpointKey(bind_data.state->config, string(), bind_data.state->principal),
 		                  [&](const string &sql) { return FetchCatalogStatement(bind_data, *state, context, sql); });
 	}
 	state->page = FetchCatalogPage(bind_data, *state, context, 0);
@@ -898,9 +910,11 @@ public:
 	FusionTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info,
 	                 std::shared_ptr<FusionAttachedState> state_p, string object_name_p, vector<FusionColumn> columns_p,
 	                 uint64_t tables_revision_p, uint64_t columns_revision_p)
-	    : TableCatalogEntry(catalog, schema, info), columns(std::move(info.columns)), state(std::move(state_p)),
+	    : TableCatalogEntry(catalog, schema, info), state(std::move(state_p)),
 	      object_name(std::move(object_name_p)), fusion_columns(std::move(columns_p)),
 	      tables_revision(tables_revision_p), columns_revision(columns_revision_p) {
+		column_versions.push_back(make_uniq<ColumnList>(std::move(info.columns)));
+		columns = column_versions.back().get();
 	}
 
 	//! DuckDB 2.0 leaves the column list to the entry, as DuckTableEntry keeps
@@ -908,7 +922,7 @@ public:
 	//! from what is already known: it has no ClientContext to cancel a fetch
 	//! with, and a schema listing may ask it of every table there is.
 	const ColumnList &GetColumns() const override {
-		return columns;
+		return *columns.load();
 	}
 
 	//! Returns nullptr when Fusion has no such object.
@@ -1026,8 +1040,10 @@ public:
 			described.push_back(FusionColumn {column.name, type, column.type_name, from_dictionary, lossy});
 		}
 		// Replacing the entry's column list is what turns a listed name into a
-		// queryable table.
-		columns = std::move(resolved);
+		// queryable table. The placeholder list stays alive: a listing may be
+		// reading it on another thread right now, without a lock.
+		column_versions.push_back(make_uniq<ColumnList>(std::move(resolved)));
+		columns = column_versions.back().get();
 		fusion_columns = std::move(described);
 		// Both revisions as of these columns: a listing refreshed since this entry
 		// was created is not a change after the columns were read.
@@ -1109,7 +1125,10 @@ public:
 	}
 
 private:
-	ColumnList columns;
+	//! Every list this entry has shown, kept for as long as the entry: readers
+	//! hold references into them without a lock.
+	vector<unique_ptr<ColumnList>> column_versions;
+	std::atomic<ColumnList *> columns {nullptr};
 	std::shared_ptr<FusionAttachedState> state;
 	string object_name;
 	vector<FusionColumn> fusion_columns;
@@ -1174,6 +1193,7 @@ public:
 		for (const auto &table : state->tables) {
 			names.emplace_back(table.name);
 		}
+		state->listed_generation = cache.Generation();
 		state->listed_with_columns = std::make_unique<std::unordered_set<string>>(
 		    cache.TablesWithColumns(state->endpoint_key, CATALOG_CACHE_TTL_SECONDS));
 		return names;
@@ -1208,6 +1228,8 @@ public:
 	//! Deliberately does not talk to Fusion. The schema is fixed, so an ATTACH
 	//! costs nothing; the first question about a table is what pays.
 	void Initialize(bool load_builtin) override {
+		// Only this makes the rods schema; CREATE SCHEMA f.rods may not.
+		initializing = true;
 		DuckCatalog::Initialize(load_builtin);
 		auto transaction = CatalogTransaction::GetSystemTransaction(GetAttached().GetDatabase());
 		auto &schema = GetSchema(transaction, DEFAULT_SCHEMA).Cast<DuckSchemaEntry>();
@@ -1225,6 +1247,7 @@ public:
 			rods_generator = views.get();
 			rods.GetCatalogSet(CatalogType::TABLE_ENTRY).SetDefaultGenerator(std::move(views));
 		}
+		initializing = false;
 	}
 
 	//! Every entry lookup passes through here first, which makes it the place
@@ -1273,7 +1296,7 @@ public:
 	optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) override {
 		// DuckCatalog::Initialize creates `main` through this very method, so
 		// refusing unconditionally would refuse our own construction.
-		if (info.SchemaName() == DEFAULT_SCHEMA || info.SchemaName() == RODS_SCHEMA) {
+		if (info.SchemaName() == DEFAULT_SCHEMA || (initializing && info.SchemaName() == RODS_SCHEMA)) {
 			return DuckCatalog::CreateSchema(transaction, info);
 		}
 		throw NotImplementedException("ofquack exposes its own schemas and cannot create another");
@@ -1317,6 +1340,7 @@ private:
 	//! Owned by the table CatalogSet; kept here to reset its flag on lookup.
 	optional_ptr<FusionTableGenerator> generator;
 	optional_ptr<DefaultGenerator> rods_generator;
+	bool initializing = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -1573,11 +1597,15 @@ void PushAggregate(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 		}
 		const auto quoted = KeywordHelper::WriteQuotedAndEscaped(column->name, '"');
 		const auto &type = column->type;
-		if (name == "count" && wanted == LogicalType::BIGINT && ofquack::IsSortableOracleType(column->oracle_type_name)) {
+		if (name == "count" && wanted == LogicalType::BIGINT && ofquack::IsSortableOracleType(column->oracle_type_name) &&
+		    // A NUMBER past what a lossy DECIMAL holds reads as NULL here, and DuckDB would not count it.
+		    !(column->lossy && type.id() == LogicalTypeId::DECIMAL)) {
 			// Not a LOB or LONG, which Oracle does not count the way it counts the rest.
 			add("COUNT(" + quoted + ")", wanted);
 		} else if ((name == "min" || name == "max") && wanted == type &&
-		           (ExactNumber(type) || type.id() == LogicalTypeId::DOUBLE || type.id() == LogicalTypeId::TIMESTAMP)) {
+		           (ExactNumber(type) || type.id() == LogicalTypeId::DOUBLE || type.id() == LogicalTypeId::TIMESTAMP) &&
+		           // A lossy DECIMAL may not hold Oracle's extreme, where DuckDB's would be of the rounded values.
+		           !(column->lossy && type.id() == LogicalTypeId::DECIMAL)) {
 			// Converting a NUMBER to a double keeps its order, so the extreme is the same.
 			add(StringUtil::Upper(name) + "(" + quoted + ")", wanted);
 		} else if (name == "sum" && !column->lossy && ((type.IsIntegral() && wanted == LogicalType::HUGEINT) ||
@@ -1671,7 +1699,8 @@ void ExplainScans(LogicalOperator &op) {
 	for (const auto &column : get.GetColumnIds()) {
 		ids.push_back(column.GetPrimaryIndex());
 	}
-	const optional_ptr<TableFilterSet> filters = get.table_filters.HasFilters() ? &get.table_filters : nullptr;
+	const optional_ptr<TableFilterSet> filters =
+	    get.table_filters.HasFilters() || get.table_filters.HasMultiColumnFilters() ? &get.table_filters : nullptr;
 	if (ExplainRodsScan(*get.bind_data, ids, filters)) {
 		return;
 	}
@@ -1690,7 +1719,11 @@ void ExplainScans(LogicalOperator &op) {
 			               KeywordHelper::WriteQuotedAndEscaped(scan->columns[id].name, '"');
 		}
 	}
-	scan->explained = "SELECT " + (select_list.empty() ? string("*") : select_list) + " FROM " +
+	if (select_list.empty() && !scan->columns.empty()) {
+		// COUNT(*) reads no column, and the scan then asks Oracle for the first.
+		select_list = KeywordHelper::WriteQuotedAndEscaped(scan->columns[0].name, '"');
+	}
+	scan->explained = "SELECT " + select_list + " FROM " +
 	                  KeywordHelper::WriteQuotedAndEscaped(scan->object_name, '"');
 	if (filters) {
 		const auto split = SplitFusionFilters(*filters, scan->columns, ids);

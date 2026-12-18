@@ -84,7 +84,8 @@ void RegisterFusionSecrets(ExtensionLoader &loader) {
 	// Without a deserializer a persistent secret cannot be read back at startup.
 	type.deserializer = KeyValueSecret::Deserialize<KeyValueSecret>;
 	type.default_provider = "config";
-	type.extension = "ofquack";
+	// The extension's name, which autoloading looks the secret type up by.
+	type.extension = "fusion_scanner";
 	loader.RegisterSecretType(std::move(type));
 
 	CreateSecretFunction config_provider;

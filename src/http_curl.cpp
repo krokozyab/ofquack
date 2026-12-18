@@ -48,8 +48,9 @@ size_t CollectHeaderOrThrow(char *buffer, size_t size, size_t nitems, void *user
 			return {};
 		}
 		auto value = line.substr(name.size());
-		const auto first = value.find_first_not_of(" \t");
+		const auto first = value.find_first_not_of(" \t\r\n");
 		const auto last = value.find_last_not_of(" \t\r\n");
+		// An empty "Location: \r\n" is empty, not the line ending.
 		return first == std::string::npos ? std::string() : value.substr(first, last - first + 1);
 	};
 
@@ -172,6 +173,8 @@ HttpResponse HttpClient::Perform(const HttpRequest &request, bool post) {
 	curl_easy_setopt(handle, CURLOPT_TIMEOUT, ClampedSeconds(request.read_timeout_seconds));
 	// Timeouts by signal are not for a multi-threaded process.
 	curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
+	// The browser's debugging port is on this machine, whatever HTTP_PROXY says.
+	curl_easy_setopt(handle, CURLOPT_NOPROXY, "127.0.0.1,localhost,::1");
 	curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L);
 
 	if (request.is_cancelled) {
@@ -189,7 +192,9 @@ HttpResponse HttpClient::Perform(const HttpRequest &request, bool post) {
 		    std::string("Oracle Fusion request failed: ") + curl_easy_strerror(code) + " (" + request.url + ")";
 		curl_off_t sent_at = 0;
 		curl_easy_getinfo(handle, CURLINFO_PRETRANSFER_TIME_T, &sent_at);
-		if (code == CURLE_OPERATION_TIMEDOUT && sent_at > 0) {
+		// Only a statement may still be running after a timeout; a token request
+		// or the browser's port is simply asked again.
+		if (code == CURLE_OPERATION_TIMEDOUT && sent_at > 0 && !request.may_resend) {
 			throw SlowQueryError(message + ". No complete answer came within " +
 			                     std::to_string(request.read_timeout_seconds) +
 			                     "s and the statement may still be running, so it was not sent again. Narrow it, or "

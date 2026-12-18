@@ -182,6 +182,24 @@ std::vector<RodsListedView> NameRodsViews(const std::vector<std::string> &paths)
 			view.name += "__" + view.business_object;
 		}
 	}
+	// A name can still repeat (foo__m1 a view's own name beside a renamed foo):
+	// numbered then, since the catalog takes each name once.
+	std::map<std::string, int> taken;
+	for (const auto &view : views) {
+		taken[lower(view.name)]++;
+	}
+	std::map<std::string, int> seen;
+	for (auto &view : views) {
+		const auto key = lower(view.name);
+		if (taken[key] > 1 && seen[key]++ > 0) {
+			auto numbered = view.name + "_" + std::to_string(seen[key]);
+			while (taken.count(lower(numbered))) {
+				numbered += "_";
+			}
+			taken[lower(numbered)]++;
+			view.name = numbered;
+		}
+	}
 	std::sort(views.begin(), views.end(),
 	          [&](const RodsListedView &a, const RodsListedView &b) { return lower(a.name) < lower(b.name); });
 	return views;

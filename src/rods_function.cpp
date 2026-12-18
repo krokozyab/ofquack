@@ -90,10 +90,23 @@ int64_t NowSeconds() {
 
 //! The one active default BOSS deployment of the origin; none or several is an
 //! error, never a guess.
+//! What RODS keeps in memory per process: the deployment found per key, and
+//! the views described per key, deployment and name.
+struct RodsMemory {
+	std::mutex lock;
+	std::map<string, std::pair<string, int64_t>> deployments;
+	std::map<string, ofquack::RodsView> described;
+};
+
+RodsMemory &Memory() {
+	static RodsMemory memory;
+	return memory;
+}
+
 string RodsDeployment(ofquack::FusionTransport &transport, const ofquack::RequestContext &request_context,
                       const string &cache_key, const string &origin) {
-	static std::mutex lock;
-	static std::map<string, std::pair<string, int64_t>> found;
+	auto &lock = Memory().lock;
+	auto &found = Memory().deployments;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		const auto at = found.find(cache_key);
@@ -123,9 +136,9 @@ string RodsDeployment(ofquack::FusionTransport &transport, const ofquack::Reques
 //! held for the life of the process under the deployment they came from.
 ofquack::RodsView DescribeRodsView(ofquack::FusionTransport &transport, const ofquack::RequestContext &request_context,
                                    const string &cache_key, const string &origin, const string &name) {
-	static std::mutex lock;
-	static std::map<string, ofquack::RodsView> described;
 	const auto deployment = RodsDeployment(transport, request_context, cache_key, origin);
+	auto &lock = Memory().lock;
+	auto &described = Memory().described;
 	const auto key = cache_key + "\n" + deployment + "\n" + name;
 	{
 		std::lock_guard<std::mutex> guard(lock);
@@ -346,6 +359,8 @@ struct RodsScanState : public GlobalTableFunctionState {
 	}
 };
 
+string RodsListKey(const ofquack::FusionConfig &config, const string &principal);
+
 //! A view's fields and whose tokens read it: shared by the function and the
 //! attached schema.
 unique_ptr<RodsBindData> BindRodsView(ClientContext &context, const ofquack::FusionConfig &config,
@@ -366,7 +381,7 @@ unique_ptr<RodsBindData> BindRodsView(ClientContext &context, const ofquack::Fus
 	try {
 		auto transport = ofquack::CreateTransport(bind_data->config);
 		bind_data->view = DescribeRodsView(*transport, RodsContext(context, bind_data->principal),
-		                                   EndpointKey(bind_data->config, "rods", bind_data->principal),
+		                                   RodsListKey(bind_data->config, bind_data->principal),
 		                                   Origin(bind_data->config), name);
 	} catch (const ofquack::FusionError &error) {
 		ThrowFusionError(error);
@@ -582,7 +597,8 @@ constexpr uint64_t RODS_LISTING_PAGE_ROWS = 2000;
 const char *const RODS_UNREAD_COLUMN = "rods_fields_not_read_yet";
 
 string RodsListKey(const ofquack::FusionConfig &config, const string &principal) {
-	return EndpointKey(config, "rods", principal);
+	// Not a name a schema := can take, or the two listings would share a key.
+	return EndpointKey(config, "\nrods", principal);
 }
 
 std::vector<ofquack::RodsListedView> ListedFromCache(const std::vector<ofquack::TableInfo> &tables) {
@@ -605,10 +621,25 @@ std::vector<ofquack::RodsListedView> ListedFromCache(const std::vector<ofquack::
 
 //! The deployment's RODS views: from the metadata cache, else read through the
 //! report page by page and checked against Oracle's own count, then cached.
+//! Drops what this process holds for a key: its deployment and the views
+//! described under it, so the next read asks Oracle again.
+void ForgetRods(const string &key) {
+	std::lock_guard<std::mutex> guard(Memory().lock);
+	Memory().deployments.erase(key);
+	auto &described = Memory().described;
+	for (auto entry = described.begin(); entry != described.end();) {
+		entry = entry->first.rfind(key + "\n", 0) == 0 ? described.erase(entry) : std::next(entry);
+	}
+}
+
 std::vector<ofquack::RodsListedView> ListRodsViews(ClientContext &context, const ofquack::FusionConfig &config,
                                                    const string &principal, bool refresh) {
 	auto &cache = MetadataCache::Get();
 	const auto key = RodsListKey(config, principal);
+	if (refresh) {
+		// A refresh after a Fusion update: its deployment is new too.
+		ForgetRods(key);
+	}
 	std::vector<ofquack::TableInfo> cached;
 	if (!refresh && cache.TryGetTables(key, 0, cached)) {
 		return ListedFromCache(cached);
@@ -623,16 +654,23 @@ std::vector<ofquack::RodsListedView> ListRodsViews(ClientContext &context, const
 	int64_t expected = -1;
 	const auto listing = ofquack::RodsViewsSql(origin, deployment);
 	auto page = ofquack::RunMetadataQuery(*transport, request_context, listing);
+	string previous_first;
 	for (uint64_t offset = 0;;) {
+		if (page.rows.empty()) {
+			break;
+		}
+		// A report that ignores OFFSET hands the same page back for ever.
+		const auto first = Cell(page.rows[0], "P");
+		if (offset > 0 && first == previous_first) {
+			throw ofquack::PermanentError("RODS: the view listing returned the same page twice");
+		}
+		previous_first = first;
 		for (const auto &row : page.rows) {
 			paths.push_back(Cell(row, "P"));
 			expected = std::atoll(Cell(row, "N").c_str());
 		}
 		offset += page.rows.size();
-		if (!page.truncated && offset > 0 && page.rows.size() >= static_cast<size_t>(expected)) {
-			break;
-		}
-		if (page.rows.empty()) {
+		if (expected >= 0 && offset >= static_cast<uint64_t>(expected)) {
 			break;
 		}
 		page = ofquack::RunMetadataQuery(*transport, request_context,
@@ -654,6 +692,11 @@ std::vector<ofquack::RodsListedView> ListRodsViews(ClientContext &context, const
 
 struct RodsViewsBindData : public TableFunctionData {
 	std::vector<ofquack::RodsListedView> views;
+
+	//! A listing (or a refresh) for whoever runs it: bound again each time.
+	bool SupportStatementCache() const override {
+		return false;
+	}
 };
 
 struct RodsViewsState : public GlobalTableFunctionState {
@@ -718,27 +761,36 @@ TableFunction RodsScanFunction() {
 class RodsViewEntry : public TableCatalogEntry {
 public:
 	RodsViewEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info, ofquack::FusionConfig config_p,
-	              FusionScanOptions options_p, string target_p)
-	    : TableCatalogEntry(catalog, schema, info), columns(std::move(info.columns)), config(std::move(config_p)),
-	      options(std::move(options_p)), target(std::move(target_p)) {
+	              FusionScanOptions options_p, string target_p, string principal_p)
+	    : TableCatalogEntry(catalog, schema, info), config(std::move(config_p)), options(std::move(options_p)),
+	      target(std::move(target_p)), principal(std::move(principal_p)) {
+		column_versions.push_back(make_uniq<ColumnList>(std::move(info.columns)));
+		columns = column_versions.back().get();
 	}
 
 	const ColumnList &GetColumns() const override {
-		return columns;
+		return *columns.load();
 	}
 
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override {
+		// The catalog is the person's who attached it, as its main schema is.
+		if (!principal.empty() && CachePrincipal(config) != principal) {
+			throw BinderException("Another user has signed in to Oracle Fusion since this catalog was attached. "
+			                      "DETACH it and ATTACH it again");
+		}
 		auto bind = BindRodsView(context, config, options, target);
 		{
 			std::lock_guard<std::mutex> guard(lock);
 			if (unresolved) {
-				ColumnList read;
+				auto read = make_uniq<ColumnList>();
 				for (const auto &column : bind->columns) {
-					read.AddColumn(ColumnDefinition(Identifier(column.name), column.type));
+					read->AddColumn(ColumnDefinition(Identifier(column.name), column.type));
 				}
-				columns = std::move(read);
+				// The placeholder stays alive: a listing may be reading it now.
+				column_versions.push_back(std::move(read));
+				columns = column_versions.back().get();
 				unresolved = false;
-			} else if (columns.LogicalColumnCount() != bind->columns.size()) {
+			} else if (!SameColumns(*columns.load(), bind->columns)) {
 				// The binder maps column ids by the list it saw first.
 				throw BinderException("RODS view %s changed since it was first read; DETACH and ATTACH again", name);
 			}
@@ -768,22 +820,40 @@ public:
 	}
 
 private:
+	//! Names and types both: a deployment that renamed or retyped a field keeps
+	//! the count, and the binder would read the new fields by the old ones.
+	static bool SameColumns(const ColumnList &seen, const vector<FusionColumn> &read) {
+		if (seen.LogicalColumnCount() != read.size()) {
+			return false;
+		}
+		idx_t index = 0;
+		for (const auto &column : seen.Logical()) {
+			if (!StringUtil::CIEquals(column.Name().GetIdentifierName(), read[index].name) ||
+			    column.Type() != read[index].type) {
+				return false;
+			}
+			index++;
+		}
+		return true;
+	}
+
 	std::mutex lock;
-	ColumnList columns;
+	vector<unique_ptr<ColumnList>> column_versions;
+	std::atomic<ColumnList *> columns {nullptr};
 	ofquack::FusionConfig config;
 	FusionScanOptions options;
-	//! What DescribeRodsView finds it by: module.businessObject.view, or the
-	//! name as written when the views were never listed.
+	//! What DescribeRodsView finds it by: module.businessObject.view.
 	string target;
+	string principal;
 	std::atomic<bool> unresolved {true};
 };
 
 class RodsViewGenerator : public DefaultGenerator {
 public:
 	RodsViewGenerator(Catalog &catalog, SchemaCatalogEntry &schema_p, ofquack::FusionConfig config_p,
-	                  FusionScanOptions options_p, string principal)
+	                  FusionScanOptions options_p, const string &principal_p)
 	    : DefaultGenerator(catalog), schema(schema_p), config(std::move(config_p)), options(std::move(options_p)),
-	      key(RodsListKey(config, principal)) {
+	      principal(principal_p), key(RodsListKey(config, principal_p)) {
 	}
 
 	//! From the cache only: no ClientContext here to cancel a read with.
@@ -799,25 +869,39 @@ public:
 		return names;
 	}
 
-	//! Asked only about names in this schema, so any name is taken: one the
-	//! listing does not know is looked for as a view when it is read.
-	unique_ptr<CatalogEntry> CreateDefaultEntry(ClientContext &, const Identifier &entry_name) override {
+	//! Only names the listing holds: an entry, once made, stays in the catalog,
+	//! so a typo must not become one, nor a name read before the listing under
+	//! a spelling the listing gives otherwise. With no listing cached it is read
+	//! here, once -- this call has a context to cancel it with.
+	unique_ptr<CatalogEntry> CreateDefaultEntry(ClientContext &context, const Identifier &entry_name) override {
 		const auto wanted = entry_name.GetIdentifierName();
-		auto entry_label = wanted;
-		auto target = wanted;
+		string entry_label;
+		string target;
 		{
 			std::lock_guard<std::mutex> guard(lock);
 			Load();
-			const auto found = listed.find(StringUtil::Upper(wanted));
-			if (found != listed.end()) {
-				entry_label = found->second.first;
-				target = found->second.second;
+			if (listed.empty()) {
+				try {
+					// Kept from the answer, not read back: a read-only cache never holds it.
+					for (const auto &view : ListRodsViews(context, config, principal, false)) {
+						listed.emplace(StringUtil::Upper(view.name), std::make_pair(view.name, view.Qualified()));
+					}
+					loaded_revision = MetadataCache::Get().TablesRevision(key);
+				} catch (const std::exception &) {
+					// No listing to be had now: nothing is made of the name.
+				}
 			}
+			const auto found = listed.find(StringUtil::Upper(wanted));
+			if (found == listed.end()) {
+				return nullptr;
+			}
+			entry_label = found->second.first;
+			target = found->second.second;
 		}
 		CreateTableInfo info(schema, Identifier(entry_label));
 		info.columns.AddColumn(ColumnDefinition(Identifier(RODS_UNREAD_COLUMN), LogicalType::VARCHAR));
 		info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
-		return make_uniq<RodsViewEntry>(catalog, schema, info, config, options, target);
+		return make_uniq<RodsViewEntry>(catalog, schema, info, config, options, target, principal);
 	}
 
 private:
@@ -843,6 +927,7 @@ private:
 	SchemaCatalogEntry &schema;
 	ofquack::FusionConfig config;
 	FusionScanOptions options;
+	string principal;
 	string key;
 	std::mutex lock;
 	//! Upper-cased name to (name, module.businessObject.view).
@@ -852,6 +937,12 @@ private:
 };
 
 } // namespace
+
+void ForgetRodsMetadata(const ofquack::FusionConfig &config, const string &principal) {
+	const auto key = RodsListKey(config, principal);
+	ForgetRods(key);
+	MetadataCache::Get().InvalidateTables(key);
+}
 
 string RodsDeploymentOf(ClientContext &context, const ofquack::FusionConfig &config, const string &principal) {
 	auto transport = ofquack::CreateTransport(config);

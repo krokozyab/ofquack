@@ -12,6 +12,10 @@ class ExtensionLoader;
 //! oracle_fusion_rods(view): a RODS view read through BOSS (see rods.hpp).
 void RegisterFusionRodsFunction(ExtensionLoader &loader);
 
+//! Forgets the RODS metadata of a person's environment: the cached view list,
+//! the deployment found and the views described.
+void ForgetRodsMetadata(const ofquack::FusionConfig &config, const string &principal);
+
 //! The one active default BOSS deployment of the secret's environment (an id),
 //! or an exception saying why there is none.
 string RodsDeploymentOf(ClientContext &context, const ofquack::FusionConfig &config, const string &principal);

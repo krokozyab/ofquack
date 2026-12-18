@@ -182,12 +182,15 @@ bool RefusedTheOrder(const std::exception &error) {
 //! position is exact and short. dbms_xmlgen leaves out a column that is NULL in
 //! every row, so there a position can point at another column, and only the
 //! name is sure.
-std::vector<string> OrderTerms(const FusionQueryBindData &bind_data, const std::vector<string> &columns) {
-	const auto &all = bind_data.first_page.columns;
+//! `page` is the page the columns came from: a prepared statement's run, not
+//! the bind's, when the bind saw an empty result -- positions found in an empty
+//! list were all 1.
+std::vector<string> OrderTerms(const ofquack::ParsedReport &page, const std::vector<string> &columns) {
+	const auto &all = page.columns;
 	std::vector<string> terms;
 	terms.reserve(columns.size());
 	for (const auto &column : columns) {
-		terms.push_back(bind_data.first_page.empty_is_text
+		terms.push_back(page.empty_is_text
 		                    ? std::to_string(std::find(all.begin(), all.end(), column) - all.begin() + 1)
 		                    : ofquack::QuotedXmlgenColumn(column));
 	}
@@ -220,7 +223,7 @@ bool OracleRefusesToOrderBy(const FusionQueryBindData &bind_data, ClientContext 
 //! There is no cheaper way -- Oracle SQL has no function that reports the
 //! type of a CLOB column, DUMP and VSIZE included -- and it is paid once, and
 //! only by statements with a LOB among their columns.
-void CollectUnsortable(const FusionQueryBindData &bind_data, ClientContext &context,
+void CollectUnsortable(const FusionQueryBindData &bind_data, ClientContext &context, const ofquack::ParsedReport &page,
                        const std::vector<string> &subset, std::vector<string> &unsortable) {
 	if (subset.size() == 1) {
 		unsortable.push_back(subset.front());
@@ -229,8 +232,8 @@ void CollectUnsortable(const FusionQueryBindData &bind_data, ClientContext &cont
 	const auto middle = subset.begin() + static_cast<std::ptrdiff_t>(subset.size() / 2);
 	for (const auto &half :
 	     {std::vector<string>(subset.begin(), middle), std::vector<string>(middle, subset.end())}) {
-		if (OracleRefusesToOrderBy(bind_data, context, OrderTerms(bind_data, half))) {
-			CollectUnsortable(bind_data, context, half, unsortable);
+		if (OracleRefusesToOrderBy(bind_data, context, OrderTerms(page, half))) {
+			CollectUnsortable(bind_data, context, page, half, unsortable);
 		}
 	}
 }
@@ -240,11 +243,11 @@ void CollectUnsortable(const FusionQueryBindData &bind_data, ClientContext &cont
 //! `all`: the columns of the order that was refused -- this run's, which a
 //! prepared statement bound to an empty result did not know at bind.
 std::vector<string> SortableColumns(const FusionQueryBindData &bind_data, ClientContext &context,
-                                    const std::vector<string> &all) {
+                                    const ofquack::ParsedReport &page, const std::vector<string> &all) {
 	// The whole set is already known to be refused; the search starts from
 	// its halves.
 	std::vector<string> unsortable;
-	CollectUnsortable(bind_data, context, all, unsortable);
+	CollectUnsortable(bind_data, context, page, all, unsortable);
 
 	std::vector<string> sortable;
 	for (const auto &column : all) {
@@ -449,7 +452,7 @@ unique_ptr<FunctionData> FusionQueryBind(ClientContext &context, TableFunctionBi
 	// Every column the statement has, which a declared schema need not name.
 	if (bind_data->paginate && bind_data->options.stable_paging && !bind_data->first_page.columns.empty() &&
 	    !ofquack::HasOrderBy(bind_data->sql)) {
-		bind_data->paged_sql = ofquack::WrapWithOrderBy(bind_data->sql, OrderTerms(*bind_data, bind_data->first_page.columns));
+		bind_data->paged_sql = ofquack::WrapWithOrderBy(bind_data->sql, OrderTerms(bind_data->first_page, bind_data->first_page.columns));
 		bind_data->first_page_needs_reordering = true;
 	}
 
@@ -478,7 +481,7 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 	if (!reorder && bind_data.options.stable_paging && bind_data.first_page.columns.empty() &&
 	    !state->page.columns.empty() && !ofquack::HasOrderBy(bind_data.sql)) {
 		order_columns = state->page.columns;
-		state->paged_sql = ofquack::WrapWithOrderBy(bind_data.sql, OrderTerms(bind_data, order_columns));
+		state->paged_sql = ofquack::WrapWithOrderBy(bind_data.sql, OrderTerms(state->page, order_columns));
 		reorder = true;
 	}
 
@@ -514,7 +517,7 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 			                  "as equal, so pages cut from an order the scan chose could repeat or lose rows.\nGive "
 			                  "it an ORDER BY over a unique key, or fetch it in one request with fetch_size := 0.");
 		}
-		RequireBinarySort(bind_data.config.endpoint + "\n" + bind_data.principal, [&](const string &sql) {
+		RequireBinarySort(EndpointKey(bind_data.config, string(), bind_data.principal), [&](const string &sql) {
 			return ParseResponseOrThrow(ExecuteOrThrow(bind_data, sql, context), sql);
 		});
 		state->order_columns = order_columns;
@@ -545,8 +548,8 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 				                  "own, or fetch it in one request with fetch_size := 0.\nSQL: %s",
 				                  bind_data.sql);
 			}
-			state->order_columns = SortableColumns(bind_data, context, order_columns);
-			state->paged_sql = ofquack::WrapWithOrderBy(bind_data.sql, OrderTerms(bind_data, state->order_columns));
+			state->order_columns = SortableColumns(bind_data, context, state->page, order_columns);
+			state->paged_sql = ofquack::WrapWithOrderBy(bind_data.sql, OrderTerms(state->page, state->order_columns));
 			state->page = FetchPageOf(bind_data, state->paged_sql, context, 0);
 		}
 	}

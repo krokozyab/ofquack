@@ -97,10 +97,12 @@ std::string TextOfElement(const std::string &xml, const std::string &local_name)
 				continue;
 			}
 			static const std::string CDATA = "<![CDATA[";
-			if (xml.compare(content_start + 1, CDATA.size(), CDATA) == 0) {
-				const auto cdata_end = xml.find("]]>", content_start + 1 + CDATA.size());
+			// After any whitespace: <faultstring>\n  <![CDATA[...]]>.
+			const auto first = xml.find_first_not_of(" \t\r\n", content_start + 1);
+			if (first != std::string::npos && xml.compare(first, CDATA.size(), CDATA) == 0) {
+				const auto cdata_end = xml.find("]]>", first + CDATA.size());
 				if (cdata_end != std::string::npos) {
-					return Trim(xml.substr(content_start + 1 + CDATA.size(), cdata_end - content_start - 1 - CDATA.size()));
+					return Trim(xml.substr(first + CDATA.size(), cdata_end - first - CDATA.size()));
 				}
 			}
 			// To the element's own end tag, markup inside it dropped:
@@ -167,7 +169,8 @@ std::string ExtractOracleErrors(const std::string &text) {
 				break;
 			}
 		}
-		if (!five_digits) {
+		// And a colon: "ORA-12345 rows" in a value is no Oracle error.
+		if (!five_digits || digits_start + 5 >= text.size() || text[digits_start + 5] != ':') {
 			search_from = found + 4;
 			continue;
 		}
@@ -202,9 +205,22 @@ std::string ExtractOracleErrors(const std::string &text) {
 bool IsSoapFault(const std::string &response) {
 	for (size_t at = 0; (at = response.find("Fault", at)) != std::string::npos; at += 5) {
 		const auto after = at + 5 < response.size() ? response[at + 5] : '\0';
-		if (at > 0 && (response[at - 1] == '<' || response[at - 1] == ':') &&
-		    (after == '>' || std::isspace(static_cast<unsigned char>(after)))) {
+		if (at == 0 || !(after == '>' || std::isspace(static_cast<unsigned char>(after)))) {
+			continue;
+		}
+		// A tag: <Fault or <prefix:Fault, not "Error:Fault " in a message.
+		if (response[at - 1] == '<') {
 			return true;
+		}
+		if (response[at - 1] == ':') {
+			auto start = at - 1;
+			while (start > 0 && (std::isalnum(static_cast<unsigned char>(response[start - 1])) ||
+			                     response[start - 1] == '_' || response[start - 1] == '-')) {
+				start--;
+			}
+			if (start > 0 && start < at - 1 && response[start - 1] == '<') {
+				return true;
+			}
 		}
 	}
 	return false;
@@ -220,7 +236,8 @@ std::string DescribeFailure(const std::string &response) {
 
 	// SOAP 1.2 nests the message in Fault/Reason/Text; SOAP 1.1 uses faultstring.
 	// Only in an envelope: an HTML page's SVG has <text> elements of its own.
-	if (FindIgnoringCase(response, "Envelope") != std::string::npos) {
+	if (FindIgnoringCase(response, ":Envelope") != std::string::npos ||
+	    FindIgnoringCase(response, "<Envelope") != std::string::npos) {
 		for (const auto *element : {"faultstring", "Text", "faultcode", "exceptionName"}) {
 			const auto text = TextOfElement(response, element);
 			if (!text.empty()) {

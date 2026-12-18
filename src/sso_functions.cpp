@@ -12,6 +12,7 @@
 #include "ofquack/token_cache.hpp"
 
 #include <chrono>
+#include <functional>
 #include <cstdint>
 #include <mutex>
 
@@ -21,9 +22,18 @@ namespace {
 
 struct SsoBindData : public TableFunctionData {
 	vector<vector<Value>> rows;
+	//! A sign-in or sign-out, done at execution: EXPLAIN and PREPARE only bind.
+	std::function<vector<vector<Value>>(ClientContext &)> run;
+
+	//! A status is read when binding: prepared, it must be read again on every
+	//! execution.
+	bool SupportStatementCache() const override {
+		return false;
+	}
 };
 
 struct SsoState : public GlobalTableFunctionState {
+	vector<vector<Value>> rows;
 	idx_t offset = 0;
 
 	idx_t MaxThreads() const override {
@@ -31,22 +41,24 @@ struct SsoState : public GlobalTableFunctionState {
 	}
 };
 
-unique_ptr<GlobalTableFunctionState> InitSso(ClientContext &, TableFunctionInitInput &) {
-	return make_uniq<SsoState>();
+unique_ptr<GlobalTableFunctionState> InitSso(ClientContext &context, TableFunctionInitInput &input) {
+	const auto &bind_data = input.bind_data->Cast<SsoBindData>();
+	auto state = make_uniq<SsoState>();
+	state->rows = bind_data.run ? bind_data.run(context) : bind_data.rows;
+	return std::move(state);
 }
 
 void ScanSso(ClientContext &, TableFunctionInput &data, DataChunk &output) {
-	auto &bind_data = data.bind_data->Cast<SsoBindData>();
 	auto &state = data.global_state->Cast<SsoState>();
 
-	if (state.offset >= bind_data.rows.size()) {
+	if (state.offset >= state.rows.size()) {
 		output.SetChildCardinality(0);
 		return;
 	}
-	const idx_t to_emit = MinValue<idx_t>(STANDARD_VECTOR_SIZE, bind_data.rows.size() - state.offset);
+	const idx_t to_emit = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
 	output.SetChildCardinality(to_emit);
 	for (idx_t row = 0; row < to_emit; row++) {
-		const auto &values = bind_data.rows[state.offset + row];
+		const auto &values = state.rows[state.offset + row];
 		for (idx_t column = 0; column < values.size(); column++) {
 			output.data[column].SetValue(row, values[column]);
 		}
@@ -76,6 +88,9 @@ Value TimestampFromEpoch(int64_t epoch_seconds) {
 	return Value::TIMESTAMP(Timestamp::FromEpochSeconds(epoch_seconds));
 }
 
+vector<vector<Value>> SignIn(ClientContext &context, const string &host, ofquack::BrowserAuthSettings settings,
+                             bool force);
+
 unique_ptr<FunctionData> SsoLoginBind(ClientContext &context, TableFunctionBindInput &input,
                                       vector<LogicalType> &return_types, vector<Identifier> &names) {
 	FusionScanOptions options;
@@ -86,7 +101,20 @@ unique_ptr<FunctionData> SsoLoginBind(ClientContext &context, TableFunctionBindI
 	if (settings.login_url.empty()) {
 		settings.login_url = ofquack::DefaultLoginUrl(config.endpoint);
 	}
+	const bool force = [&]() {
+		const auto entry = input.named_parameters.find("force");
+		return entry != input.named_parameters.end() && !entry->second.IsNull() && entry->second.GetValue<bool>();
+	}();
+	names = {"host", "subject", "expires_at", "signed_in"};
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::TIMESTAMP, LogicalType::BOOLEAN};
+	auto bind_data = make_uniq<SsoBindData>();
+	bind_data->run = [host, settings, force](ClientContext &context) mutable {
+		return SignIn(context, host, settings, force);
+	};
+	return std::move(bind_data);
+}
 
+vector<vector<Value>> SignIn(ClientContext &context, const string &host, ofquack::BrowserAuthSettings settings, bool force) {
 	// Waiting behind another sign-in, which can take minutes, stays interruptible.
 	while (!SignInLock().try_lock_for(std::chrono::milliseconds(250))) {
 		if (context.IsInterrupted()) {
@@ -100,25 +128,19 @@ unique_ptr<FunctionData> SsoLoginBind(ClientContext &context, TableFunctionBindI
 
 	// Another query may have signed in while this one waited for the lock.
 	const auto existing = ofquack::TokenCache::Get().Lookup(host);
-	const bool force = [&]() {
-		const auto entry = input.named_parameters.find("force");
-		return entry != input.named_parameters.end() && !entry->second.IsNull() && entry->second.GetValue<bool>();
-	}();
 	const bool boss_missing = !settings.boss_scope.empty() &&
 	                          !ofquack::TokenCache::Get().Lookup(ofquack::RodsTokenKey(host)).Valid();
 	if (!force && !boss_missing && existing.Valid() && !ofquack::TokenCache::Get().ShouldRefresh(host)) {
-		auto bind_data = make_uniq<SsoBindData>();
-		bind_data->rows.push_back({Value(host),
-		                           existing.subject.empty() ? Value(LogicalType::VARCHAR) : Value(existing.subject),
-		                           TimestampFromEpoch(existing.expires_at_epoch), Value::BOOLEAN(false)});
-		names = {"host", "subject", "expires_at", "signed_in"};
-		return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::TIMESTAMP, LogicalType::BOOLEAN};
-		return std::move(bind_data);
+		return vector<vector<Value>> {{Value(host),
+		                               existing.subject.empty() ? Value(LogicalType::VARCHAR) : Value(existing.subject),
+		                               TimestampFromEpoch(existing.expires_at_epoch), Value::BOOLEAN(false)}};
 	}
 
 	ofquack::BrowserAuthResult result;
 	try {
 		result = ofquack::AuthenticateThroughBrowser(settings);
+	} catch (const ofquack::CancelledError &) {
+		throw InterruptException();
 	} catch (const ofquack::FusionError &error) {
 		// Whatever stopped it -- a closed window, the timeout, no browser --
 		// there is no sign-in, and trying again is the remedy.
@@ -142,14 +164,9 @@ unique_ptr<FunctionData> SsoLoginBind(ClientContext &context, TableFunctionBindI
 	}
 	const auto stored = ofquack::TokenCache::Get().Lookup(host);
 
-	auto bind_data = make_uniq<SsoBindData>();
-	bind_data->rows.push_back({Value(host),
-	                           stored.subject.empty() ? Value(LogicalType::VARCHAR) : Value(stored.subject),
-	                           TimestampFromEpoch(stored.expires_at_epoch), Value::BOOLEAN(true)});
-
-	names = {"host", "subject", "expires_at", "signed_in"};
-	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::TIMESTAMP, LogicalType::BOOLEAN};
-	return std::move(bind_data);
+	return vector<vector<Value>> {{Value(host),
+	                               stored.subject.empty() ? Value(LogicalType::VARCHAR) : Value(stored.subject),
+	                               TimestampFromEpoch(stored.expires_at_epoch), Value::BOOLEAN(true)}};
 }
 
 unique_ptr<FunctionData> SsoStatusBind(ClientContext &context, TableFunctionBindInput &input,
@@ -191,12 +208,13 @@ unique_ptr<FunctionData> SsoLogoutBind(ClientContext &context, TableFunctionBind
 	const auto config = ResolveFusionConfig(context, input.named_parameters, options);
 	const auto host = ofquack::HostOf(config.endpoint);
 
-	const auto had_token = ofquack::TokenCache::Get().Lookup(host).Valid();
-	ofquack::TokenCache::Get().Forget(host);
-	ofquack::TokenCache::Get().Forget(ofquack::RodsTokenKey(host));
-
 	auto bind_data = make_uniq<SsoBindData>();
-	bind_data->rows.push_back({Value(host), Value::BOOLEAN(had_token)});
+	bind_data->run = [host](ClientContext &) {
+		const auto had_token = ofquack::TokenCache::Get().Lookup(host).Valid();
+		ofquack::TokenCache::Get().Forget(host);
+		ofquack::TokenCache::Get().Forget(ofquack::RodsTokenKey(host));
+		return vector<vector<Value>> {{Value(host), Value::BOOLEAN(had_token)}};
+	};
 	names = {"host", "token_discarded"};
 	return_types = {LogicalType::VARCHAR, LogicalType::BOOLEAN};
 	return std::move(bind_data);

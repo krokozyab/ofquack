@@ -2,7 +2,11 @@
 
 #include <cctype>
 #include <cstdint>
+#include <cmath>
 #include <cstdlib>
+#include <locale>
+#include <sstream>
+#include <string>
 
 namespace ofquack {
 namespace json {
@@ -56,30 +60,55 @@ std::string Unescape(const std::string &escaped) {
 			text.push_back('\f');
 			break;
 		case 'u': {
-			// As UTF-8: an error message from BOSS or an identity provider can
-			// carry any letter. A surrogate pair stays as it is written.
-			if (i + 4 < escaped.size()) {
-				const auto code = std::strtol(escaped.substr(i + 1, 4).c_str(), nullptr, 16);
-				if (code > 0 && code < 0x80) {
-					text.push_back(static_cast<char>(code));
-					i += 4;
-					break;
+			// As UTF-8, from exactly four hex digits; a surrogate pair as the one
+			// character it is, a lone half as U+FFFD.
+			const auto hex4 = [&](size_t from, uint32_t &code) {
+				if (from + 4 > escaped.size()) {
+					return false;
 				}
-				if (code >= 0x80 && code < 0x800) {
-					text.push_back(static_cast<char>(0xC0 | (code >> 6)));
-					text.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-					i += 4;
-					break;
+				code = 0;
+				for (size_t k = from; k < from + 4; k++) {
+					const auto c = static_cast<unsigned char>(escaped[k]);
+					if (!std::isxdigit(c)) {
+						return false;
+					}
+					code = code * 16 + static_cast<uint32_t>(std::isdigit(c) ? c - '0' : (c | 0x20) - 'a' + 10);
 				}
-				if (code >= 0x800 && (code < 0xD800 || code > 0xDFFF)) {
-					text.push_back(static_cast<char>(0xE0 | (code >> 12)));
-					text.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
-					text.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-					i += 4;
-					break;
-				}
+				return true;
+			};
+			uint32_t code = 0;
+			if (!hex4(i + 1, code)) {
+				text.push_back('u');
+				break;
 			}
-			text.push_back('u');
+			i += 4;
+			if (code >= 0xD800 && code <= 0xDBFF) {
+				uint32_t low = 0;
+				if (i + 2 < escaped.size() && escaped[i + 1] == '\\' && escaped[i + 2] == 'u' && hex4(i + 3, low) &&
+				    low >= 0xDC00 && low <= 0xDFFF) {
+					code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+					i += 6;
+				} else {
+					code = 0xFFFD;
+				}
+			} else if (code >= 0xDC00 && code <= 0xDFFF) {
+				code = 0xFFFD;
+			}
+			if (code < 0x80) {
+				text.push_back(static_cast<char>(code));
+			} else if (code < 0x800) {
+				text.push_back(static_cast<char>(0xC0 | (code >> 6)));
+				text.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+			} else if (code < 0x10000) {
+				text.push_back(static_cast<char>(0xE0 | (code >> 12)));
+				text.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+				text.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+			} else {
+				text.push_back(static_cast<char>(0xF0 | (code >> 18)));
+				text.push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3F)));
+				text.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+				text.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+			}
 			break;
 		}
 		default:
@@ -116,7 +145,21 @@ int64_t IntegerField(const std::string &document, const std::string &name) {
 	if (document[cursor] != '-' && !std::isdigit(static_cast<unsigned char>(document[cursor]))) {
 		return 0;
 	}
-	return std::strtoll(document.c_str() + cursor, nullptr, 10);
+	const auto end = document.find_first_not_of("0123456789+-.eE", cursor);
+	return static_cast<int64_t>(ParseNumber(document.substr(cursor, end == std::string::npos ? end : end - cursor)));
+}
+
+double ParseNumber(const std::string &text) {
+	// The classic locale: under de_DE strtod reads 1.7e9 as 1.
+	std::istringstream in(text);
+	in.imbue(std::locale::classic());
+	double value = 0;
+	in >> value;
+	// Whole seconds since 1970 or a count, nothing a cast could overflow on.
+	if (in.fail() || !std::isfinite(value) || value < -9.2e18 || value > 9.2e18) {
+		return 0;
+	}
+	return value;
 }
 
 std::vector<std::string> ParseArray(const std::string &document) {

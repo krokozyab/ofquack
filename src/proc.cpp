@@ -149,7 +149,11 @@ ChildProcess::ChildProcess(const std::string &executable, const std::vector<std:
 		JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits {};
 		limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 		SetInformationJobObject(impl->job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
-		AssignProcessToJobObject(impl->job, impl->process.hProcess);
+		// Not in the job, the job ends nothing: Terminate falls back to the process.
+		if (!AssignProcessToJobObject(impl->job, impl->process.hProcess)) {
+			CloseHandle(impl->job);
+			impl->job = nullptr;
+		}
 	}
 	ResumeThread(impl->process.hThread);
 }

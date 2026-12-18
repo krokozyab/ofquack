@@ -125,18 +125,18 @@ std::string NamedString(const named_argument_map_t &named_parameters, const char
 
 } // namespace
 
-std::set<std::string> &KnownOptions() {
-	static std::set<std::string> known;
-	return known;
-}
-
+//! The options every function of this extension takes (AddFusionNamedParameters),
+//! and so ATTACH too: a constant, not what registration happened to add --
+//! that held other functions' own parameters, and grew while it was read.
 bool IsFusionOption(const std::string &name) {
-	return KnownOptions().count(StringUtil::Lower(name)) != 0;
+	static const std::set<std::string> COMMON = {"secret",        "endpoint",       "report_path", "json_report",
+	                                             "username",      "password",       "fetch_size",  "number_mode",
+	                                             "on_cast_error", "schema",         "secured_views", "all_varchar",
+	                                             "stable_paging"};
+	return COMMON.count(StringUtil::Lower(name)) != 0;
 }
 
 void AddNamedParameter(TableFunction &function, const std::string &name, LogicalType type) {
-	// Filled while the extension registers its functions, before any query.
-	KnownOptions().insert(StringUtil::Lower(name));
 	const auto declare = [&](TypedKwargs &options) {
 		options.Add(Identifier(name), std::move(type));
 	};

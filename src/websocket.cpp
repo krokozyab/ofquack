@@ -21,6 +21,10 @@ using socket_t = SOCKET;
 static constexpr socket_t INVALID_SOCKET_HANDLE = INVALID_SOCKET;
 #define CLOSE_SOCKET closesocket
 static constexpr int SEND_FLAGS = 0;
+//! Winsock reports through WSAGetLastError, not errno.
+static bool Interrupted() {
+	return WSAGetLastError() == WSAEINTR;
+}
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -37,6 +41,9 @@ static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
 #else
 static constexpr int SEND_FLAGS = 0; // macOS: SO_NOSIGPIPE on the socket instead
 #endif
+static bool Interrupted() {
+	return errno == EINTR;
+}
 #endif
 
 namespace ofquack {
@@ -137,7 +144,7 @@ struct WebSocket::Impl {
 		while (sent < length) {
 			const auto written = send(handle, reinterpret_cast<const char *>(data + sent),
 			                          static_cast<int>(length - sent), SEND_FLAGS);
-			if (written < 0 && errno == EINTR) {
+			if (written < 0 && Interrupted()) {
 				continue;
 			}
 			if (written <= 0) {
@@ -167,7 +174,7 @@ struct WebSocket::Impl {
 		watched.events = POLLIN;
 		const int ready = poll(&watched, 1, static_cast<int>(std::min<int64_t>(timeout_ms, 0x7FFFFFFF)));
 #endif
-		if (ready == 0 || (ready < 0 && errno == EINTR)) {
+		if (ready == 0 || (ready < 0 && Interrupted())) {
 			return false;
 		}
 		if (ready < 0) {
@@ -177,7 +184,7 @@ struct WebSocket::Impl {
 
 		char chunk[8192];
 		const auto received = recv(handle, chunk, sizeof(chunk), 0);
-		if (received < 0 && errno == EINTR) {
+		if (received < 0 && Interrupted()) {
 			return false;
 		}
 		if (received <= 0) {

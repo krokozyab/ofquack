@@ -47,36 +47,41 @@ size_t AlternativeQuoteEnd(const std::string &sql, size_t at) {
 	return end == std::string::npos ? sql.size() : end + close.size() + 1;
 }
 
-//! Whether the code before `at` ends with the keyword a hint may follow. A
-//! /*+ ... */ anywhere else -- a banner before the statement -- is a comment.
-bool AfterHintKeyword(const std::string &sql, size_t at) {
-	auto end = at;
-	while (end > 0 && std::isspace(static_cast<unsigned char>(sql[end - 1]))) {
-		end--;
-	}
-	auto start = end;
-	while (start > 0 && IsIdentifierChar(sql[start - 1])) {
-		start--;
-	}
-	std::string word;
-	for (auto i = start; i < end; i++) {
-		word.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(sql[i]))));
-	}
-	return word == "SELECT" || word == "INSERT" || word == "UPDATE" || word == "DELETE" || word == "MERGE";
-}
-
 //! Walks the statement, calling `visit(state, index)` for every character with
 //! the state it belongs to. Both NormalizeSql and FindKeyword need the same
 //! lexing; writing it twice is how the two drift apart.
 template <typename Visitor>
 void Lex(const std::string &sql, Visitor &&visit) {
 	State state = State::CODE;
+	// The last word of code before here, comments skipped: a hint follows
+	// SELECT and its kin, and "-- note\n/*+ x */" after a SELECT is still one.
+	std::string word;
+	std::string last_word;
+	const auto end_word = [&]() {
+		if (!word.empty()) {
+			last_word = word;
+			word.clear();
+		}
+	};
+	const auto after_hint_keyword = [&]() {
+		end_word();
+		return last_word == "SELECT" || last_word == "INSERT" || last_word == "UPDATE" || last_word == "DELETE" ||
+		       last_word == "MERGE";
+	};
 	size_t i = 0;
 	while (i < sql.size()) {
 		const char c = sql[i];
 		const char next = i + 1 < sql.size() ? sql[i + 1] : '\0';
 		switch (state) {
 		case State::CODE:
+			if (IsIdentifierChar(c)) {
+				word.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+			} else if (!((c == '-' && next == '-') || (c == '/' && next == '*'))) {
+				end_word();
+				if (!std::isspace(static_cast<unsigned char>(c))) {
+					last_word.clear();
+				}
+			}
 			if (const auto quoted_end = AlternativeQuoteEnd(sql, i)) {
 				for (; i < quoted_end; i++) {
 					visit(State::STRING, i);
@@ -89,7 +94,7 @@ void Lex(const std::string &sql, Visitor &&visit) {
 				state = State::QUOTED_IDENT;
 			} else if (c == '-' && next == '-') {
 				// --+ after SELECT is Oracle's one-line hint, kept like /*+ */.
-				const bool hint = i + 2 < sql.size() && sql[i + 2] == '+' && AfterHintKeyword(sql, i);
+				const bool hint = i + 2 < sql.size() && sql[i + 2] == '+' && after_hint_keyword();
 				state = hint ? State::LINE_HINT : State::LINE_COMMENT;
 				visit(state, i);
 				visit(state, i + 1);
@@ -98,8 +103,8 @@ void Lex(const std::string &sql, Visitor &&visit) {
 			} else if (c == '/' && next == '*') {
 				// A hint is a comment to the lexer but part of the statement to
 				// Oracle, so it is tracked separately and survives normalisation.
-				state = (i + 2 < sql.size() && sql[i + 2] == '+' && AfterHintKeyword(sql, i)) ? State::HINT
-				                                                                               : State::BLOCK_COMMENT;
+				state = (i + 2 < sql.size() && sql[i + 2] == '+' && after_hint_keyword()) ? State::HINT
+				                                                                           : State::BLOCK_COMMENT;
 				visit(state, i);
 				visit(state, i + 1);
 				i += 2;

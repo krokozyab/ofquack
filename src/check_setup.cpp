@@ -24,10 +24,16 @@ struct CheckRow {
 };
 
 struct CheckBindData : public TableFunctionData {
-	vector<CheckRow> rows;
+	named_argument_map_t parameters;
+
+	//! Run again on every execution: a prepared check is still a check.
+	bool SupportStatementCache() const override {
+		return false;
+	}
 };
 
 struct CheckState : public GlobalTableFunctionState {
+	vector<CheckRow> rows;
 	idx_t offset = 0;
 };
 
@@ -40,8 +46,11 @@ ofquack::RequestContext CheckContext(ClientContext &context, const string &princ
 	return request_context;
 }
 
-bool IsJsonReportPath(const string &path) {
-	return StringUtil::Contains(StringUtil::Upper(path), "RP_ARB2_V3");
+//! Whether REPORT_PATH is the JSON model's report itself: RP_ARB2_V3.xdo by
+//! name, or the report JSON_REPORT names.
+bool IsJsonReportPath(const ofquack::FusionConfig &config) {
+	return ofquack::SameReport(ofquack::JsonReportNextTo(config.report_path), config.report_path) ||
+	       ofquack::SameReport(config.json_report, config.report_path);
 }
 
 //! Each step runs only when the ones it needs passed; a step that cannot run
@@ -49,9 +58,17 @@ bool IsJsonReportPath(const string &path) {
 vector<CheckRow> CheckSetup(ClientContext &context, const named_argument_map_t &named_parameters) {
 	vector<CheckRow> rows;
 	const auto run = [&](const string &step, const std::function<string()> &check) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
 		try {
 			rows.push_back({step, "ok", check()});
 			return true;
+		} catch (const ofquack::CancelledError &) {
+			// Ctrl-C is no outcome of the step, and the steps after it are not wanted.
+			throw InterruptException();
+		} catch (const InterruptException &) {
+			throw;
 		} catch (const std::exception &error) {
 			ErrorData data(error);
 			rows.push_back({step, "failed", data.RawMessage()});
@@ -86,14 +103,15 @@ vector<CheckRow> CheckSetup(ClientContext &context, const named_argument_map_t &
 		auto transport = ofquack::CreateTransport(with);
 		return ofquack::RunMetadataQuery(*transport, CheckContext(context, principal), sql);
 	};
+	// The report on its own, whatever JSON_REPORT says: the steps after it must
+	// not fail for a JSON report the next step finds broken.
+	auto plain = config;
+	plain.json_report = IsJsonReportPath(config) ? config.report_path : "false";
 	bool reachable = false;
 	if (!signed_in) {
 		skip("report", "credentials");
 	} else {
 		reachable = run("report", [&]() {
-			// The report on its own: the JSON model's own check follows.
-			auto plain = config;
-			plain.json_report = IsJsonReportPath(config.report_path) ? config.report_path : "false";
 			const auto answer = query(plain, "SELECT 'ok' A FROM DUAL");
 			if (answer.rows.empty()) {
 				throw ofquack::PermanentError("the report answered, but with no rows: is it the ofjdbc report?");
@@ -114,7 +132,14 @@ vector<CheckRow> CheckSetup(ClientContext &context, const named_argument_map_t &
 				auto json = config;
 				json.json_report = json_path;
 				try {
-					query(json, "SELECT 'ok' A FROM DUAL");
+					const auto answer = query(json, "SELECT 'ok' A FROM DUAL");
+					// Answered as the old report answers: JSON_REPORT names a report
+					// of the other model.
+					if (answer.rows.empty() || !answer.empty_is_text) {
+						throw ofquack::PermanentError("it answered, but not as the JSON model does");
+					}
+				} catch (const ofquack::CancelledError &) {
+					throw;
 				} catch (const std::exception &error) {
 					throw ofquack::PermanentError(json_path + " is not usable (" + ErrorData(error).RawMessage() +
 					                              "). Without it the old report serves every query: deploy "
@@ -125,7 +150,7 @@ vector<CheckRow> CheckSetup(ClientContext &context, const named_argument_map_t &
 			});
 		}
 		run("text order", [&]() {
-			const auto answer = query(config, "SELECT parameter, value FROM nls_session_parameters WHERE parameter IN "
+			const auto answer = query(plain, "SELECT parameter, value FROM nls_session_parameters WHERE parameter IN "
 			                                  "('NLS_SORT', 'NLS_COMP')");
 			string said;
 			bool binary = answer.rows.size() == 2;
@@ -157,9 +182,10 @@ vector<CheckRow> CheckSetup(ClientContext &context, const named_argument_map_t &
 				                              "true). If sign-in reports a 401 for the BOSS token, BOSS_POD is wrong: "
 				                              "it is the Primary audience of Oracle BOSS Cloud in the identity domain");
 			}
-			const auto deployment = RodsDeploymentOf(context, config, principal);
+			const auto deployment = RodsDeploymentOf(context, plain, principal);
+			// Not tried against BOSS itself: that needs a view, and a read of one.
 			return "token held until " + Timestamp::ToString(Timestamp::FromEpochSeconds(token.expires_at_epoch)) +
-			       " (UTC), deployment " + deployment;
+			       " (UTC), deployment " + deployment + "; BOSS itself not asked";
 		});
 	}
 	return rows;
@@ -167,20 +193,23 @@ vector<CheckRow> CheckSetup(ClientContext &context, const named_argument_map_t &
 
 unique_ptr<FunctionData> CheckBind(ClientContext &context, TableFunctionBindInput &input,
                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
+	// Nothing is asked here: EXPLAIN and DESCRIBE bind without running.
 	auto bind_data = make_uniq<CheckBindData>();
-	bind_data->rows = CheckSetup(context, input.named_parameters);
+	bind_data->parameters = input.named_parameters;
 	names = {"step", "status", "detail"};
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
 	return std::move(bind_data);
 }
 
-unique_ptr<GlobalTableFunctionState> CheckInit(ClientContext &, TableFunctionInitInput &) {
-	return make_uniq<CheckState>();
+unique_ptr<GlobalTableFunctionState> CheckInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto state = make_uniq<CheckState>();
+	state->rows = CheckSetup(context, input.bind_data->Cast<CheckBindData>().parameters);
+	return std::move(state);
 }
 
 void CheckScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
-	const auto &rows = data.bind_data->Cast<CheckBindData>().rows;
 	auto &state = data.global_state->Cast<CheckState>();
+	const auto &rows = state.rows;
 	const auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, rows.size() - state.offset);
 	for (idx_t i = 0; i < count; i++) {
 		const auto &row = rows[state.offset + i];

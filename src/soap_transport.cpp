@@ -81,13 +81,20 @@ void SleepRespectingCancellation(uint64_t delay_ms, const RequestContext &contex
 		auto offered = response.www_authenticate;
 		std::transform(offered.begin(), offered.end(), offered.begin(),
 		               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-		if (offered.find("bearer") != std::string::npos ||
-		    (response.status_code == 401 && auth != AuthMode::BASIC)) {
+		// What was sent decides, not what the server offers: a password refused
+		// is the password, even where Bearer is offered too.
+		if (auth == AuthMode::BASIC) {
+			throw CredentialsRejectedError("Oracle Fusion rejected the credentials (HTTP " +
+			                               std::to_string(response.status_code) + ")" + suffix +
+			                               ". Check the username and password on the secret");
+		}
+		// A 403 is a token that works but may not do this -- unless the server
+		// says the token itself is bad. Only a bad token is worth a new one.
+		if (response.status_code == 401 || offered.find("invalid_token") != std::string::npos) {
 			throw TokenExpiredError("Oracle Fusion rejected the bearer token" + suffix);
 		}
-		throw CredentialsRejectedError("Oracle Fusion rejected the credentials (HTTP " +
-		                               std::to_string(response.status_code) + ")" + suffix +
-		                               ". Check the username and password on the secret");
+		throw PermanentError("Oracle Fusion refused the request (HTTP 403): the signed-in user may not do this" +
+		                     suffix);
 	}
 	if (response.status_code == 500 &&
 	    response.body.find("Access denied. Check \"Access SOAP\" privilege") != std::string::npos) {
@@ -205,20 +212,23 @@ public:
 	}
 
 	void ResetSession() override {
+		// client_lock alone: it is what keeps a transfer off the handle being
+		// replaced. Taking the host slot here too, in the other order from
+		// Attempt (slot, then client_lock), deadlocked the two.
 		std::lock_guard<std::mutex> guard(client_lock);
-		HostThrottle::Slot slot(*throttle);
 		client = std::make_unique<HttpClient>();
 	}
 
 	std::string Execute(const std::string &sql, const RequestContext &context) override {
 		if (config.auth == AuthMode::BEARER) {
+			const auto sent = TokenCache::Get().Lookup(host).access_token;
 			try {
 				return ExecuteOnce(sql, context);
 			} catch (const TokenExpiredError &) {
 				// A revoked token would otherwise stay cached, and a sign-in without
 				// force := true would hand the same dead one back.
 				if (config.token.empty()) {
-					TokenCache::Get().Forget(host);
+					TokenCache::Get().ForgetIf(host, sent);
 				}
 				throw;
 			}
@@ -269,7 +279,7 @@ public:
 				    std::lock_guard<std::mutex> guard(rods_client_lock);
 				    response = rods_client->Post(request);
 			    }
-			    return RodsAnswer(response);
+			    return RodsAnswer(response, token.access_token);
 		    },
 		    [&](uint64_t delay_ms) { SleepRespectingCancellation(delay_ms, context); },
 		    [this]() {
@@ -281,7 +291,7 @@ public:
 
 	//! The body of a 200, or the error the status means; 429, 502 and 503 are
 	//! retried like any transient failure.
-	std::string RodsAnswer(const HttpResponse &response) {
+	std::string RodsAnswer(const HttpResponse &response, const std::string &sent_token) {
 		const auto status = response.status_code;
 		if (status == 200) {
 			return response.body;
@@ -293,7 +303,7 @@ public:
 			throw RetryableError("BOSS is not available (HTTP " + std::to_string(status) + ")");
 		}
 		if (status == 401) {
-			TokenCache::Get().Forget(RodsTokenKey(host));
+			TokenCache::Get().ForgetIf(RodsTokenKey(host), sent_token);
 			throw TokenExpiredError("BOSS rejected the token (HTTP 401): sign in again with SELECT * FROM "
 			                        "fusion_scanner_sso_login(force := true)");
 		}
@@ -337,7 +347,16 @@ private:
 		    policy,
 		    [&]() {
 			    ThrowIfCancelled(context);
-			    return Attempt(body, context);
+			    auto answer = Attempt(body, context);
+			    // A fault says the same with whatever status it arrives, and a
+			    // transient ORA- in it is retried like one in a 500.
+			    if (IsSoapFault(answer)) {
+				    HttpResponse fault;
+				    fault.status_code = 500;
+				    fault.body = std::move(answer);
+				    ThrowForStatus(fault, config.endpoint, config.auth);
+			    }
+			    return answer;
 		    },
 		    [&](uint64_t delay_ms) { SleepRespectingCancellation(delay_ms, context); },
 		    [this]() {
@@ -345,13 +364,6 @@ private:
 			    std::lock_guard<std::mutex> guard(random_lock);
 			    return distribution(random_engine);
 		    });
-		// A fault says the same with whatever status it arrives.
-		if (IsSoapFault(response)) {
-			HttpResponse fault;
-			fault.status_code = 500;
-			fault.body = std::move(response);
-			ThrowForStatus(fault, config.endpoint, config.auth);
-		}
 		return response;
 	}
 

@@ -85,6 +85,13 @@ struct Scope {
 	bool has_select = false; //!< without one a FROM is a function's: TRIM(x FROM y)
 	bool in_from = false;    //!< a comma starts another table
 	bool expects_table = false;
+	//! Parentheses where a table belongs -- ONLY(t), (t) -- whose table, if it is
+	//! all they hold, takes its alias after the closing one.
+	bool alias_after_close = false;
+	//! ONLY(t), CONTAINERS(t): an alias is never allowed inside.
+	bool only = false;
+	std::string pending_alias;
+	size_t pending_end = 0;
 };
 
 //! The last token of what stands between a table and its alias: AS OF SCN 100,
@@ -108,6 +115,10 @@ size_t LastOfModifier(const std::vector<SqlToken> &tokens, size_t from,
 		           i + 1 < tokens.size() && Upper(tokens[i + 1].text) == "UPDATE") {
 			// FOR UPDATE ends the query; PARTITION FOR (x) does not.
 			break;
+		} else if (depth == 0 && i > from && Upper(text) == "PARTITION" && i + 1 < tokens.size() &&
+		           Upper(tokens[i + 1].text) == "BY") {
+			// The PARTITION BY of a partitioned outer join comes after the alias.
+			break;
 		} else if (depth == 0 && tokens[i].kind == SqlToken::Kind::WORD && Upper(text) != "FOR" &&
 		           stops(i)) {
 			break;
@@ -128,6 +139,10 @@ bool EndsInAlias(const std::vector<SqlToken> &tokens, size_t last) {
 		// INTERVAL '1' DAY ends in a word that is no name.
 		return before.text == ")" || (before.text.back() == '\'' &&
 		                              !IsOneOf(Upper(name.text), {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"}));
+	}
+	// AS OF PERIOD FOR valid_time SYSDATE: SYSDATE is the moment, not an alias.
+	if (last >= 3 && Upper(tokens[last - 2].text) == "FOR" && Upper(tokens[last - 3].text) == "PERIOD") {
+		return false;
 	}
 	return !IsOneOf(Upper(before.text), {"OF", "SCN", "TIMESTAMP", "AND", "BETWEEN", "TO", "FOR", "PERIOD", "INTERVAL"});
 }
@@ -199,11 +214,22 @@ std::string ApplySecuredViews(const std::string &sql) {
 				// Parentheses where a table belongs can hold one: FROM (a JOIN b), ONLY(a).
 				Scope inner;
 				inner.in_from = inner.expects_table = scope.expects_table;
+				inner.alias_after_close = scope.expects_table;
+				inner.only = scope.expects_table && IsOneOf(Upper(text_at(i - 1)), {"ONLY", "CONTAINERS"});
 				scope.expects_table = false;
 				scopes.push_back(inner);
 			} else if (token.text == ")") {
 				if (scopes.size() > 1) {
+					const auto closed = scopes.back();
 					scopes.pop_back();
+					const auto next_kind = i + 1 < tokens.size() ? tokens[i + 1].kind : SqlToken::Kind::OTHER;
+					const bool aliased =
+					    next_kind == SqlToken::Kind::QUOTED || (next_kind == SqlToken::Kind::WORD && !ends_table(i + 1));
+					if (!closed.pending_alias.empty() && !aliased) {
+						// After ONLY(...); inside a plain (t), which Oracle takes.
+						const auto end = closed.only ? token.begin + token.text.size() : closed.pending_end;
+						edits.push_back(Edit {end, end, " " + closed.pending_alias});
+					}
 				}
 			} else if (token.text == ",") {
 				scope.expects_table = scope.in_from;
@@ -220,7 +246,7 @@ std::string ApplySecuredViews(const std::string &sql) {
 			scope.in_from = scope.expects_table = scope.has_select;
 			continue;
 		}
-		if ((word == "JOIN" || word == "APPLY") && scope.in_from) {
+		if ((word == "JOIN" || word == "APPLY") && scope.in_from && text_at(i - 1) != ".") {
 			// Outside a FROM either is a name, a column called apply say.
 			scope.expects_table = true;
 			continue;
@@ -233,7 +259,12 @@ std::string ApplySecuredViews(const std::string &sql) {
 			continue; // a schema; what follows the last point is the table
 		}
 		if (text_at(i + 1) == "(" && scope.expects_table) {
-			continue; // ONLY(…), CONTAINERS(…)
+			// ONLY(t) and CONTAINERS(t) hold a table; TABLE(f(x)), JSON_TABLE(…)
+			// and any other function hold arguments, which are not tables.
+			if (!IsOneOf(word, {"ONLY", "CONTAINERS"})) {
+				scope.expects_table = false;
+			}
+			continue;
 		}
 		const bool names_table = scope.expects_table;
 		scope.expects_table = false;
@@ -258,7 +289,12 @@ std::string ApplySecuredViews(const std::string &sql) {
 		const bool has_alias = !partitioned_join && (next == SqlToken::Kind::QUOTED ||
 		                                             (next == SqlToken::Kind::WORD && !ends_table(operand_end + 1)));
 		edits.push_back(Edit {token.begin, token.begin + token.text.size(), name});
-		if (!has_alias && operand_end < tokens.size()) {
+		if (!has_alias && scope.alias_after_close && text_at(operand_end + 1) == ")") {
+			// ONLY(PER_JOBS_F): an alias inside would be ORA-00907; (PER_JOBS_F) j
+			// has one after. Decided at the closing parenthesis.
+			scope.pending_alias = token.text;
+			scope.pending_end = tokens[operand_end].begin + tokens[operand_end].text.size();
+		} else if (!has_alias && operand_end < tokens.size()) {
 			const auto end = tokens[operand_end].begin + tokens[operand_end].text.size();
 			edits.push_back(Edit {end, end, " " + token.text});
 		}
@@ -270,7 +306,10 @@ std::string ApplySecuredViews(const std::string &sql) {
 			const auto last = LastOfModifier(tokens, operand_end + 1, [&](size_t at) {
 				return ends_table(at) || IsOneOf(Upper(tokens[at].text), {"PIVOT", "UNPIVOT", "MATCH_RECOGNIZE"});
 			});
-			if (!EndsInAlias(tokens, last)) {
+			// Before PIVOT there is no alias: Oracle takes it after the pivot clause.
+			const auto after = Upper(text_at(last + 1));
+			const bool pivoted = after == "PIVOT" || after == "UNPIVOT" || after == "MATCH_RECOGNIZE";
+			if (!EndsInAlias(tokens, last) && !pivoted) {
 				const auto end = tokens[last].begin + tokens[last].text.size();
 				edits.push_back(Edit {end, end, " " + token.text});
 			}

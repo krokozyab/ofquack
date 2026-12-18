@@ -50,6 +50,9 @@ public:
 	           int64_t expires_in_seconds);
 
 	void Forget(const std::string &host);
+	//! Forgets the token only if it is still `access_token`: another thread may
+	//! have put a new one there since the rejected one was sent.
+	void ForgetIf(const std::string &host, const std::string &access_token);
 	void Clear();
 
 	//! True when the token is old enough to be worth replacing.

@@ -16,6 +16,9 @@ struct HttpRequest {
 	uint64_t read_timeout_seconds = 120;
 	//! Polled while the transfer runs; returning true aborts it. May be empty.
 	std::function<bool()> is_cancelled;
+	//! True when sending it twice does nothing twice (a token, a port): a timeout
+	//! is then worth a retry, where a statement's would run it again.
+	bool may_resend = false;
 };
 
 struct HttpResponse {

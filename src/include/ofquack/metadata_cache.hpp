@@ -51,6 +51,9 @@ public:
 	idx_t CountFreshColumns(const std::string &endpoint_key, int64_t ttl_seconds);
 	idx_t CountFreshDescribedTables(const std::string &endpoint_key, int64_t ttl_seconds);
 	uint64_t TablesRevision(const std::string &endpoint_key);
+	//! Moves on with every change to any table list or columns: a snapshot taken
+	//! at one generation is good only while it is still the current one.
+	uint64_t Generation();
 	uint64_t ColumnsRevision(const std::string &endpoint_key, const std::string &table_name);
 
 	//! How many tables the instance said it has when the list was cached, or

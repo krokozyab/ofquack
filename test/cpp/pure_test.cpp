@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1009,12 +1010,12 @@ void TestTableListingSeeksRatherThanOffsets() {
 	const auto first = TablesAfter(ofquack::metadata::DICTIONARY_SCHEMA, {"TABLE", "VIEW"}, "", "", ofquack::metadata::TABLE_LIST_PAGE_SIZE);
 	CHECK(!Contains(first, "OFFSET"));
 	CHECK(Contains(first, "FETCH FIRST 2000 ROWS ONLY"));
-	CHECK(Contains(first, "ORDER BY t.table_name, t.table_type"));
+	CHECK(Contains(first, "ORDER BY NLSSORT(t.table_name, 'NLS_SORT=BINARY'), t.table_type"));
 
 	// The seek compares the ordering pair, since Oracle has no row-value
 	// comparison outside IN.
 	const auto next = TablesAfter(ofquack::metadata::DICTIONARY_SCHEMA, {"TABLE", "VIEW"}, "GL_JE_HEADERS", "TABLE", 400);
-	CHECK(Contains(next, "t.table_name > 'GL_JE_HEADERS'"));
+	CHECK(Contains(next, "NLSSORT(t.table_name, 'NLS_SORT=BINARY') > NLSSORT('GL_JE_HEADERS', 'NLS_SORT=BINARY')"));
 	CHECK(Contains(next, "t.table_name = 'GL_JE_HEADERS' AND t.table_type > 'TABLE'"));
 	CHECK(!Contains(next, "OFFSET"));
 
@@ -2006,7 +2007,8 @@ void TestSecuredViewsReplaceTablesOnly() {
 	    {"SELECT * FROM fusion.@", "SELECT * FROM fusion.#"},
 	    {"SELECT * FROM (@)", "SELECT * FROM (#)"},
 	    {"SELECT * FROM (@ JOIN a ON 1 = 1), @", "SELECT * FROM (# JOIN a ON 1 = 1), #"},
-	    {"SELECT * FROM ONLY(@)", "SELECT * FROM ONLY(#)"},
+	    // Oracle takes the alias after ONLY (...), not inside it (ORA-00907).
+	    {"SELECT * FROM ONLY(@)", "SELECT * FROM ONLY(!) @"},
 	    {"SELECT * FROM a CROSS APPLY @", "SELECT * FROM a CROSS APPLY #"},
 	    {"SELECT * FROM a, (SELECT 1 FROM b), @", "SELECT * FROM a, (SELECT 1 FROM b), #"},
 	    {"SELECT * FROM a WHERE x IN (SELECT x FROM @)", "SELECT * FROM a WHERE x IN (SELECT x FROM #)"},
@@ -2267,6 +2269,14 @@ void TestRodsViewsAreNamedApart() {
 	CHECK(views[1].name == "lines__m2__A" && views[2].name == "Lines__m2__B");
 	CHECK(views[3].name == "uom" && views[3].Qualified() == "m3.C.uom");
 	CHECK(ofquack::RodsViewsSql("o", "7").find("COUNT(*) OVER () N") != std::string::npos);
+	// A view named like another's renamed one still gets a name of its own.
+	const auto clash = ofquack::NameRodsViews({base + "m1/businessObjects/A/views/foo", base + "m2/businessObjects/B/views/foo",
+	                                           base + "m3/businessObjects/A/views/foo__m1"});
+	std::set<std::string> distinct;
+	for (const auto &view : clash) {
+		distinct.insert(view.name);
+	}
+	CHECK(distinct.size() == 3);
 }
 
 void TestRodsCatalogSql() {
@@ -2334,7 +2344,12 @@ void TestInferenceKeepsTextThatOnlyStartsLikeAType() {
 	CHECK(ofquack::InferColumnType({"+14155551234"}).type == InferredType::VARCHAR);
 	CHECK(ofquack::InferColumnType({"2024-01-15"}).type == InferredType::DATE);
 	CHECK(ofquack::InferColumnType({"2024-01-15T10:30:00.123456"}).type == InferredType::TIMESTAMP);
-	CHECK(ofquack::InferColumnType({"2024-01-15T10:30:00+04:00"}).type == InferredType::TIMESTAMP);
+	// A zone or nanoseconds a TIMESTAMP would lose keep the column text.
+	CHECK(ofquack::InferColumnType({"2024-01-15T10:30:00+04:00"}).type == InferredType::VARCHAR);
+	CHECK(ofquack::InferColumnType({"2024-01-15T10:30:00.123456789"}).type == InferredType::VARCHAR);
+	CHECK(ofquack::InferColumnType({"2024-02-31"}).type == InferredType::VARCHAR);
+	CHECK(ofquack::InferColumnType({"2024-02-29"}).type == InferredType::DATE);
+	CHECK(ofquack::InferColumnType({"2023-02-29"}).type == InferredType::VARCHAR);
 	CHECK(ofquack::InferColumnType({"-42"}).type == InferredType::INTEGER);
 }
 
@@ -2482,6 +2497,63 @@ void TestTokenFromAClockAheadStillLasts() {
 	ofquack::TokenCache::SetClockForTesting(nullptr);
 }
 
+
+void TestReview12Parsers() {
+	using ofquack::PaginationVerdict;
+	// OFFSET with parentheses in the count, and offset + 1 AS rows as a column.
+	CHECK(ofquack::ClassifyForPagination("SELECT * FROM t OFFSET NVL(10, 0) ROWS", 500) == PaginationVerdict::ALREADY_LIMITED);
+	CHECK(ofquack::ClassifyForPagination("SELECT * FROM t OFFSET (SELECT 10 FROM dual) ROWS", 500) ==
+	      PaginationVerdict::ALREADY_LIMITED);
+	CHECK(ofquack::ClassifyForPagination("SELECT offset + 1 AS rows FROM t", 500) == PaginationVerdict::YES);
+	// The caller's ORDER BY inside the statement's own parentheses.
+	CHECK(ofquack::HasOrderBy("(SELECT a, b FROM t ORDER BY b DESC)"));
+	CHECK(!ofquack::HasOrderBy("(SELECT a FROM t ORDER BY a) UNION (SELECT b FROM u)"));
+	// A hint after SELECT even past a comment; a banner after a comment is none.
+	CHECK(ofquack::NormalizeSql("SELECT -- note \n /*+ FULL(t) */ a FROM t").find("/*+ FULL(t) */") != std::string::npos);
+	CHECK(ofquack::IsSelectStatement("-- Report SELECT\n/*+ Banner */\nSELECT 1 FROM DUAL"));
+	// dbms_xmlgen writes its hex in capitals.
+	CHECK(ofquack::DecodeXmlgenName("my_xbeef_col") == "my_xbeef_col");
+	// Fault only as a tag; ORA- only with its colon.
+	CHECK(!ofquack::IsSoapFault("Error:Fault happened"));
+	CHECK(ofquack::IsSoapFault("<env:Fault>"));
+	CHECK(ofquack::ExtractOracleErrors("ORA-12345 rows were counted").empty());
+	CHECK(!ofquack::ExtractOracleErrors("ORA-00942: table or view does not exist").empty());
+	// CDATA after a line break.
+	CHECK(ofquack::DescribeFailure("<env:Envelope><faultstring>\n  <![CDATA[Bad <x>]]></faultstring></env:Envelope>") ==
+	      "Bad <x>");
+	// Numbers whatever the locale, and surrogate pairs.
+	CHECK(ofquack::json::IntegerField("{\"expires_in\":3.6e3}", "expires_in") == 3600);
+	CHECK(ofquack::json::StringField("{\"t\":\"\\uD83D\\uDE00\"}", "t") == "\xF0\x9F\x98\x80");
+	// Data after a parameter tag of the data model is still the JSON model's.
+	CHECK(ofquack::IsJsonReport("<DATA_DS><P_MODE>ABS</P_MODE><DS_COLS><ROW><C>{\"A\":null}</C></ROW></DS_COLS></DATA_DS>"));
+}
+
+void TestColumnsHoldWhatParsedInside() {
+	// Markup that parsed inside a value is part of it, not lost to a NULL.
+	const auto report =
+	    ParseRows(MakeReportXML(EscapedForResult("<ROWSET><ROW><NOTE>See <a>x</a> end</NOTE><B><b>bold</b></B></ROW></ROWSET>")));
+	CHECK(report.rows.size() == 1);
+	CHECK(report.rows[0].at("NOTE") == "See <a>x</a> end");
+	CHECK(report.rows[0].at("B") == "<b>bold</b>");
+}
+
+void TestSecuredViewsReview12() {
+	const auto rewrite = [](const char *sql) { return ofquack::ApplySecuredViews(sql); };
+	// A table function's arguments are no tables.
+	CHECK(rewrite("SELECT * FROM TABLE(pkg.fn(a, PER_JOBS_F))") == "SELECT * FROM TABLE(pkg.fn(a, PER_JOBS_F))");
+	// a.apply is a column.
+	CHECK(rewrite("SELECT * FROM t JOIN u ON t.apply = u.x") == "SELECT * FROM t JOIN u ON t.apply = u.x");
+	// The alias goes before a partitioned join's PARTITION BY, after a flashback clause.
+	CHECK(rewrite("SELECT * FROM PER_JOBS_F AS OF SCN 100 PARTITION BY (bg_id) RIGHT JOIN t ON 1 = 1") ==
+	      "SELECT * FROM PER_JOB_SECURED_LIST_V AS OF SCN 100 PER_JOBS_F PARTITION BY (bg_id) RIGHT JOIN t ON 1 = 1");
+	// None before PIVOT, after a partition either.
+	CHECK(rewrite("SELECT * FROM PER_JOBS_F PARTITION (p1) PIVOT (count(*) FOR x IN (1))") ==
+	      "SELECT * FROM PER_JOB_SECURED_LIST_V PARTITION (p1) PIVOT (count(*) FOR x IN (1))");
+	// SYSDATE after PERIOD FOR is the moment, not an alias.
+	CHECK(rewrite("SELECT * FROM PER_JOBS_F AS OF PERIOD FOR valid_time SYSDATE") ==
+	      "SELECT * FROM PER_JOB_SECURED_LIST_V AS OF PERIOD FOR valid_time SYSDATE PER_JOBS_F");
+}
+
 struct TestCase {
 	const char *name;
 	void (*run)();
@@ -2585,6 +2657,9 @@ const TestCase TESTS[] = {
     {"xml repair knows names and comments", TestXmlRepairKnowsNamesAndComments},
     {"json reads only json", TestJsonReadsOnlyJson},
     {"secured views keep oracle syntax", TestSecuredViewsKeepOracleSyntax},
+    {"review 12 parsers", TestReview12Parsers},
+    {"columns hold what parsed inside", TestColumnsHoldWhatParsedInside},
+    {"secured views review 12", TestSecuredViewsReview12},
     {"fault text is found where it is", TestFaultTextIsFoundWhereItIs},
     {"token from a clock ahead still lasts", TestTokenFromAClockAheadStillLasts},
     {"small parsers read what they are given", TestSmallParsersReadWhatTheyAreGiven},

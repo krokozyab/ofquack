@@ -1,4 +1,5 @@
 #include "ofquack/error_codes.hpp"
+#include "ofquack/rods_function.hpp"
 #include "ofquack/metadata_functions.hpp"
 
 #include "duckdb/function/table_function.hpp"
@@ -13,6 +14,7 @@
 #include "ofquack/transport.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 
@@ -47,14 +49,23 @@ constexpr int64_t DEFAULT_TTL_SECONDS = 0;
 //! a cursor over rows that bind already assembled.
 struct MaterialisedBindData : public TableFunctionData {
 	vector<vector<Value>> rows;
+	//! What must happen at execution, not when EXPLAIN or PREPARE binds: an invalidation.
+	std::function<vector<vector<Value>>()> run;
 	//! Set for what a person may see: a prepared statement runs these rows
 	//! again later, and only for the person they were read for.
 	bool pinned = false;
 	ofquack::FusionConfig config;
 	std::string principal;
+
+	//! These rows are what the bind read or did -- a listing, a refresh, an
+	//! invalidation: a prepared statement must do it again, not replay it.
+	bool SupportStatementCache() const override {
+		return false;
+	}
 };
 
 struct MaterialisedState : public GlobalTableFunctionState {
+	vector<vector<Value>> rows;
 	idx_t offset = 0;
 
 	idx_t MaxThreads() const override {
@@ -69,21 +80,22 @@ unique_ptr<GlobalTableFunctionState> InitMaterialised(ClientContext &, TableFunc
 		                            "The signed-in user changed, or signed out, since this statement was prepared; "
 		                            "prepare it again");
 	}
-	return make_uniq<MaterialisedState>();
+	auto state = make_uniq<MaterialisedState>();
+	state->rows = bind_data.run ? bind_data.run() : bind_data.rows;
+	return std::move(state);
 }
 
 void ScanMaterialised(ClientContext &, TableFunctionInput &data, DataChunk &output) {
-	auto &bind_data = data.bind_data->Cast<MaterialisedBindData>();
 	auto &state = data.global_state->Cast<MaterialisedState>();
 
-	if (state.offset >= bind_data.rows.size()) {
+	if (state.offset >= state.rows.size()) {
 		output.SetChildCardinality(0);
 		return;
 	}
-	const idx_t to_emit = MinValue<idx_t>(STANDARD_VECTOR_SIZE, bind_data.rows.size() - state.offset);
+	const idx_t to_emit = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
 	output.SetChildCardinality(to_emit);
 	for (idx_t row = 0; row < to_emit; row++) {
-		const auto &values = bind_data.rows[state.offset + row];
+		const auto &values = state.rows[state.offset + row];
 		for (idx_t column = 0; column < values.size(); column++) {
 			output.data[column].SetValue(row, values[column]);
 		}
@@ -679,24 +691,28 @@ unique_ptr<FunctionData> CacheInvalidateBind(ClientContext &context, TableFuncti
 		                  "process that holds %s and try again",
 		                  cache.Path());
 	}
-	const auto tables_before = cache.CountTables(endpoint_key);
-	const auto columns_before = cache.CountColumns(endpoint_key);
-
-	if (table_name.empty()) {
-		// One transaction removes the list, its expected count, every column and
-		// every ordering key, so no half-invalidated snapshot is observable.
-		cache.InvalidateTables(endpoint_key);
-	} else {
-		cache.InvalidateColumns(endpoint_key, table_name);
-	}
-
 	auto bind_data = make_uniq<MaterialisedBindData>();
-	// Another connection may have added rows meanwhile: never a negative count.
-	const auto removed = [](idx_t before, idx_t after) {
-		return Value::BIGINT(before > after ? static_cast<int64_t>(before - after) : 0);
+	bind_data->run = [config, principal, endpoint_key, table_name]() {
+		auto &cache = MetadataCache::Get();
+		const auto tables_before = cache.CountTables(endpoint_key);
+		const auto columns_before = cache.CountColumns(endpoint_key);
+
+		if (table_name.empty()) {
+			// One transaction removes the list, its expected count, every column and
+			// every ordering key, so no half-invalidated snapshot is observable.
+			cache.InvalidateTables(endpoint_key);
+			// The RODS views of the same environment, kept apart from the tables.
+			ForgetRodsMetadata(config, principal);
+		} else {
+			cache.InvalidateColumns(endpoint_key, table_name);
+		}
+		// Another connection may have added rows meanwhile: never a negative count.
+		const auto removed = [](idx_t before, idx_t after) {
+			return Value::BIGINT(before > after ? static_cast<int64_t>(before - after) : 0);
+		};
+		return vector<vector<Value>> {{removed(tables_before, cache.CountTables(endpoint_key)),
+		                               removed(columns_before, cache.CountColumns(endpoint_key))}};
 	};
-	bind_data->rows.push_back(
-	    {removed(tables_before, cache.CountTables(endpoint_key)), removed(columns_before, cache.CountColumns(endpoint_key))});
 
 	names = {"tables_removed", "columns_removed"};
 	return_types = {LogicalType::BIGINT, LogicalType::BIGINT};

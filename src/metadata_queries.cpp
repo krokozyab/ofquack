@@ -99,11 +99,13 @@ std::string TablesAfter(const std::string &schema, const std::vector<std::string
 		// has no row-value comparison outside IN, hence the expanded form.
 		const auto name = QuoteLiteral(after_name);
 		const auto type = QuoteLiteral(after_type);
-		oss << " AND (t.table_name > '" << name << "'"
+		// Compared and ordered byte by byte whatever the session's NLS_SORT:
+		// a linguistic order would skip names the seek steps over.
+		oss << " AND (NLSSORT(t.table_name, 'NLS_SORT=BINARY') > NLSSORT('" << name << "', 'NLS_SORT=BINARY')"
 		    << " OR (t.table_name = '" << name << "' AND t.table_type > '" << type << "'))";
 	}
 
-	oss << " ORDER BY t.table_name, t.table_type"
+	oss << " ORDER BY NLSSORT(t.table_name, 'NLS_SORT=BINARY'), t.table_type"
 	    << " FETCH FIRST " << page_size << " ROWS ONLY";
 	return oss.str();
 }
@@ -191,6 +193,8 @@ std::string PrimaryKeys(const std::string &schema, const std::string &table_name
 	    << " JOIN all_cons_columns cc ON c.constraint_name = cc.constraint_name"
 	    << " AND c.owner = cc.owner AND c.table_name = cc.table_name"
 	    << " WHERE c.constraint_type = 'P'"
+	    // A disabled or unvalidated key may hold duplicates: no order to seek by.
+	    << " AND c.status = 'ENABLED' AND c.validated = 'VALIDATED'"
 	    << " AND c.owner = '" << QuoteLiteral(Upper(schema)) << "'"
 	    // Bare column, upper-cased value: Oracle stores dictionary object names in
 	    // upper case, and wrapping the column loses the index on it.
