@@ -26,6 +26,7 @@
 #include "ofquack/rods.hpp"
 #include "ofquack/token_cache.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -906,7 +907,7 @@ public:
 	//! a spelling the listing gives otherwise. With no listing cached it is read
 	//! here, once -- this call has a context to cancel it with.
 	unique_ptr<CatalogEntry> CreateDefaultEntry(ClientContext &context, const Identifier &entry_name) override {
-		const auto wanted = entry_name.GetIdentifierName();
+		const auto &wanted = entry_name.GetIdentifierName();
 		string entry_label;
 		string target;
 		{

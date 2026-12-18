@@ -20,9 +20,21 @@ std::map<std::string, LastRequest> &Recorded() {
 	return recorded;
 }
 
-thread_local int last_status = 0;
-thread_local bool attempted = false;
-std::atomic<uint64_t> next_sequence {0};
+//! This thread's request: whether it went out, and the status of its attempt.
+struct ThreadRequest {
+	int status = 0;
+	bool attempted = false;
+};
+
+ThreadRequest &Current() {
+	thread_local ThreadRequest current;
+	return current;
+}
+
+std::atomic<uint64_t> &NextSequence() {
+	static std::atomic<uint64_t> next {0};
+	return next;
+}
 
 int64_t SteadyMs() {
 	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -35,19 +47,19 @@ RequestRecord::RequestRecord(std::string kind, std::string target, std::string r
 	entry.kind = std::move(kind);
 	entry.target = std::move(target);
 	entry.request = std::move(request);
-	entry.sequence = ++next_sequence;
-	attempted = false;
+	entry.sequence = ++NextSequence();
+	Current().attempted = false;
 	entry.sent_at_epoch_ms =
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
 	        .count();
-	last_status = 0;
+	Current().status = 0;
 }
 
 void RequestRecord::Finish(int http_status, const std::string &error) {
 	entry.elapsed_ms = SteadyMs() - started_ms;
 	entry.http_status = http_status;
 	entry.error = error;
-	if (!attempted) {
+	if (!Current().attempted) {
 		// Refused here (too long, no token, the breaker open): nothing was sent.
 		return;
 	}
@@ -59,16 +71,16 @@ void RequestRecord::Finish(int http_status, const std::string &error) {
 }
 
 void NoteAttempt() {
-	attempted = true;
-	last_status = 0;
+	Current().attempted = true;
+	Current().status = 0;
 }
 
 void NoteHttpStatus(int status) {
-	last_status = status;
+	Current().status = status;
 }
 
 int LastHttpStatus() {
-	return last_status;
+	return Current().status;
 }
 
 std::vector<LastRequest> LastRequests() {

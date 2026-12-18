@@ -15,6 +15,8 @@
 #include "ofquack/rods_function.hpp"
 #include "ofquack/token_cache.hpp"
 
+#include <set>
+
 namespace duckdb {
 
 namespace {

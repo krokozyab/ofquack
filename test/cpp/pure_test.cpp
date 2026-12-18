@@ -31,6 +31,8 @@
 #include "ofquack/xml_report.hpp"
 #include "ofquack/oauth.hpp"
 
+#include <optional>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>

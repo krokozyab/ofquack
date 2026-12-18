@@ -180,7 +180,7 @@ HttpResponse HttpClient::Perform(const HttpRequest &request, bool post) {
 		auto host = request.url.substr(scheme == std::string::npos ? 0 : scheme + 3);
 		host = host.substr(0, host.find_first_of("/?#"));
 		host = host.substr(host.rfind('@') == std::string::npos ? 0 : host.rfind('@') + 1);
-		if (host.rfind("[", 0) != 0) {
+		if (host.rfind('[', 0) != 0) {
 			host = host.substr(0, host.find(':'));
 		} else {
 			host = host.substr(0, host.find(']') + 1);

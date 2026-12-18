@@ -1,5 +1,6 @@
 #include "ofquack/xml_report.hpp"
 
+#include <optional>
 #include <algorithm>
 #include <cctype>
 #include <cstdint>

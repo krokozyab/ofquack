@@ -4,6 +4,7 @@
 #include "ofquack/json_report.hpp"
 #include "ofquack/json_util.hpp"
 
+#include <optional>
 #include <algorithm>
 #include <cctype>
 #include <functional>

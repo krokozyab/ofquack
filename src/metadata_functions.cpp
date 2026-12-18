@@ -13,6 +13,7 @@
 #include "ofquack/oracle_type_map.hpp"
 #include "ofquack/transport.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
