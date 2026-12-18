@@ -227,8 +227,8 @@ public:
 		try {
 			return ExecuteOnce(sql, context);
 		} catch (const TokenExpiredError &) {
-			// A token can be revoked before it expires: one new one, one more try.
-			ForgetOAuthToken(config.oauth);
+			// A token can be revoked before it expires: Attempt forgot the one it
+			// sent, so this asks for a new one, and tries once more.
 			return ExecuteOnce(sql, context);
 		}
 	}
@@ -328,9 +328,12 @@ private:
 	}
 
 	std::string Send(ReportCall call, const std::string &sql, const std::string &path, const RequestContext &context) {
-		const auto body = BuildReportCall(call, sql, path);
-		const RetryPolicy policy {config.max_attempts, config.retry_base_ms, config.retry_max_ms, 2.0, 0.2};
+		return Retried(BuildReportCall(call, sql, path), context);
+	}
 
+	//! One SOAP body, sent again on a transient failure.
+	std::string Retried(const std::string &body, const RequestContext &context) {
+		const RetryPolicy policy {config.max_attempts, config.retry_base_ms, config.retry_max_ms, 2.0, 0.2};
 		auto response = ExecuteWithRetry(
 		    policy,
 		    [&]() {
@@ -404,7 +407,8 @@ private:
 		std::optional<bool> answer;
 		try {
 			ThrowIfCancelled(context);
-			answer = ReportExistsAnswer(Attempt(BuildReportExists(path), context));
+			// Retried like any request: one transient failure is no "absent".
+			answer = ReportExistsAnswer(Retried(BuildReportExists(path), context));
 		} catch (const AuthenticationError &) {
 			throw;
 		} catch (const PermanentError &) {
@@ -450,6 +454,11 @@ private:
 	std::string Attempt(const std::string &body, const RequestContext &context) {
 		// Held for the whole request: the point is to bound how many BI
 		// Publisher sessions exist at once, not how many we start per second.
+		if (config.auth == AuthMode::OAUTH) {
+			// Asked before the slot: a slow identity provider must not hold the
+			// host's one request; after it, the header below reads the cache.
+			AuthorizationHeader(context);
+		}
 		HostThrottle::Slot slot(*throttle, [&context]() { ThrowIfCancelled(context); });
 		// Checked after the slot, not before. A queue of callers that all passed
 		// the check while the breaker was closed would otherwise run one after
@@ -498,8 +507,22 @@ private:
 		// following it would fetch that page and hand it to the XML parser --
 		// which is how this used to surface as "Missing SOAP Envelope",
 		// several layers away from the actual problem.
+		// The token this request carried, not whatever is cached by now.
+		const auto forget_rejected = [&]() {
+			const auto sent = authorization.substr(std::string("Authorization: Bearer ").size());
+			if (config.auth == AuthMode::BEARER && config.token.empty()) {
+				TokenCache::Get().ForgetIf(host, sent);
+			} else if (config.auth == AuthMode::OAUTH) {
+				ForgetOAuthTokenIf(config.oauth, sent);
+			}
+		};
 		if (response.status_code >= 300 && response.status_code < 400) {
-			RedirectedAway(response, config.endpoint, config.auth);
+			try {
+				RedirectedAway(response, config.endpoint, config.auth);
+			} catch (const TokenExpiredError &) {
+				forget_rejected();
+				throw;
+			}
 		}
 
 		// A fault says the same with whatever status it arrives: a 200 one is
@@ -515,10 +538,7 @@ private:
 			try {
 				ThrowForStatus(response, config.endpoint, config.auth);
 			} catch (const TokenExpiredError &) {
-				// The token this request carried, not whatever is cached by now.
-				if (config.auth == AuthMode::BEARER && config.token.empty()) {
-					TokenCache::Get().ForgetIf(host, authorization.substr(std::string("Authorization: Bearer ").size()));
-				}
+				forget_rejected();
 				throw;
 			} catch (const FusionError &error) {
 				if (CountsAgainstBreaker(error)) {

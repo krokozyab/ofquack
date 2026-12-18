@@ -492,6 +492,8 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 	// is only the answer in the query that took it.
 	state->page = context.transaction.GetActiveQuery() == bind_data.bound_in_query ? bind_data.first_page
 	                                                                              : FetchFirstPage(bind_data, context);
+	// A prepared statement's run can return a column its bind did not see.
+	RefuseNewColumns(bind_data, state->page);
 	state->paged_sql = bind_data.paged_sql;
 	if (!bind_data.paginate) {
 		return std::move(state);
@@ -583,17 +585,44 @@ unique_ptr<GlobalTableFunctionState> FusionQueryInitGlobal(ClientContext &contex
 //! Whether a value cast to a type inferred from a sample keeps all it says:
 //! DuckDB's cast rounds 1.75 into an INTEGER, reads 00012 as 12 and cuts the
 //! time off a timestamp read as a DATE, without an error.
+//! A decimal number with more fraction than a DECIMAL column's scale, and
+//! nothing else wrong with it.
+bool IsFinerFraction(const LogicalType &type, const string &text) {
+	if (type.id() != LogicalTypeId::DECIMAL) {
+		return false;
+	}
+	// By its form, not by inference, which gives up past 38 digits (a rate of
+	// 39 is common): [-]digits.digits, no leading zero, nothing else.
+	const auto start = text.rfind('-', 0) == 0 ? 1 : 0;
+	const auto point = text.find('.');
+	return point != string::npos && point + 1 < text.size() &&
+	       text.find_first_not_of("0123456789", start) == point &&
+	       text.find_first_not_of("0123456789", point + 1) == string::npos && !(point > start + 1 && text[start] == '0');
+}
+
+//! Digits after the point that say something: 1.500 has one.
+idx_t FractionDigits(const string &text) {
+	const auto point = text.find('.');
+	if (point == string::npos) {
+		return 0;
+	}
+	const auto last = text.find_last_not_of('0');
+	return last == string::npos || last <= point ? 0 : last - point;
+}
+
+//! Whether a value cast to a type inferred from a sample keeps all it says
+//! (the range is the cast's to check; this is only about the form).
 bool KeepsEverything(const LogicalType &type, const string &text) {
 	using ofquack::InferredType;
 	const auto fit = ofquack::InferColumnType({text});
+	const bool whole = fit.type == InferredType::INTEGER || fit.type == InferredType::BIGINT ||
+	                   (fit.type == InferredType::DECIMAL && fit.scale == 0);
 	switch (type.id()) {
 	case LogicalTypeId::INTEGER:
-		return fit.type == InferredType::INTEGER;
 	case LogicalTypeId::BIGINT:
-		return fit.type == InferredType::INTEGER || fit.type == InferredType::BIGINT;
+		return whole;
 	case LogicalTypeId::DECIMAL:
-		return fit.type == InferredType::INTEGER || fit.type == InferredType::BIGINT ||
-		       (fit.type == InferredType::DECIMAL && fit.scale <= DecimalType::GetScale(type));
+		return whole || (fit.type == InferredType::DECIMAL && FractionDigits(text) <= DecimalType::GetScale(type));
 	case LogicalTypeId::DATE:
 		return fit.type == InferredType::DATE;
 	case LogicalTypeId::TIMESTAMP:
@@ -640,7 +669,7 @@ void EmitColumn(Vector &vector, const ofquack::ParsedReport &page, idx_t from, i
 		// A finer fraction than the sample showed is an error only when errors
 		// were asked for: as NULL the whole of a long rate would go, not its tail.
 		if (converted && inferred && !KeepsEverything(type, entry->second) &&
-		    (type.id() != LogicalTypeId::DECIMAL || on_cast_error == CastErrorMode::FAIL)) {
+		    (on_cast_error == CastErrorMode::FAIL || !IsFinerFraction(type, entry->second))) {
 			converted.reset();
 			conversion_error = "the value does not fit the type inferred from the first rows without losing part of it";
 		}

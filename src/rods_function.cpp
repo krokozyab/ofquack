@@ -103,6 +103,15 @@ RodsMemory &Memory() {
 	return memory;
 }
 
+//! The rows of an answer that must be whole: an unpaged one cut short would
+//! be taken for all there is (one deployment of two, half an object).
+std::vector<ofquack::ReportRow> Whole(ofquack::ParsedReport report, const string &what) {
+	if (report.truncated) {
+		throw ofquack::RetryableError("RODS: the answer describing " + what + " was cut off");
+	}
+	return std::move(report.rows);
+}
+
 string RodsDeployment(ofquack::FusionTransport &transport, const ofquack::RequestContext &request_context,
                       const string &cache_key, const string &origin) {
 	auto &lock = Memory().lock;
@@ -115,7 +124,8 @@ string RodsDeployment(ofquack::FusionTransport &transport, const ofquack::Reques
 		}
 	}
 	std::set<string> ids;
-	for (const auto &row : ofquack::RunMetadataQuery(transport, request_context, ofquack::RodsDeploymentSql(origin)).rows) {
+	for (const auto &row : Whole(ofquack::RunMetadataQuery(transport, request_context, ofquack::RodsDeploymentSql(origin)),
+	                            "the BOSS deployments")) {
 		ids.insert(Cell(row, "ID"));
 	}
 	if (ids.size() == 1 && !ofquack::IsNumericTableId(*ids.begin())) {
@@ -174,9 +184,9 @@ ofquack::RodsView DescribeRodsView(ofquack::FusionTransport &transport, const of
 	std::set<std::pair<string, string>> seen;
 	std::pair<string, string> at {module, business_object};
 	while (chain.size() < MAX_RODS_INHERITANCE && seen.insert(at).second) {
-		const auto rows =
-		    ofquack::RunMetadataQuery(transport, request_context, ofquack::RodsObjectSql(origin, deployment, at.first, at.second))
-		        .rows;
+		const auto rows = Whole(
+		    ofquack::RunMetadataQuery(transport, request_context, ofquack::RodsObjectSql(origin, deployment, at.first, at.second)),
+		    "business object " + at.first + "." + at.second);
 		if (rows.empty()) {
 			break;
 		}
@@ -208,6 +218,12 @@ struct RodsBindData : public TableFunctionData {
 	string explained;
 	ofquack::RodsView view;
 	vector<FusionColumn> columns;
+
+	//! Bound again per execution: a prepared read would keep fields a new
+	//! deployment renamed, past the check GetScanFunction makes.
+	bool SupportStatementCache() const override {
+		return false;
+	}
 };
 
 //! A BQL operand, or false when the value is not one BOSS is sent.

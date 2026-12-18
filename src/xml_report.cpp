@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <set>
+#include <string>
+#include <unordered_map>
 
 #include "base64.h"
 #include "ofquack/errors.hpp"
@@ -134,22 +137,65 @@ bool IsNameChar(char c) {
 	return IsNameStart(c) || std::isdigit(static_cast<unsigned char>(c)) || c == '-' || c == '.';
 }
 
-//! Adds a row's new columns where the row puts them: dbms_xmlgen leaves out a
-//! NULL, so the first row need not show the first column, and a column seen
-//! later goes before the next one the row has that is already known.
-void AddColumns(std::vector<std::string> &columns, std::unordered_set<std::string> &seen,
-                const std::vector<std::string> &row_names) {
-	for (size_t i = 0; i < row_names.size(); i++) {
-		if (!seen.insert(row_names[i]).second) {
-			continue;
+//! The select list's order, as far as the rows tell it: dbms_xmlgen leaves out
+//! a NULL, so no one row need hold every column, and the first to show a
+//! column need not show its neighbours. Each distinct row shape says which of
+//! its columns come before which; the order is the one all of them agree on,
+//! earliest seen first where they say nothing.
+struct ColumnOrder {
+	void Add(const std::vector<std::string> &names) {
+		std::string shape;
+		for (const auto &name : names) {
+			shape += name + '\x01';
 		}
-		auto at = columns.end();
-		for (size_t j = i + 1; j < row_names.size() && at == columns.end(); j++) {
-			at = std::find(columns.begin(), columns.end(), row_names[j]);
+		if (!shapes.insert(shape).second) {
+			return;
 		}
-		columns.insert(at, row_names[i]);
+		for (size_t i = 0; i < names.size(); i++) {
+			if (index.emplace(names[i], index.size()).second) {
+				seen.push_back(names[i]);
+				after.emplace_back();
+			}
+			if (i > 0) {
+				after[index.at(names[i - 1])].insert(index.at(names[i]));
+			}
+		}
 	}
-}
+	std::vector<std::string> Sorted() const {
+		std::vector<size_t> before(seen.size(), 0);
+		for (const auto &next : after) {
+			for (const auto to : next) {
+				before[to]++;
+			}
+		}
+		std::vector<std::string> order;
+		std::vector<bool> done(seen.size(), false);
+		while (order.size() < seen.size()) {
+			size_t pick = seen.size();
+			for (size_t i = 0; i < seen.size() && pick == seen.size(); i++) {
+				if (!done[i] && before[i] == 0) {
+					pick = i;
+				}
+			}
+			// Rows that disagree (they cannot, from one statement): first seen.
+			for (size_t i = 0; i < seen.size() && pick == seen.size(); i++) {
+				if (!done[i]) {
+					pick = i;
+				}
+			}
+			done[pick] = true;
+			order.push_back(seen[pick]);
+			for (const auto to : after[pick]) {
+				before[to] = before[to] > 0 ? before[to] - 1 : 0;
+			}
+		}
+		return order;
+	}
+	std::unordered_set<std::string> shapes;
+	std::unordered_map<std::string, size_t> index;
+	std::vector<std::string> seen;
+	std::vector<std::set<size_t>> after;
+};
 
 //! A column's value. Markup that parsed inside it -- <NOTE>See <a>x</a></NOTE>
 //! from a value holding tags the report did not escape -- is part of the
@@ -353,14 +399,14 @@ public:
 
 	//! Appends the rows. False when the text ends before the ROWSET does; rows
 	//! that arrived whole are kept. Throws when it is damaged rather than cut.
-	bool Read(ParsedReport &report, std::unordered_set<std::string> &seen_columns) {
+	bool Read(ParsedReport &report, ColumnOrder &seen_columns) {
 		while (Accept(" <ROW>" + eol)) {
 			ReportRow row;
 			std::vector<std::string> names;
 			if (!ReadRow(row, names)) {
 				return Broken();
 			}
-			AddColumns(report.columns, seen_columns, names);
+			seen_columns.Add(names);
 			report.rows.push_back(std::move(row));
 		}
 		if (!Accept("</ROWSET>")) {
@@ -569,7 +615,7 @@ ParsedReport ParseRows(const std::string &xml) {
 
 	ParsedReport report;
 	// Tracks which names have been recorded; `report.columns` keeps the order.
-	std::unordered_set<std::string> seen_columns;
+	ColumnOrder seen_columns;
 	for (auto result_element : result_elements) {
 		const char *inner = result_element->GetText();
 		// A block with no text is a result set with no rows, which is an answer
@@ -666,10 +712,11 @@ ParsedReport ParseRows(const std::string &xml) {
 				}
 				names.push_back(std::move(name));
 			}
-			AddColumns(report.columns, seen_columns, names);
+			seen_columns.Add(names);
 			report.rows.push_back(std::move(parsed));
 		}
 	}
+	report.columns = seen_columns.Sorted();
 	return report;
 }
 

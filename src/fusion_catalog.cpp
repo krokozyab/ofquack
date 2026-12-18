@@ -686,6 +686,7 @@ unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &contex
 	// large table never finishes -- a full read of AP_INVOICES_ALL sat for
 	// four minutes without producing a row.
 	string order_by_names;
+	vector<string> ordered_names;
 	bool is_view = true;
 	if (state->paginate && bind_data.state->options.stable_paging) {
 		std::lock_guard<std::mutex> metadata_guard(bind_data.state->metadata_lock);
@@ -696,6 +697,7 @@ unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &contex
 			bool seekable = true;
 			for (const auto &name : bind_data.state->OrderKey(context, *table)) {
 				order_by_names += (order_by_names.empty() ? "" : ", ") + KeywordHelper::WriteQuotedAndEscaped(name, '"');
+				ordered_names.push_back(name);
 				optional_ptr<const FusionColumn> column;
 				for (const auto &candidate : bind_data.columns) {
 					if (StringUtil::CIEquals(candidate.name, name)) {
@@ -786,8 +788,26 @@ unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &contex
 
 	// Text equality sent to Oracle is exact only when it compares byte by byte,
 	// and text orders a page boundary only so. A key of numbers needs neither.
-	bool orders_text = state->paginate && bind_data.state->options.stable_paging &&
-	                   state->mode != FusionCatalogScanState::PagingMode::KEYSET;
+	// Text by the column, wherever it is ordered by (a key not projected included);
+	// a column not found is taken for text.
+	const auto is_text = [&](const string &name) {
+		for (const auto &column : bind_data.columns) {
+			if (StringUtil::CIEquals(column.name, name)) {
+				return column.type.id() == LogicalTypeId::VARCHAR && !ofquack::IsNumberOracleType(column.oracle_type_name);
+			}
+		}
+		return true;
+	};
+	bool orders_text = false;
+	if (state->paginate && bind_data.state->options.stable_paging &&
+	    state->mode == FusionCatalogScanState::PagingMode::OFFSET) {
+		for (const auto &name : ordered_names) {
+			orders_text = orders_text || is_text(name);
+		}
+		for (const auto &name : state->order_columns) {
+			orders_text = orders_text || is_text(name);
+		}
+	}
 	for (const auto &part : state->key) {
 		orders_text = orders_text || (state->paginate && part.kind == ofquack::KeyKind::TEXT);
 	}
@@ -1202,6 +1222,7 @@ public:
 		if (state->tables_loaded && state->tables_revision != current_tables_revision) {
 			state->tables_loaded = false;
 			state->tables.clear();
+			state->indexed_tables = nullptr;
 			state->columns_by_table.clear();
 			state->column_revisions.clear();
 			state->order_keys.clear();

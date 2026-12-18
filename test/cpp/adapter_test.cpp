@@ -1867,6 +1867,29 @@ void TestInferredTypesLoseNothing() {
 	auto finer = connection.Query("SELECT * FROM oracle_fusion_query('SELECT M FROM T', fetch_size := 0, "
 	                              "on_cast_error := 'error')");
 	CHECK(finer->HasError() && finer->GetError().find("1.239") != std::string::npos);
+
+	// The form decides, the cast the range: a ten-digit INTEGER and a
+	// nineteen-digit BIGINT are theirs; 1.500 is 1.5; 00012 is no number.
+	std::string wide;
+	for (int i = 0; i < 20; i++) {
+		wide += "&lt;ROW&gt;&lt;I&gt;" + std::to_string(i + 1) + "&lt;/I&gt;&lt;L&gt;1234567890" +
+		        std::to_string(i + 10) + "&lt;/L&gt;&lt;D&gt;1.5&lt;/D&gt;&lt;/ROW&gt;";
+	}
+	wide += "&lt;ROW&gt;&lt;I&gt;1500000000&lt;/I&gt;&lt;L&gt;9000000000000000000&lt;/L&gt;&lt;D&gt;1.500&lt;/D&gt;&lt;/ROW&gt;";
+	wide += "&lt;ROW&gt;&lt;I&gt;1&lt;/I&gt;&lt;L&gt;1&lt;/L&gt;&lt;D&gt;00012&lt;/D&gt;&lt;/ROW&gt;";
+	// A rate of 39 digits: past what inference reads as a number, rounded all the same.
+	wide += "&lt;ROW&gt;&lt;I&gt;1&lt;/I&gt;&lt;L&gt;1&lt;/L&gt;&lt;D&gt;1.38309999990976655600588682988617594322&lt;/D&gt;&lt;/ROW&gt;";
+	script.response = MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;" + wide + "&lt;/ROWSET&gt;"));
+	auto kept = RunQuery(connection, "SELECT count(I), count(L), count(D), max(I), max(L) FROM "
+	                                 "oracle_fusion_query('SELECT I, L, D FROM T', fetch_size := 0)");
+	CHECK(kept->GetValue(0, 0).GetValue<int64_t>() == 23);
+	CHECK(kept->GetValue(1, 0).GetValue<int64_t>() == 23);
+	CHECK(kept->GetValue(2, 0).GetValue<int64_t>() == 22);
+	CHECK(kept->GetValue(3, 0).ToString() == "1500000000");
+	CHECK(kept->GetValue(4, 0).ToString() == "9000000000000000000");
+	auto exact = connection.Query("SELECT count(*) FROM oracle_fusion_query('SELECT I, L, D FROM T', fetch_size := 0, "
+	                              "on_cast_error := 'error') WHERE D = 1.5");
+	CHECK(exact->HasError() && exact->GetError().find("00012") != std::string::npos);
 }
 
 //! dbms_xmlgen leaves out a column NULL in every row of a page: one that turns
@@ -1890,6 +1913,53 @@ void TestColumnFirstSeenOnALaterPageIsAnError() {
 	CreateSecret(connection);
 	auto result = connection.Query("SELECT * FROM oracle_fusion_query('SELECT A, B FROM DEMO ORDER BY B', fetch_size := 1)");
 	CHECK(result->HasError() && result->GetError().find("first appeared after the first page") != std::string::npos);
+}
+
+//! A prepared statement runs its first page again; a column that page shows
+//! and the bind's did not is the same error, paged or not.
+void TestPreparedRunWithANewColumnIsAnError() {
+	Script script;
+	script.response = MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;&lt;ROW&gt;&lt;A&gt;1&lt;/A&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+	auto installed = InstallFake(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	RunQuery(connection, "PREPARE p AS SELECT * FROM oracle_fusion_query('SELECT A, B FROM T', fetch_size := 0)");
+	script.response = MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;&lt;ROW&gt;&lt;A&gt;1&lt;/A&gt;&lt;B&gt;2&lt;/B&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+	auto result = connection.Query("EXECUTE p");
+	CHECK(result->HasError() && result->GetError().find("first appeared after the first page") != std::string::npos);
+}
+
+//! The table listing pages by name: a page cut short is continued from its
+//! last whole row, as before, not refused like an unpaged answer.
+void TestCutListingPageIsContinued() {
+	ResetCache();
+	struct Listing : FusionTransport {
+		std::string Execute(const std::string &sql, const RequestContext &) override {
+			if (sql.find("COUNT(DISTINCT") != std::string::npos) {
+				return MakeSoapResponse(MakeReportXML(
+				    "&lt;ROWSET&gt;&lt;ROW&gt;&lt;TABLE_COUNT&gt;2&lt;/TABLE_COUNT&gt;&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+			}
+			const auto row = [](const char *name) {
+				return std::string(" &lt;ROW&gt;\n  &lt;TABLE_NAME&gt;") + name +
+				       "&lt;/TABLE_NAME&gt;\n  &lt;TABLE_TYPE&gt;TABLE&lt;/TABLE_TYPE&gt;\n &lt;/ROW&gt;\n";
+			};
+			if (sql.find("NLSSORT('B_TABLE'") != std::string::npos) {
+				return MakeSoapResponse(MakeReportXML("&lt;ROWSET/&gt;"));
+			}
+			if (sql.find("NLSSORT('A_TABLE'") != std::string::npos) {
+				return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;\n" + row("B_TABLE") + "&lt;/ROWSET&gt;\n"));
+			}
+			return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;\n" + row("A_TABLE") + " &lt;ROW&gt;\n  &lt;TABLE_NAME&gt;B_TA"));
+		}
+	};
+	auto transport = std::make_shared<Listing>();
+	ScopedTransportFactory installed([transport](const FusionConfig &) { return transport; });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	auto tables = RunQuery(connection, "SELECT count(*) FROM oracle_fusion_tables()");
+	CHECK(tables->GetValue(0, 0).GetValue<int64_t>() == 2);
 }
 
 //! An unpaged metadata answer cut short is not the answer: half a composite key
@@ -3138,7 +3208,8 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 	CHECK(token_request.find("Authorization: Basic " +
 	                         base64_encode(reinterpret_cast<const unsigned char *>(pair.c_str()), pair.size()) +
 	                         "\r\n") != std::string::npos);
-	CHECK(token_form == "grant_type=client_credentials&scope=urn%3Aa%20b" && requests("/token") == 5);
+	// Six: the token Fusion never took was forgotten, so the run after it asked anew.
+	CHECK(token_form == "grant_type=client_credentials&scope=urn%3Aa%20b" && requests("/token") == 6);
 	// A client the endpoint refuses is not asked again.
 	{
 		std::lock_guard<std::mutex> guard(lock);
@@ -3151,7 +3222,7 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 	} catch (const ofquack::AuthenticationError &refused) {
 		error = refused.what();
 	}
-	CHECK(error.find("invalid_client: Client authentication failed") != std::string::npos && requests("/token") == 6);
+	CHECK(error.find("invalid_client: Client authentication failed") != std::string::npos && requests("/token") == 7);
 	// The secret never goes out unencrypted, other than to this machine.
 	auto plain = config;
 	plain.oauth.token_endpoint = "http://idcs.example.com/token";
@@ -3161,7 +3232,7 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 	} catch (const ofquack::AuthenticationError &refused) {
 		error = refused.what();
 	}
-	CHECK(error.find("is not https") != std::string::npos && requests("/token") == 6);
+	CHECK(error.find("is not https") != std::string::npos && requests("/token") == 7);
 	// Its metadata is the client's own.
 	CHECK(duckdb::CachePrincipal(config).rfind("oauth:app urn:a b@", 0) == 0);
 	{
@@ -4598,6 +4669,19 @@ void TestLossyColumnsAreFilteredHere() {
 }
 
 
+//! DuckDB writes a date before year 1 as "2000-01-01 (BC)", which TO_DATE's
+//! mask cannot read: such a filter stays in DuckDB.
+void TestBcDatesAreFilteredHere() {
+	duckdb::TableFilterSet filters;
+	filters.PushFilter(duckdb::ProjectionIndex(0),
+	                   duckdb::ExpressionFilter::CreateComparisonFilter(
+	                       duckdb::ExpressionType::COMPARE_EQUAL, duckdb::Value::DATE(duckdb::Date::FromDate(-1999, 1, 1))));
+	duckdb::vector<duckdb::FusionColumn> columns = {{"D", duckdb::LogicalType::DATE, "DATE", true, false}};
+	duckdb::vector<duckdb::column_t> scanned = {0};
+	const auto split = duckdb::SplitFusionFilters(filters, columns, scanned);
+	CHECK(split.where.empty() && split.local);
+}
+
 //! An attached catalog lists the RODS views in a schema of their own and reads
 //! one like any table, through BOSS.
 void TestRodsSchemaInAnAttachedCatalog() {
@@ -4882,8 +4966,11 @@ const TestCase TESTS[] = {
     {"prepared metadata is only for who read it", TestPreparedMetadataIsOnlyForWhoReadIt},
     {"lossy columns are filtered here", TestLossyColumnsAreFilteredHere},
     {"dictionary failures are translated", TestDictionaryFailuresAreTranslated},
+    {"bc dates are filtered here", TestBcDatesAreFilteredHere},
     {"inferred types lose nothing", TestInferredTypesLoseNothing},
     {"column first seen on a later page is an error", TestColumnFirstSeenOnALaterPageIsAnError},
+    {"prepared run with a new column is an error", TestPreparedRunWithANewColumnIsAnError},
+    {"cut listing page is continued", TestCutListingPageIsContinued},
     {"cut metadata answer is an error", TestCutMetadataAnswerIsAnError},
     {"rods schema in an attached catalog", TestRodsSchemaInAnAttachedCatalog},
     {"explain shows what is sent", TestExplainShowsWhatIsSent},

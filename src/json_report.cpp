@@ -327,7 +327,8 @@ Cursor::Object ReadElement(Cursor &cursor, const std::string &element) {
 	    cursor.Accept("<" + element + " xsi:nil = \"true\"/>")) {
 		return {};
 	}
-	if (cursor.CutInside("<" + element + " xsi:nil=\"true\"/>") || cursor.CutInside("<" + element + " xsi:nil = \"true\"/>")) {
+	if (cursor.CutInside("<" + element + " xsi:nil=\"true\"/>") || cursor.CutInside("<" + element + " xsi:nil = \"true\"/>") ||
+	    cursor.CutInside("<" + element + "/>")) {
 		throw UnexpectedEnd();
 	}
 	cursor.Expect("<" + element + ">");
@@ -341,7 +342,8 @@ Cursor::Object ReadElement(Cursor &cursor, const std::string &element) {
 //! Steps into data set `name`; false when it is empty or absent.
 bool EnterDataSet(Cursor &cursor, const std::string &name) {
 	cursor.SkipSpace();
-	if (cursor.Accept("<" + name + "/>")) {
+	if (cursor.Accept("<" + name + "/>") || cursor.Accept("<" + name + " xsi:nil=\"true\"/>") ||
+	    cursor.Accept("<" + name + " xsi:nil = \"true\"/>")) {
 		return false;
 	}
 	return cursor.Accept("<" + name + ">");

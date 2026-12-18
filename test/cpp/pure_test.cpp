@@ -1694,6 +1694,10 @@ void TestJsonReportCutAnywhere() {
 	}
 	// Damage in the middle is an error, not a cut.
 	CHECK(Throws([]() { ParseRows(MakeJsonReport("{\"A\":null}", {"{\"A\":1}", "{\"A\":", "{}"})); }));
+	// A cut inside an empty element's tag is a cut too; a nil data set is empty.
+	const auto nil_cut = ParseRows(whole.substr(0, first_row_end) + "\n<ROW><J/");
+	CHECK(nil_cut.truncated && nil_cut.rows.size() == 1);
+	CHECK(ParseRows("<DATA_DS><DS_COLS/><DS_ROWS xsi:nil=\"true\"/></DATA_DS>").rows.empty());
 }
 
 //! Rows tied on the order at a page boundary can trade places between the two
@@ -2547,6 +2551,10 @@ void TestColumnOrderSurvivesALeadingNull() {
 	const auto report = ParseRows(MakeReportXML(EscapedForResult(
 	    "<ROWSET><ROW><B>1</B></ROW><ROW><A>2</A><B>3</B></ROW><ROW><A>4</A><C>5</C></ROW></ROWSET>")));
 	CHECK(report.columns.size() == 3 && report.columns[0] == "A" && report.columns[1] == "B" && report.columns[2] == "C");
+	// No row before the last holds A's neighbours both; every shape is heard.
+	const auto spread = ParseRows(MakeReportXML(EscapedForResult(
+	    "<ROWSET><ROW><B>1</B></ROW><ROW><A>2</A><C>3</C></ROW><ROW><A>4</A><B>5</B><C>6</C></ROW></ROWSET>")));
+	CHECK(spread.columns.size() == 3 && spread.columns[0] == "A" && spread.columns[1] == "B" && spread.columns[2] == "C");
 }
 
 void TestReview13Parsers() {
@@ -2573,6 +2581,8 @@ void TestReview13Parsers() {
 	CHECK(!ofquack::IsJsonReport("<DATA_DS><DS_COLS_COUNT>1</DS_COLS_COUNT><G_1/></DATA_DS>"));
 	// "sub": null is no subject.
 	CHECK(ofquack::ParseJwtClaims(MakeJwt("{\"sub\":null,\"exp\":1893456000}")).subject.empty());
+	// The token's own subject, not an actor's nested in it.
+	CHECK(ofquack::ParseJwtClaims(MakeJwt("{\"act\":{\"sub\":\"A\"},\"sub\":\"B\"}")).subject == "B");
 }
 
 void TestSecuredViewsReview12() {

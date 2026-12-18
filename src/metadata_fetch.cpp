@@ -187,7 +187,8 @@ std::vector<TableInfo> FetchTables(FusionTransport &transport, const RequestCont
 	std::string after_name;
 	std::string after_type;
 	for (;;) {
-		auto page = Query(transport, context, metadata::TablesAfter(schema, types, after_name, after_type, rows_per_page));
+		// Paged: a cut page continues from its last name, so the cut is no error here.
+		auto page = QueryReport(transport, context, metadata::TablesAfter(schema, types, after_name, after_type, rows_per_page)).rows;
 		if (page.empty()) {
 			// An empty page is how the end of the data looks. Before the end is
 			// believed, the same page is asked once more on a fresh session --
@@ -198,7 +199,7 @@ std::vector<TableInfo> FetchTables(FusionTransport &transport, const RequestCont
 			// stays because it is cheap and the failure it guards against is
 			// silent.)
 			transport.ResetSession();
-			page = Query(transport, context, metadata::TablesAfter(schema, types, after_name, after_type, rows_per_page));
+			page = QueryReport(transport, context, metadata::TablesAfter(schema, types, after_name, after_type, rows_per_page)).rows;
 			if (page.empty()) {
 				break;
 			}

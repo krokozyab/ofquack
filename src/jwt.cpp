@@ -16,16 +16,45 @@ namespace {
 //! A JWT payload is a flat object of a handful of fields, and this runs on a
 //! string the browser just handed us. Pulling in a parser for `exp` would be
 //! more machinery than the problem needs.
+//! Where "name" stands as a key of the outermost object, not of one nested in
+//! it ("act": {"sub": ...} is somebody else), nor inside a string.
+size_t TopLevelKey(const std::string &json, const std::string &key, size_t from) {
+	int depth = 0;
+	bool in_string = false;
+	for (size_t i = 0; i < json.size(); i++) {
+		const char c = json[i];
+		if (in_string) {
+			if (c == '\\') {
+				i++;
+			} else if (c == '"') {
+				in_string = false;
+			}
+			continue;
+		}
+		if (c == '"') {
+			if (depth == 1 && i >= from && json.compare(i, key.size(), key) == 0) {
+				return i;
+			}
+			in_string = true;
+		} else if (c == '{' || c == '[') {
+			depth++;
+		} else if (c == '}' || c == ']') {
+			depth--;
+		}
+	}
+	return std::string::npos;
+}
+
 bool FindField(const std::string &json, const std::string &name, std::string &value, bool &is_string) {
 	const auto key = "\"" + name + "\"";
-	auto at = json.find(key);
+	auto at = TopLevelKey(json, key, 0);
 	while (at != std::string::npos) {
 		auto cursor = at + key.size();
 		while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor]))) {
 			cursor++;
 		}
 		if (cursor >= json.size() || json[cursor] != ':') {
-			at = json.find(key, at + 1);
+			at = TopLevelKey(json, key, at + 1);
 			continue;
 		}
 		cursor++;

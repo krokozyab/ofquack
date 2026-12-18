@@ -145,4 +145,8 @@ void ForgetOAuthToken(const OAuthClient &client) {
 	TokenCache::Get().Forget(CacheKey(client));
 }
 
+void ForgetOAuthTokenIf(const OAuthClient &client, const std::string &access_token) {
+	TokenCache::Get().ForgetIf(CacheKey(client), access_token);
+}
+
 } // namespace ofquack

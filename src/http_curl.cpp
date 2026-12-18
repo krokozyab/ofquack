@@ -175,8 +175,19 @@ HttpResponse HttpClient::Perform(const HttpRequest &request, bool post) {
 	curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
 	// The browser's debugging port is on this machine, whatever HTTP_PROXY says.
 	// Only there: set at all, the option replaces NO_PROXY for every other host.
-	const bool loopback = request.url.rfind("http://127.0.0.1", 0) == 0 || request.url.rfind("http://localhost", 0) == 0 ||
-	                      request.url.rfind("http://[::1]", 0) == 0;
+	const bool loopback = [&]() {
+		const auto scheme = request.url.find("://");
+		auto host = request.url.substr(scheme == std::string::npos ? 0 : scheme + 3);
+		host = host.substr(0, host.find_first_of("/?#"));
+		host = host.substr(host.rfind('@') == std::string::npos ? 0 : host.rfind('@') + 1);
+		if (host.rfind("[", 0) != 0) {
+			host = host.substr(0, host.find(':'));
+		} else {
+			host = host.substr(0, host.find(']') + 1);
+		}
+		std::transform(host.begin(), host.end(), host.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		return host == "127.0.0.1" || host == "localhost" || host == "[::1]";
+	}();
 	curl_easy_setopt(handle, CURLOPT_NOPROXY, loopback ? "*" : nullptr);
 	curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L);
 

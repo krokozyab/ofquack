@@ -38,7 +38,9 @@ constexpr idx_t MAX_LITERAL_BYTES = 4000;
 //! A date as text Oracle reads the same: four-digit year, on the Gregorian
 //! calendar. Oracle keeps dates before 1582-10-15 on the Julian one.
 void RequireGregorianDate(const string &text) {
-	if (text.size() < 10 || text.find_first_not_of("0123456789") != 4 || text[4] != '-' || text < "1582-10-15") {
+	// DuckDB writes a year before 1 as "... (BC)", which the mask would not read.
+	if (text.size() < 10 || text.find_first_not_of("0123456789") != 4 || text[4] != '-' || text < "1582-10-15" ||
+	    text.find("(BC)") != string::npos) {
 		Refuse("a date outside the Gregorian calendar Oracle and DuckDB share");
 	}
 }
