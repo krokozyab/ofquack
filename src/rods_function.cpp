@@ -488,7 +488,16 @@ InsertionOrderPreservingMap<string> RodsToString(TableFunctionToStringInput &inp
 	result["Function"] = "ORACLE_FUSION_RODS";
 	result["View"] = bind_data.view.module + "." + bind_data.view.business_object + "." + bind_data.view.view;
 	if (!bind_data.explained.empty()) {
+		result["BQL"] = ofquack::RodsRequestSelect(bind_data.explained);
+		const auto parameters = ofquack::RodsRequestParameters(bind_data.explained);
+		if (!parameters.empty()) {
+			result["Parameters"] = parameters;
+		}
 		result["BOSS request (first page)"] = bind_data.explained;
+	}
+	if (!bind_data.view.not_read.empty()) {
+		// Why a field of the view is not a column here.
+		result["Not read"] = StringUtil::Join(vector<string>(bind_data.view.not_read.begin(), bind_data.view.not_read.end()), ", ");
 	}
 	return result;
 }

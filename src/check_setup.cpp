@@ -6,6 +6,7 @@
 #include "ofquack/function_docs.hpp"
 #include "ofquack/fusion_connection.hpp"
 #include "ofquack/host_throttle.hpp"
+#include "ofquack/last_request.hpp"
 #include "ofquack/metadata_cache.hpp"
 #include "ofquack/metadata_fetch.hpp"
 #include "ofquack/report_call.hpp"
@@ -221,9 +222,66 @@ void CheckScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
 	state.offset += count;
 }
 
+struct LastRequestBindData : public TableFunctionData {
+	//! Read when run, not when bound: a prepared one shows the latest.
+	bool SupportStatementCache() const override {
+		return false;
+	}
+};
+
+struct LastRequestState : public GlobalTableFunctionState {
+	std::vector<ofquack::LastRequest> rows;
+	idx_t offset = 0;
+};
+
+unique_ptr<FunctionData> LastRequestBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
+                                         vector<Identifier> &names) {
+	names = {"kind", "target", "sent_at", "elapsed_ms", "http_status", "bql", "parameters", "request", "error"};
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::TIMESTAMP, LogicalType::BIGINT,
+	                LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                LogicalType::VARCHAR};
+	return make_uniq<LastRequestBindData>();
+}
+
+unique_ptr<GlobalTableFunctionState> LastRequestInit(ClientContext &, TableFunctionInitInput &) {
+	auto state = make_uniq<LastRequestState>();
+	state->rows = ofquack::LastRequests();
+	return std::move(state);
+}
+
+void LastRequestScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<LastRequestState>();
+	const auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
+	const auto text = [](const string &value) {
+		return value.empty() ? Value(LogicalType::VARCHAR) : Value(value);
+	};
+	for (idx_t i = 0; i < count; i++) {
+		const auto &row = state.rows[state.offset + i];
+		const bool boss = row.kind == "boss";
+		output.data[0].SetValue(i, Value(row.kind));
+		output.data[1].SetValue(i, text(row.target));
+		output.data[2].SetValue(i, Value::TIMESTAMP(Timestamp::FromEpochMs(row.sent_at_epoch_ms)));
+		output.data[3].SetValue(i, Value::BIGINT(row.elapsed_ms));
+		output.data[4].SetValue(i, row.http_status == 0 ? Value(LogicalType::INTEGER) : Value::INTEGER(row.http_status));
+		output.data[5].SetValue(i, boss ? text(ofquack::RodsRequestSelect(row.request)) : Value(LogicalType::VARCHAR));
+		output.data[6].SetValue(i, boss ? text(ofquack::RodsRequestParameters(row.request)) : Value(LogicalType::VARCHAR));
+		output.data[7].SetValue(i, Value(row.request));
+		output.data[8].SetValue(i, text(row.error));
+	}
+	output.SetChildCardinality(count);
+	state.offset += count;
+}
+
 } // namespace
 
 void RegisterCheckSetupFunction(ExtensionLoader &loader) {
+	TableFunction last("fusion_scanner_last_request", {}, LastRequestScan, LastRequestBind, LastRequestInit);
+	RegisterDocumented(loader, std::move(last), {},
+	                   {"The last request this process sent to Fusion of each kind -- a BI Publisher statement, a BOSS "
+	                    "read -- with its BQL, how it ended and how long it took; never a token.",
+	                    "SELECT kind, http_status, error, bql FROM fusion_scanner_last_request()",
+	                    {"oracle_fusion", "diagnostics"}});
+
 	TableFunction check("fusion_scanner_check_setup", {}, CheckScan, CheckBind, CheckInit);
 	AddFusionNamedParameters(check);
 	RegisterDocumented(loader, std::move(check), {},

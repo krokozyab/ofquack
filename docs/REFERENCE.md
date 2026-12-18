@@ -605,8 +605,23 @@ SELECT * FROM fusion_scanner_check_setup();
 
 `EXPLAIN` of a query over an attached table, `oracle_fusion_query` or a RODS view shows what is
 sent: the Oracle statement before paging, with the WHERE that went to Oracle, or the first BOSS
-request as JSON (the form OIC and Postman take). When some filters stay with DuckDB, the plan says
-so. Nothing is sent to Fusion to produce it, beyond what binding the query already costs.
+request as JSON (the form OIC and Postman take). For a RODS view it also shows the BQL statement on
+its own line, its parameters, and the view's fields that are not read, each with why
+(`Not read: lineLabel (translatable)`). When some filters stay with DuckDB, the plan says so.
+Nothing is sent to Fusion to produce it, beyond what binding the query already costs.
+
+### `fusion_scanner_last_request()`
+
+The last request this process sent of each kind — `report` (a statement through BI Publisher) and
+`boss` (a RODS read) — as it went, also one Fusion refused: `target` (the report or the view),
+`sent_at`, `elapsed_ms`, `http_status`, `bql` and `parameters` (BOSS), `request` (the
+statement with its paging, or the request JSON) and `error`. Where `EXPLAIN` predicts the first
+page, this is what was actually sent, retries and later pages included. Never a header or a token.
+It is the process's last, whichever connection sent it.
+
+```sql
+SELECT kind, http_status, error, bql FROM fusion_scanner_last_request();
+```
 
 ## Housekeeping
 

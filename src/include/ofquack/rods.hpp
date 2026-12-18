@@ -29,6 +29,8 @@ struct RodsView {
 	//! The primary key, when every part is a non-null field of the view: what
 	//! pages are ordered by. Empty when there is none.
 	std::vector<std::string> key;
+	//! Fields of the view this read leaves out, each with why: "name (translatable)".
+	std::vector<std::string> not_read;
 
 	const RodsField *Field(const std::string &name) const;
 };
@@ -127,6 +129,11 @@ struct RodsRead {
 std::string RodsAlias(const std::string &field);
 
 //! The extraction request for `limit` rows from `offset` on.
+//! The BQL statement of a request BuildRodsRequest wrote (its last "select"),
+//! and its "parameters" object as written; empty when there is none.
+std::string RodsRequestSelect(const std::string &request);
+std::string RodsRequestParameters(const std::string &request);
+
 std::string BuildRodsRequest(const RodsRead &read, uint64_t offset, uint64_t limit);
 
 //! The rows of a 200 answer, values in `columns` order, text as JSON has

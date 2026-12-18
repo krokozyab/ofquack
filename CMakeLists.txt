@@ -68,6 +68,7 @@ set(EXTENSION_SOURCES
         src/host_throttle.cpp
         src/transport.cpp
         src/soap_transport.cpp
+        src/last_request.cpp
         src/http_curl.cpp
         src/base64.cpp
 )
@@ -119,6 +120,7 @@ if(FUSION_SCANNER_BUILD_TESTS)
                  src/soap_envelope.cpp
                  src/report_call.cpp
                  src/rods.cpp
+                 src/last_request.cpp
                  src/json_report.cpp
                  src/xml_report.cpp
                  src/error_decoder.cpp

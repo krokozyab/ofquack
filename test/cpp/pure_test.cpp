@@ -16,6 +16,7 @@
 #include "ofquack/jwt.hpp"
 #include "ofquack/json_report.hpp"
 #include "ofquack/report_call.hpp"
+#include "ofquack/last_request.hpp"
 #include "ofquack/rods.hpp"
 #include "ofquack/metadata_queries.hpp"
 #include "ofquack/oracle_type_map.hpp"
@@ -2190,6 +2191,24 @@ void TestRodsRequestWithoutFilterReadsTheView() {
 	CHECK(body.find("SELECT t.periodNameValue AS periodName FROM rodsView t OFFSET 5000 ROWS FETCH NEXT 5000 ROWS "
 	                "ONLY") != std::string::npos);
 	CHECK(body.find("parameters") == std::string::npos);
+	// The BQL of a request is its outer select, not a named select's.
+	CHECK(ofquack::RodsRequestSelect(body) ==
+	      "SELECT t.periodNameValue AS periodName FROM rodsView t OFFSET 5000 ROWS FETCH NEXT 5000 ROWS ONLY");
+	CHECK(ofquack::RodsRequestParameters(body).empty());
+}
+
+//! The last request of each kind, kept with how it ended.
+void TestLastRequestIsKept() {
+	ofquack::RequestRecord first("report", "/r.xdo", "SELECT 1 FROM DUAL");
+	ofquack::NoteHttpStatus(500);
+	first.Finish(ofquack::LastHttpStatus(), "ORA-00942");
+	ofquack::RequestRecord second("report", "/r.xdo", "SELECT 2 FROM DUAL");
+	ofquack::NoteHttpStatus(200);
+	second.Finish(ofquack::LastHttpStatus(), "");
+	const auto all = ofquack::LastRequests();
+	const auto report = std::find_if(all.begin(), all.end(), [](const ofquack::LastRequest &r) { return r.kind == "report"; });
+	CHECK(report != all.end() && report->request == "SELECT 2 FROM DUAL" && report->http_status == 200 &&
+	      report->error.empty());
 }
 
 void TestRodsRowsAreReadByName() {
@@ -2242,6 +2261,11 @@ void TestRodsViewResolvesThroughItsObjects() {
 	CHECK(view.fields[0].name == "code" && view.fields[0].type == "string" && !view.fields[0].nullable);
 	CHECK(view.fields[1].name == "created" && view.fields[1].type == "date-time");
 	CHECK(view.key == std::vector<std::string>({"code"}));
+	// What is left out says why, for EXPLAIN.
+	CHECK((view.not_read == std::vector<std::string>({"label (translatable)", "uom (type object)",
+	                                                   "secret (readable in its module only)",
+	                                                   "hidden (readable in its module only)",
+	                                                   "nowhere (not described by its business object)"})));
 	// A key part that may be NULL orders nothing reliably; an alternate key may.
 	const auto nullable = ofquack::ParseRodsObject(
 	    "{\"id\":{\"type\":\"int64\"},\"code\":{\"type\":\"string\",\"nullable\":false}}",
@@ -2692,6 +2716,7 @@ const TestCase TESTS[] = {
     {"token collection script asks for boss only with a scope", TestTokenCollectionScriptAsksForBossOnlyWithAScope},
     {"rods request matches the checked shape", TestRodsRequestMatchesTheCheckedShape},
     {"rods request without filter reads the view", TestRodsRequestWithoutFilterReadsTheView},
+    {"last request is kept", TestLastRequestIsKept},
     {"rods rows are read by name", TestRodsRowsAreReadByName},
     {"rods view resolves through its objects", TestRodsViewResolvesThroughItsObjects},
     {"rods catalog sql", TestRodsCatalogSql},

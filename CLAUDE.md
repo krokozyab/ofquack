@@ -412,7 +412,8 @@ A scan's `to_string` sees only its bind data, while the filters and columns arri
 Oracle statement (`SplitFusionFilters` on the LogicalGet's filters) and each RODS scan's first BOSS
 request (`ExplainRodsScan`, the same `PlanRodsRead` the scan uses) and stores them in the bind data
 for `EXPLAIN`. `fusion_scanner_check_setup()` (`src/check_setup.cpp`) runs each step of the setup and
-reports what failed and why.
+reports what failed and why. `fusion_scanner_last_request()` reads `src/last_request.cpp` (layer 2): the
+transport records each statement and BOSS request it sends, with its last HTTP status, never a header.
 
 ## SSO
 

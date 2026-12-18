@@ -7,6 +7,7 @@
 #include "ofquack/host_throttle.hpp"
 #include "ofquack/http_curl.hpp"
 #include "ofquack/json_util.hpp"
+#include "ofquack/last_request.hpp"
 #include "ofquack/jwt.hpp"
 #include "ofquack/oauth.hpp"
 #include "ofquack/report_call.hpp"
@@ -234,6 +235,21 @@ public:
 	}
 
 	std::string ExtractRods(const std::string &body, const RequestContext &context) override {
+		RequestRecord record("boss",
+		                     json::StringField(body, "module") + "." + json::StringField(body, "businessObject") + "." +
+		                         json::StringField(body, "view"),
+		                     body);
+		try {
+			auto answer = ExtractRodsOnce(body, context);
+			record.Finish(LastHttpStatus(), "");
+			return answer;
+		} catch (const std::exception &error) {
+			record.Finish(LastHttpStatus(), error.what());
+			throw;
+		}
+	}
+
+	std::string ExtractRodsOnce(const std::string &body, const RequestContext &context) {
 		ThrowIfCancelled(context);
 		const auto token = TokenCache::Get().Lookup(RodsTokenKey(host));
 		if (!token.Valid()) {
@@ -267,6 +283,7 @@ public:
 				    std::lock_guard<std::mutex> guard(rods_client_lock);
 				    response = rods_client->Post(request);
 			    }
+			    NoteHttpStatus(static_cast<int>(response.status_code));
 			    return RodsAnswer(response, token.access_token);
 		    },
 		    [&](uint64_t delay_ms) { SleepRespectingCancellation(delay_ms, context); },
@@ -328,7 +345,15 @@ private:
 	}
 
 	std::string Send(ReportCall call, const std::string &sql, const std::string &path, const RequestContext &context) {
-		return Retried(BuildReportCall(call, sql, path), context);
+		RequestRecord record("report", path, sql);
+		try {
+			auto answer = Retried(BuildReportCall(call, sql, path), context);
+			record.Finish(LastHttpStatus(), "");
+			return answer;
+		} catch (const std::exception &error) {
+			record.Finish(LastHttpStatus(), error.what());
+			throw;
+		}
 	}
 
 	//! One SOAP body, sent again on a transient failure.
@@ -492,6 +517,7 @@ private:
 			// across threads, and ResetSession replaces the handle.
 			std::lock_guard<std::mutex> guard(client_lock);
 			response = client->Post(request);
+			NoteHttpStatus(static_cast<int>(response.status_code));
 		} catch (const FusionError &error) {
 			// A cancellation, a bad CA file or an unusable proxy says nothing
 			// about the instance; see CountsAgainstBreaker.

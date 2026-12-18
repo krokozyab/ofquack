@@ -3149,6 +3149,15 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 
 	CHECK(run().find("reportBytes") != std::string::npos);
 	CHECK(token_form == "grant_type=client_credentials&client_id=app&client_secret=s%26x&scope=urn%3Aa%20b");
+	// What was sent is kept, the statement and its status, never the token.
+	{
+		DuckDB db(nullptr);
+		Connection connection(db);
+		auto last = RunQuery(connection, "SELECT request, http_status, error FROM fusion_scanner_last_request() "
+		                                 "WHERE kind = 'report'");
+		CHECK(last->RowCount() == 1 && last->GetValue(0, 0).ToString() == "SELECT 1 FROM DUAL");
+		CHECK(last->GetValue(1, 0).GetValue<int32_t>() == 200 && last->GetValue(2, 0).IsNull());
+	}
 	// Kept for the next query, whatever transport it uses.
 	run();
 	CHECK(requests("/token") == 1 && requests("/soap") == 2);
@@ -4715,6 +4724,11 @@ void TestRodsSchemaInAnAttachedCatalog() {
 	}
 	CHECK(bql.find("BOSS request") != std::string::npos);
 	CHECK(bql.find("periodNameValue = :s1") != std::string::npos);
+	// The BQL and its parameters apart from the request.
+	CHECK(bql.find("BQL") != std::string::npos &&
+	      bql.find("FROM rodsRows u WHERE u.periodNameValue = :s1 ORDER BY u.journalHeaderIdValue") != std::string::npos);
+	CHECK(bql.find("Parameters: {\"s1\":\"Dec-26\"}") != std::string::npos);
+	CHECK(bql.find("Not read: lineLabel (translatable)") != std::string::npos);
 	// Its fields are the view's now.
 	auto described = RunQuery(connection, "DESCRIBE f.rods.journalLinesExtract");
 	CHECK(described->RowCount() == 3);

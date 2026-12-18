@@ -301,12 +301,21 @@ RodsView ResolveRodsView(const std::string &module, const std::string &business_
 	out.view = view;
 	std::set<std::string> lowered;
 	for (const auto &name : names) {
+		bool described = false;
 		for (const auto &object : chain) {
 			const auto found = object.fields.find(name);
 			if (found == object.fields.end()) {
 				continue;
 			}
+			described = true;
 			const auto &field = found->second;
+			if (field.module_only) {
+				out.not_read.push_back(name + " (readable in its module only)");
+			} else if (field.translatable) {
+				out.not_read.push_back(name + " (translatable)");
+			} else if (!IsSupportedType(field.type)) {
+				out.not_read.push_back(name + " (type " + (field.type.empty() ? std::string("unknown") : field.type) + ")");
+			}
 			if (IsSupportedType(field.type) && !field.module_only && !field.translatable) {
 				// BOSS names are case sensitive, DuckDB's columns are not.
 				std::string lower;
@@ -320,6 +329,9 @@ RodsView ResolveRodsView(const std::string &module, const std::string &business_
 				out.fields.push_back({name, field.type, field.nullable});
 			}
 			break;
+		}
+		if (!described) {
+			out.not_read.push_back(name + " (not described by its business object)");
 		}
 	}
 	// The nearest object's keys first, then its parents': a parent's $primary
@@ -344,6 +356,25 @@ RodsView ResolveRodsView(const std::string &module, const std::string &business_
 
 std::string RodsAlias(const std::string &field) {
 	return field + "Value";
+}
+
+std::string RodsRequestSelect(const std::string &request) {
+	// The outer select comes after the named selects, which have their own.
+	const auto at = request.rfind("\"select\":");
+	return at == std::string::npos ? std::string() : json::StringField(request.substr(at), "select");
+}
+
+std::string RodsRequestParameters(const std::string &request) {
+	// Written last, as an object of strings and numbers: up to the closing brace.
+	const auto at = request.rfind("\"parameters\":");
+	if (at == std::string::npos) {
+		return {};
+	}
+	const auto open = request.find('{', at);
+	const auto close = request.rfind('}');
+	return open == std::string::npos || close == std::string::npos || close <= open
+	           ? std::string()
+	           : request.substr(open, close - open);
 }
 
 std::string BuildRodsRequest(const RodsRead &read, uint64_t offset, uint64_t limit) {
