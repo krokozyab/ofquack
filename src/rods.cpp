@@ -1,0 +1,378 @@
+#include "ofquack/rods.hpp"
+
+#include "ofquack/errors.hpp"
+#include "ofquack/json_report.hpp"
+#include "ofquack/json_util.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <set>
+#include <stdexcept>
+
+namespace ofquack {
+
+namespace {
+
+const char *const VIEW_KEY = "rodsView";
+const char *const ROWS_KEY = "rodsRows";
+const std::string MODULES = "build/model/self/modules/";
+
+bool IsSupportedType(const std::string &type) {
+	static const std::set<std::string> SUPPORTED = {"string", "int64",     "int32", "big-decimal", "double",
+	                                                "float",  "date",      "date-time", "boolean"};
+	return SUPPORTED.count(type) != 0;
+}
+
+std::string Quoted(const std::string &text) {
+	std::string out = "'";
+	for (const char c : text) {
+		out += c == '\'' ? std::string("''") : std::string(1, c);
+	}
+	return out + "'";
+}
+
+//! A name that goes into SQL and a path: letters, digits, _ and $ only.
+void RequireName(const std::string &name, const std::string &what) {
+	if (name.empty() || !std::all_of(name.begin(), name.end(), [](char c) {
+		    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
+	    })) {
+		throw PermanentError("RODS: '" + name + "' is not a " + what + " name");
+	}
+}
+
+std::string Deployment(const std::string &origin, const std::string &deployment) {
+	if (deployment.empty() || !std::all_of(deployment.begin(), deployment.end(),
+	                                       [](char c) { return std::isdigit(static_cast<unsigned char>(c)); })) {
+		throw PermanentError("RODS: '" + deployment + "' is not a deployment id");
+	}
+	return " FROM fnd_boss_deployment_cache c WHERE c.namespace = " + Quoted(origin) +
+	       " AND c.deployment_id = " + deployment;
+}
+
+std::string Member(const std::vector<std::pair<std::string, std::optional<std::string>>> &object,
+                   const std::string &name) {
+	for (const auto &member : object) {
+		if (member.first == name) {
+			return member.second.value_or("");
+		}
+	}
+	return {};
+}
+
+std::vector<std::pair<std::string, std::optional<std::string>>> ObjectOrEmpty(const std::string &json) {
+	const auto start = json.find_first_not_of(" \t\r\n");
+	if (start == std::string::npos || json[start] != '{') {
+		return {};
+	}
+	return ReadJsonObject(json);
+}
+
+//! Whether a value of JSON kind `kind` is one of wire type `type`.
+bool FitsType(char kind, const std::string &text, const std::string &type) {
+	if (type == "int64" || type == "int32") {
+		// OracleNumberText wrote it: digits only for a whole number in range.
+		const auto digits = text[0] == '-' ? text.substr(1) : text;
+		return kind == 'n' && !digits.empty() && digits.size() <= 19 &&
+		       std::all_of(digits.begin(), digits.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)); }) &&
+		       (digits.size() < 19 || digits <= (text[0] == '-' ? "9223372036854775808" : "9223372036854775807"));
+	}
+	if (type == "double" || type == "float") {
+		return kind == 'n';
+	}
+	if (type == "big-decimal") {
+		// Not ruled out that it comes as text.
+		return kind == 'n' || kind == 's';
+	}
+	if (type == "boolean") {
+		return kind == 'b';
+	}
+	return kind == 's';
+}
+
+} // namespace
+
+const RodsField *RodsView::Field(const std::string &name) const {
+	for (const auto &field : fields) {
+		if (field.name == name) {
+			return &field;
+		}
+	}
+	return nullptr;
+}
+
+std::string RodsScope(const std::string &pod) {
+	return "urn:opc:resource:fusion:" + pod + ":boss/";
+}
+
+bool ValidRodsPod(const std::string &pod) {
+	return !pod.empty() && std::all_of(pod.begin(), pod.end(), [](char c) {
+		return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_';
+	});
+}
+
+std::string RodsDeploymentSql(const std::string &origin) {
+	return "SELECT d.deployment_id ID FROM fnd_boss_deployments d WHERE d.namespace = " + Quoted(origin) +
+	       " AND d.defaulted = 'Y' AND d.status = 'ACTIVE'";
+}
+
+std::string RodsViewSql(const std::string &origin, const std::string &deployment, const std::string &name) {
+	std::string path;
+	const auto first = name.find('.');
+	if (first != std::string::npos) {
+		const auto second = name.find('.', first + 1);
+		if (second == std::string::npos || name.find('.', second + 1) != std::string::npos) {
+			throw PermanentError("RODS: '" + name + "' is neither a view nor module.businessObject.view");
+		}
+		const auto module = name.substr(0, first);
+		const auto business_object = name.substr(first + 1, second - first - 1);
+		const auto view = name.substr(second + 1);
+		RequireName(module, "module");
+		RequireName(business_object, "business object");
+		RequireName(view, "view");
+		path = " AND c.path = " + Quoted(MODULES + module + "/businessObjects/" + business_object + "/views/" + view);
+	} else {
+		RequireName(name, "view");
+		std::string escaped;
+		for (const char c : name) {
+			escaped += c == '_' ? std::string("\\_") : std::string(1, c);
+		}
+		path = " AND c.path LIKE " + Quoted(MODULES + "%/businessObjects/%/views/" + escaped) + " ESCAPE '\\'";
+	}
+	return "SELECT c.path P, json_query(c.content_json FORMAT JSON, '$.fields' RETURNING CLOB) F" +
+	       Deployment(origin, deployment) +
+	       " AND c.metadata_type = 'BusinessView'" + path +
+	       " AND json_value(c.content_json FORMAT JSON, '$.dataStore.type') = 'rods'";
+}
+
+std::string RodsObjectSql(const std::string &origin, const std::string &deployment, const std::string &module,
+                          const std::string &business_object) {
+	RequireName(module, "module");
+	RequireName(business_object, "business object");
+	return "SELECT json_query(c.content_json FORMAT JSON, '$.fields' RETURNING CLOB) F,"
+	       " json_query(c.content_json FORMAT JSON, '$.identifiedBy' RETURNING CLOB) K,"
+	       " json_query(c.content_json FORMAT JSON, '$.inherits' RETURNING CLOB) I" +
+	       Deployment(origin, deployment) + " AND c.metadata_type = 'BusinessObject' AND c.path = " +
+	       Quoted(MODULES + module + "/businessObjects/" + business_object + "/bo");
+}
+
+bool SplitRodsViewPath(const std::string &path, std::string &module, std::string &business_object,
+                       std::string &view) {
+	if (path.rfind(MODULES, 0) != 0) {
+		return false;
+	}
+	const auto rest = path.substr(MODULES.size());
+	const auto a = rest.find("/businessObjects/");
+	const auto b = a == std::string::npos ? a : rest.find("/views/", a + 17);
+	if (b == std::string::npos) {
+		return false;
+	}
+	module = rest.substr(0, a);
+	business_object = rest.substr(a + 17, b - a - 17);
+	view = rest.substr(b + 7);
+	return !module.empty() && !business_object.empty() && !view.empty() && view.find('/') == std::string::npos;
+}
+
+std::vector<std::string> RodsViewFieldNames(const std::string &fields_json) {
+	std::vector<std::string> names;
+	for (const auto &member : ObjectOrEmpty(fields_json)) {
+		names.push_back(member.first);
+	}
+	return names;
+}
+
+RodsObject ParseRodsObject(const std::string &fields_json, const std::string &identified_by_json,
+                           const std::string &inherits_json) {
+	RodsObject object;
+	for (const auto &member : ObjectOrEmpty(fields_json)) {
+		const auto described = ObjectOrEmpty(member.second.value_or(""));
+		RodsObject::Field field;
+		field.type = Member(described, "type");
+		field.nullable = Member(described, "nullable") != "false";
+		const auto access = Member(described, "accessModifier");
+		field.module_only = Member(described, "readable") == "module" || (!access.empty() && access != "public");
+		const auto rdbms = ObjectOrEmpty(Member(ObjectOrEmpty(Member(described, "dataStoreMapping")), "rdbms"));
+		field.translatable = Member(rdbms, "translatable") == "true";
+		object.fields[member.first] = field;
+	}
+	// $primary first, then the alternate keys by name.
+	auto identified_by = ObjectOrEmpty(identified_by_json);
+	std::stable_sort(identified_by.begin(), identified_by.end(), [](const auto &a, const auto &b) {
+		return (a.first != "$primary" && b.first == "$primary") ? false
+		       : (a.first == "$primary" && b.first != "$primary") ? true
+		                                                          : a.first < b.first;
+	});
+	for (const auto &key : identified_by) {
+		std::vector<std::string> parts;
+		if (key.second && key.second->rfind('[', 0) == 0) {
+			for (const auto &part : ReadJsonArray(*key.second)) {
+				parts.push_back(part.value_or(""));
+			}
+		}
+		if (!parts.empty()) {
+			object.keys.push_back(std::move(parts));
+		}
+	}
+	const auto from = ObjectOrEmpty(Member(ObjectOrEmpty(inherits_json), "from"));
+	const auto parent_module = Member(from, "module");
+	const auto parent = Member(from, "businessObject");
+	if (!parent_module.empty() && !parent.empty()) {
+		object.inherits = std::make_pair(parent_module, parent);
+	}
+	return object;
+}
+
+RodsView ResolveRodsView(const std::string &module, const std::string &business_object, const std::string &view,
+                         const std::vector<std::string> &names, const std::vector<RodsObject> &chain) {
+	RodsView out;
+	out.module = module;
+	out.business_object = business_object;
+	out.view = view;
+	std::set<std::string> lowered;
+	for (const auto &name : names) {
+		for (const auto &object : chain) {
+			const auto found = object.fields.find(name);
+			if (found == object.fields.end()) {
+				continue;
+			}
+			const auto &field = found->second;
+			if (IsSupportedType(field.type) && !field.module_only && !field.translatable) {
+				// BOSS names are case sensitive, DuckDB's columns are not.
+				std::string lower;
+				for (const char c : name) {
+					lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+				}
+				if (!lowered.insert(lower).second) {
+					throw PermanentError("RODS: view " + view + " has two fields named " + name +
+					                     " but for case, which DuckDB cannot tell apart");
+				}
+				out.fields.push_back({name, field.type, field.nullable});
+			}
+			break;
+		}
+	}
+	for (const auto &object : chain) {
+		if (object.keys.empty()) {
+			continue;
+		}
+		for (const auto &key : object.keys) {
+			const bool usable = std::all_of(key.begin(), key.end(), [&](const std::string &k) {
+				const auto *field = out.Field(k);
+				return field && !field->nullable;
+			});
+			if (usable) {
+				out.key = key;
+				break;
+			}
+		}
+		break;
+	}
+	return out;
+}
+
+std::string RodsAlias(const std::string &field) {
+	return field + "Value";
+}
+
+std::string BuildRodsRequest(const RodsRead &read, uint64_t offset, uint64_t limit) {
+	const auto &view = *read.view;
+	std::vector<std::string> fields;
+	const auto add = [&](const std::string &name) {
+		if (std::find(fields.begin(), fields.end(), name) == fields.end()) {
+			fields.push_back(name);
+		}
+	};
+	for (const auto &name : read.columns) {
+		add(name);
+	}
+	for (const auto &name : read.where_fields) {
+		add(name);
+	}
+	if (read.by_key) {
+		for (const auto &name : view.key) {
+			add(name);
+		}
+	}
+	std::string aliases;
+	for (const auto &name : fields) {
+		aliases += (aliases.empty() ? "" : ",") + json::QuoteString(name) + ":" + json::QuoteString(RodsAlias(name));
+	}
+	std::string body = "{\"viewQueries\":{\"" + std::string(VIEW_KEY) + "\":{\"module\":" +
+	                   json::QuoteString(view.module) + ",\"businessObject\":" +
+	                   json::QuoteString(view.business_object) + ",\"view\":" + json::QuoteString(view.view) +
+	                   ",\"fieldAliases\":{" + aliases + "}}}";
+	// A filtered read goes through a named select: the form checked with parameters.
+	std::string from = std::string(VIEW_KEY) + " t";
+	std::string t = "t";
+	if (!read.where.empty()) {
+		std::string all;
+		for (const auto &name : fields) {
+			all += (all.empty() ? "" : ", ") + std::string("t.") + RodsAlias(name);
+		}
+		body += ",\"namedSelects\":[{\"name\":\"" + std::string(ROWS_KEY) + "\",\"select\":" +
+		        json::QuoteString("SELECT " + all + " FROM " + VIEW_KEY + " t") + "}]";
+		from = std::string(ROWS_KEY) + " u";
+		t = "u";
+	}
+	std::string items;
+	std::string returned;
+	for (const auto &name : read.columns) {
+		items += (items.empty() ? "" : ", ") + t + "." + RodsAlias(name) + " AS " + name;
+		returned += (returned.empty() ? "" : ",") + std::string("{\"name\":") + json::QuoteString(name) +
+		            ",\"type\":" + json::QuoteString(view.Field(name)->type) + "}";
+	}
+	auto select = "SELECT " + items + " FROM " + from;
+	if (!read.where.empty()) {
+		select += " WHERE " + read.where;
+	}
+	if (read.by_key) {
+		std::string order;
+		for (const auto &name : view.key) {
+			order += (order.empty() ? "" : ", ") + t + "." + RodsAlias(name);
+		}
+		select += " ORDER BY " + order;
+	}
+	select += offset == 0 ? " FETCH FIRST " + std::to_string(limit) + " ROWS ONLY"
+	                      : " OFFSET " + std::to_string(offset) + " ROWS FETCH NEXT " + std::to_string(limit) +
+	                            " ROWS ONLY";
+	body += ",\"select\":" + json::QuoteString(select) + ",\"return\":[" + returned + "]";
+	if (!read.parameters.empty()) {
+		std::string parameters;
+		for (const auto &parameter : read.parameters) {
+			parameters += (parameters.empty() ? "" : ",") + json::QuoteString(parameter.first) + ":" + parameter.second;
+		}
+		body += ",\"parameters\":{" + parameters + "}";
+	}
+	return body + "}";
+}
+
+std::vector<std::vector<std::optional<std::string>>> ParseRodsRows(const std::string &body,
+                                                                   const std::vector<std::string> &columns,
+                                                                   const std::vector<std::string> &types) {
+	const auto start = body.find_first_not_of(" \t\r\n");
+	if (start == std::string::npos || body[start] != '[') {
+		throw PermanentError("RODS: BOSS answered something other than an array of rows: " + body.substr(0, 200));
+	}
+	std::vector<std::vector<std::optional<std::string>>> rows;
+	for (const auto &element : ReadJsonArray(body)) {
+		std::vector<std::optional<std::string>> row(columns.size());
+		std::vector<char> kinds;
+		auto members = ReadJsonObject(element.value_or(""), &kinds);
+		for (size_t m = 0; m < members.size(); m++) {
+			auto &member = members[m];
+			const auto at = std::find(columns.begin(), columns.end(), member.first);
+			if (at == columns.end()) {
+				throw PermanentError("RODS: BOSS returned a field that was not asked for: " + member.first);
+			}
+			const auto index = static_cast<size_t>(at - columns.begin());
+			if (kinds[m] != 'z' && !FitsType(kinds[m], member.second.value_or(""), types[index])) {
+				throw PermanentError("RODS: BOSS returned " + member.first + " = " + member.second->substr(0, 50) +
+				                     ", which is no " + types[index]);
+			}
+			row[index] = std::move(member.second);
+		}
+		rows.push_back(std::move(row));
+	}
+	return rows;
+}
+
+} // namespace ofquack

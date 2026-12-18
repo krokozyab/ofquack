@@ -14,6 +14,8 @@ struct BrowserAuthSettings {
 	std::string profile_dir;
 	//! Use a throwaway profile, so nothing is remembered between runs.
 	bool use_temp_profile = false;
+	//! The BOSS scope (RodsScope) to ask the token relay for as well; empty for none.
+	std::string boss_scope;
 	int64_t timeout_seconds = 300;
 };
 
@@ -22,6 +24,11 @@ struct BrowserAuthResult {
 	std::string refresh_token;
 	int64_t expires_in_seconds = 0;
 	std::string subject;
+	//! The BOSS token, when a scope was asked for and the relay gave one.
+	std::string boss_token;
+	int64_t boss_expires_in_seconds = 0;
+	//! The relay's HTTP status for the BOSS token, to say why there is none.
+	std::string boss_status;
 };
 
 //! Signs in through a real browser and comes back with a bearer token.
@@ -51,6 +58,7 @@ std::string DefaultLoginUrl(const std::string &endpoint);
 
 //! The JavaScript run in the signed-in page to collect the token. Exposed so a
 //! test can assert the endpoints it uses without launching anything.
-const char *TokenCollectionScript();
+//! `boss_scope`: also collect a BOSS token for that scope (empty: none).
+std::string TokenCollectionScript(const std::string &boss_scope = "");
 
 } // namespace ofquack

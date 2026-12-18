@@ -6,10 +6,12 @@
 #include "ofquack/errors.hpp"
 #include "ofquack/host_throttle.hpp"
 #include "ofquack/http_curl.hpp"
+#include "ofquack/json_util.hpp"
 #include "ofquack/jwt.hpp"
 #include "ofquack/oauth.hpp"
 #include "ofquack/report_call.hpp"
 #include "ofquack/retry.hpp"
+#include "ofquack/rods.hpp"
 #include "ofquack/token_cache.hpp"
 
 #include <algorithm>
@@ -204,6 +206,51 @@ public:
 			ForgetOAuthToken(config.oauth);
 			return ExecuteOnce(sql, context);
 		}
+	}
+
+	std::string ExtractRods(const std::string &body, const RequestContext &context) override {
+		ThrowIfCancelled(context);
+		const auto token = TokenCache::Get().Lookup(RodsTokenKey(host));
+		if (!token.Valid()) {
+			throw TokenExpiredError("No BOSS token is held for " + host +
+			                        ", or it has expired: set BOSS_POD on the secret and run SELECT * FROM "
+			                        "fusion_scanner_sso_login(force := true)");
+		}
+		HttpRequest request;
+		request.url = "https://" + host + "/api/boss/extraction/extract";
+		request.body = body;
+		request.connect_timeout_seconds = config.connect_timeout_seconds;
+		request.read_timeout_seconds = config.read_timeout_seconds;
+		request.is_cancelled = context.is_cancelled;
+		request.headers = {"Content-Type: application/json", "Accept: application/json", "User-Agent: ofquack",
+		                   "Authorization: Bearer " + token.access_token};
+		// Its own client: BI Publisher's session cookie is no business of BOSS's.
+		HttpClient rods_client;
+		const auto response = rods_client.Post(request);
+		const auto status = response.status_code;
+		if (status == 200) {
+			return response.body;
+		}
+		const auto title = json::StringField(response.body, "title");
+		const auto detail = json::StringField(response.body, "detail");
+		const auto said = (title + (title.empty() || detail.empty() ? "" : ": ") + detail).substr(0, 300);
+		if (status == 401) {
+			TokenCache::Get().Forget(RodsTokenKey(host));
+			throw TokenExpiredError("BOSS rejected the token (HTTP 401): sign in again with SELECT * FROM "
+			                        "fusion_scanner_sso_login(force := true)");
+		}
+		if (status == 403) {
+			throw PermanentError("BOSS refused the read (HTTP 403): this user has no right to read that business "
+			                     "object" + (said.empty() ? std::string() : " (" + said + ")"));
+		}
+		if (status == 504) {
+			throw SlowQueryError("BOSS gave up on the read (HTTP 504): narrow it with a filter");
+		}
+		if (status == 502 || status == 503) {
+			throw PermanentError("BOSS is not available (HTTP " + std::to_string(status) + ")");
+		}
+		throw PermanentError("BOSS refused the read (HTTP " + std::to_string(status) + ")" +
+		                     (said.empty() ? std::string() : ": " + said));
 	}
 
 private:

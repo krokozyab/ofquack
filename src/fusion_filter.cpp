@@ -511,7 +511,8 @@ void AddLocal(unique_ptr<Expression> &local, unique_ptr<Expression> piece) {
 } // namespace
 
 FusionFilterSplit SplitFusionFilters(const TableFilterSet &filters, const vector<FusionColumn> &columns,
-                                     const vector<column_t> &scanned_columns) {
+                                     const vector<column_t> &scanned_columns,
+                                     const FusionFilterTranslator &translate) {
 	FusionFilterSplit split;
 	for (const auto &filter : filters.GetMultiColumnFilters()) {
 		// Each column of such a predicate is bound as its own reference; the
@@ -550,8 +551,13 @@ FusionFilterSplit SplitFusionFilters(const TableFilterSet &filters, const vector
 			// a join completes it at run time.
 			const bool optional = IsOptionalWrapper(*piece);
 			const auto *shape = optional ? OptionalChild(*piece) : piece;
+			string written;
+			if (translate && shape && translate(*shape, column, written)) {
+				split.where += (split.where.empty() ? "" : " AND ") + written;
+				continue;
+			}
 			// A type guessed from data need not be the one Oracle compares by.
-			if (shape && column.type_from_dictionary) {
+			if (!translate && shape && column.type_from_dictionary) {
 				string ranges;
 				if (optional && KeyRanges(*shape, column, QuoteIdentifier(column.name), ranges)) {
 					split.where += (split.where.empty() ? "" : " AND ") + ranges;

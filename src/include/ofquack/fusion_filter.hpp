@@ -37,7 +37,12 @@ struct FusionFilterSplit {
 //!
 //! `scanned_columns` maps a filter's key to a column: the keys of
 //! TableFilterSet are indexes into the projection, not column ids.
+//!
+//! `translate`, when given, writes a one-column predicate for another
+//! dialect instead (false: it cannot), and `where` joins its pieces with AND.
+using FusionFilterTranslator = std::function<bool(const Expression &, const FusionColumn &, string &)>;
 FusionFilterSplit SplitFusionFilters(const TableFilterSet &filters, const vector<FusionColumn> &columns,
-                                     const vector<column_t> &scanned_columns);
+                                     const vector<column_t> &scanned_columns,
+                                     const FusionFilterTranslator &translate = nullptr);
 
 } // namespace duckdb

@@ -69,11 +69,11 @@ std::string EnvironmentValue(const char *name) {
 
 } // namespace
 
-const char *TokenCollectionScript() {
+std::string TokenCollectionScript(const std::string &boss_scope) {
 	// Runs inside the signed-in Fusion page, so it inherits the session cookie.
 	// The anti-CSRF token has to be fetched first: tokenrelay rejects a request
 	// without it, which is what stops another site from doing this.
-	return R"JS((async () => {
+	std::string script = R"JS((async () => {
   try {
     const csrfResponse = await fetch('/fscmRestApi/anticsrf', {method: 'GET', credentials: 'same-origin'});
     if (!csrfResponse.ok) { return {status: 'waiting'}; }
@@ -86,16 +86,32 @@ const char *TokenCollectionScript() {
     if (!relayResponse.ok) { return {status: 'waiting'}; }
     const data = await relayResponse.json();
     if (!data.access_token || data.access_token.length < 50) { return {status: 'waiting'}; }
-    return {
+    const result = {
       status: 'success',
       token: data.access_token,
       refreshToken: data.refresh_token || '',
       expiresIn: data.expires_in || 0
     };
+    const bossScope = BOSS_SCOPE;
+    if (bossScope) {
+      const bossResponse = await fetch('/fscmRestApi/tokenrelay?scopesfq=' + encodeURIComponent(bossScope), {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: {'X-XSRF-TOKEN': csrf.xsrftoken}
+      });
+      const boss = bossResponse.ok ? await bossResponse.json() : {};
+      result.bossToken = boss.access_token || '';
+      result.bossExpiresIn = boss.expires_in || 0;
+      result.bossStatus = String(bossResponse.status);
+    }
+    return result;
   } catch (error) {
     return {status: 'waiting', detail: String(error)};
   }
 })())JS";
+	// The BOSS token is asked for only when a pod is set: its scope names the pod.
+	script.replace(script.find("BOSS_SCOPE"), 10, json::QuoteString(boss_scope));
+	return script;
 }
 
 std::string DefaultLoginUrl(const std::string &endpoint) {
@@ -248,7 +264,7 @@ BrowserAuthResult PollForToken(WebSocket &socket, const BrowserAuthSettings &set
 
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(settings.timeout_seconds);
 	while (std::chrono::steady_clock::now() < deadline) {
-		const auto expression = json::QuoteString(TokenCollectionScript());
+		const auto expression = json::QuoteString(TokenCollectionScript(settings.boss_scope));
 		send("Runtime.evaluate",
 		     "{\"expression\":" + expression + ",\"awaitPromise\":true,\"returnByValue\":true}");
 
@@ -270,6 +286,9 @@ BrowserAuthResult PollForToken(WebSocket &socket, const BrowserAuthSettings &set
 			}
 			result.refresh_token = json::StringField(message, "refreshToken");
 			result.expires_in_seconds = json::IntegerField(message, "expiresIn");
+			result.boss_token = json::StringField(message, "bossToken");
+			result.boss_expires_in_seconds = json::IntegerField(message, "bossExpiresIn");
+			result.boss_status = json::StringField(message, "bossStatus");
 			return result;
 		}
 	}

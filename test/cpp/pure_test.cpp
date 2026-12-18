@@ -16,6 +16,7 @@
 #include "ofquack/jwt.hpp"
 #include "ofquack/json_report.hpp"
 #include "ofquack/report_call.hpp"
+#include "ofquack/rods.hpp"
 #include "ofquack/metadata_queries.hpp"
 #include "ofquack/oracle_type_map.hpp"
 #include "ofquack/proc.hpp"
@@ -2130,6 +2131,141 @@ void TestThrottleWaitCanBeCancelled() {
 	ofquack::HostThrottle::Slot free(throttle, []() { throw ofquack::CancelledError("stop"); });
 }
 
+
+// ---------------------------------------------------------------------------
+// RODS
+
+ofquack::RodsView JournalLines() {
+	ofquack::RodsView view;
+	view.module = "oraErpCoreAccountingEntries";
+	view.business_object = "JournalLine";
+	view.view = "journalLinesExtract";
+	view.fields = {{"journalHeaderId", "int64", false}, {"periodName", "string", true}, {"accountingDate", "date", true}};
+	view.key = {"journalHeaderId"};
+	return view;
+}
+
+//! The request is the one the JDBC driver checked live, byte for byte.
+void TestRodsRequestMatchesTheCheckedShape() {
+	const auto view = JournalLines();
+	ofquack::RodsRead read;
+	read.view = &view;
+	read.columns = {"journalHeaderId", "periodName"};
+	read.where = "u.accountingDateValue >= DATE '2026-12-01' AND u.periodNameValue = :s1";
+	read.where_fields = {"accountingDate", "periodName"};
+	read.parameters = {{"s1", "\"Dec-26\""}};
+	read.by_key = true;
+	CHECK(ofquack::BuildRodsRequest(read, 0, 5000) ==
+	      "{\"viewQueries\":{\"rodsView\":{\"module\":\"oraErpCoreAccountingEntries\",\"businessObject\":"
+	      "\"JournalLine\",\"view\":\"journalLinesExtract\",\"fieldAliases\":{\"journalHeaderId\":"
+	      "\"journalHeaderIdValue\",\"periodName\":\"periodNameValue\",\"accountingDate\":\"accountingDateValue\"}}},"
+	      "\"namedSelects\":[{\"name\":\"rodsRows\",\"select\":\"SELECT t.journalHeaderIdValue, t.periodNameValue, "
+	      "t.accountingDateValue FROM rodsView t\"}],\"select\":\"SELECT u.journalHeaderIdValue AS journalHeaderId, "
+	      "u.periodNameValue AS periodName FROM rodsRows u WHERE u.accountingDateValue >= DATE '2026-12-01' AND "
+	      "u.periodNameValue = :s1 ORDER BY u.journalHeaderIdValue FETCH FIRST 5000 ROWS ONLY\",\"return\":[{\"name\":"
+	      "\"journalHeaderId\",\"type\":\"int64\"},{\"name\":\"periodName\",\"type\":\"string\"}],\"parameters\":"
+	      "{\"s1\":\"Dec-26\"}}");
+}
+
+void TestRodsRequestWithoutFilterReadsTheView() {
+	const auto view = JournalLines();
+	ofquack::RodsRead read;
+	read.view = &view;
+	read.columns = {"periodName"};
+	const auto body = ofquack::BuildRodsRequest(read, 5000, 5000);
+	CHECK(body.find("namedSelects") == std::string::npos);
+	CHECK(body.find("SELECT t.periodNameValue AS periodName FROM rodsView t OFFSET 5000 ROWS FETCH NEXT 5000 ROWS "
+	                "ONLY") != std::string::npos);
+	CHECK(body.find("parameters") == std::string::npos);
+}
+
+void TestRodsRowsAreReadByName() {
+	const std::vector<std::string> types = {"int64", "string"};
+	const auto rows = ofquack::ParseRodsRows(
+	    "[{\"periodName\":\"Dec-26\",\"journalHeaderId\":300001},{\"journalHeaderId\":2,\"periodName\":null},"
+	    "{\"journalHeaderId\":-9223372036854775808}]",
+	    {"journalHeaderId", "periodName"}, types);
+	CHECK(rows.size() == 3);
+	CHECK(rows[0][0] == std::optional<std::string>("300001"));
+	CHECK(rows[0][1] == std::optional<std::string>("Dec-26"));
+	CHECK(!rows[1][1]);
+	CHECK(!rows[2][1]); // a missing key is NULL
+	CHECK(rows[2][0] == std::optional<std::string>("-9223372036854775808"));
+	CHECK(ofquack::ParseRodsRows("[]", {"x"}, {"string"}).empty());
+	CHECK(Throws([]() { ofquack::ParseRodsRows("[{\"other\":1}]", {"x"}, {"int64"}); }));
+	CHECK(Throws([]() { ofquack::ParseRodsRows("{\"title\":\"no\"}", {"x"}, {"int64"}); }));
+	// A value of another form is an error: a cast would round 12.5 to 13.
+	CHECK(Throws([]() { ofquack::ParseRodsRows("[{\"x\":12.5}]", {"x"}, {"int64"}); }));
+	CHECK(Throws([]() { ofquack::ParseRodsRows("[{\"x\":\"12\"}]", {"x"}, {"int64"}); }));
+	CHECK(Throws([]() { ofquack::ParseRodsRows("[{\"x\":9223372036854775808}]", {"x"}, {"int64"}); }));
+	CHECK(Throws([]() { ofquack::ParseRodsRows("[{\"x\":\"true\"}]", {"x"}, {"boolean"}); }));
+	CHECK(Throws([]() { ofquack::ParseRodsRows("[{\"x\":5}]", {"x"}, {"string"}); }));
+	CHECK(ofquack::ParseRodsRows("[{\"x\":0.50}]", {"x"}, {"double"})[0][0] == std::optional<std::string>(".5"));
+	CHECK(ofquack::ParseRodsRows("[{\"x\":true}]", {"x"}, {"boolean"})[0][0] == std::optional<std::string>("true"));
+}
+
+//! A view's fields come from its object and what that inherits; fields BOSS
+//! refuses or returns nothing for are left out.
+void TestRodsViewResolvesThroughItsObjects() {
+	const auto child = ofquack::ParseRodsObject(
+	    "{\"code\":{\"type\":\"string\",\"readable\":\"public\",\"nullable\":false,"
+	    "\"dataStoreMapping\":{\"rdbms\":{\"column\":\"ITEM_CODE\"}}},"
+	    "\"label\":{\"type\":\"string\",\"dataStoreMapping\":{\"rdbms\":{\"translatable\":true}}},"
+	    "\"uom\":{\"type\":\"object\",\"target\":{\"module\":\"m\",\"businessObject\":\"U\",\"filter\":null},"
+	    "\"mapping\":{\"uomCode\":\"code\"}},"
+	    "\"secret\":{\"type\":\"int64\",\"accessModifier\":\"module\"},"
+	    "\"hidden\":{\"type\":\"int64\",\"readable\":\"module\"}}",
+	    "{\"byLabel\":[\"label\"],\"$primary\":[\"code\"]}", "{\"from\":{\"module\":\"base\",\"businessObject\":\"Item\"}}");
+	CHECK(child.keys.size() == 2 && child.keys[0] == std::vector<std::string>({"code"}));
+	CHECK(child.inherits && child.inherits->first == "base" && child.inherits->second == "Item");
+	const auto parent = ofquack::ParseRodsObject("{\"created\":{\"type\":\"date-time\"},\"code\":{\"type\":\"int64\"}}", "",
+	                                             "");
+	const auto view = ofquack::ResolveRodsView("m", "B", "v", {"code", "label", "uom", "secret", "hidden", "created", "nowhere"},
+	                                           {child, parent});
+	CHECK(view.fields.size() == 2);
+	CHECK(view.fields[0].name == "code" && view.fields[0].type == "string" && !view.fields[0].nullable);
+	CHECK(view.fields[1].name == "created" && view.fields[1].type == "date-time");
+	CHECK(view.key == std::vector<std::string>({"code"}));
+	// A key part that may be NULL orders nothing reliably; an alternate key may.
+	const auto nullable = ofquack::ParseRodsObject(
+	    "{\"id\":{\"type\":\"int64\"},\"code\":{\"type\":\"string\",\"nullable\":false}}",
+	    "{\"$primary\":[\"id\"],\"zAlt\":[\"id\",\"code\"],\"byCode\":[\"code\"]}", "");
+	CHECK(ofquack::ResolveRodsView("m", "B", "v", {"id", "code"}, {nullable}).key == std::vector<std::string>({"code"}));
+	CHECK(ofquack::ResolveRodsView("m", "B", "v", {"id"}, {nullable}).key.empty());
+	// Two names DuckDB cannot tell apart.
+	const auto cased = ofquack::ParseRodsObject("{\"a\":{\"type\":\"string\"},\"A\":{\"type\":\"string\"}}", "", "");
+	CHECK(Throws([&]() { ofquack::ResolveRodsView("m", "B", "v", {"a", "A"}, {cased}); }));
+}
+
+void TestRodsCatalogSql() {
+	CHECK(ofquack::RodsDeploymentSql("https://h.example.com").find(
+	          "d.namespace = 'https://h.example.com' AND d.defaulted = 'Y' AND d.status = 'ACTIVE'") != std::string::npos);
+	const auto sql = ofquack::RodsViewSql("https://h.example.com", "42", "a_b");
+	CHECK(sql.find("c.namespace = 'https://h.example.com' AND c.deployment_id = 42") != std::string::npos);
+	CHECK(Throws([]() { ofquack::RodsViewSql("o", "1 OR 1=1", "v"); }));
+	CHECK(sql.find("LIKE 'build/model/self/modules/%/businessObjects/%/views/a\\_b' ESCAPE '\\'") != std::string::npos);
+	CHECK(ofquack::RodsViewSql("o", "1", "m.B.v").find("c.path = 'build/model/self/modules/m/businessObjects/B/views/v'") !=
+	      std::string::npos);
+	CHECK(Throws([]() { ofquack::RodsViewSql("o", "1", "x' OR 1=1 --"); }));
+	CHECK(Throws([]() { ofquack::RodsViewSql("o", "1", "a.b"); }));
+	CHECK(ofquack::RodsObjectSql("o", "1", "m", "B").find("c.metadata_type = 'BusinessObject' AND c.path = 'build/model/self/modules/m/businessObjects/B/bo'") !=
+	      std::string::npos);
+	std::string module, object, view;
+	CHECK(ofquack::SplitRodsViewPath("build/model/self/modules/m/businessObjects/B/views/v", module, object, view));
+	CHECK(module == "m" && object == "B" && view == "v");
+	CHECK(!ofquack::SplitRodsViewPath("build/model/self/modules/m/businessObjects/B/bo", module, object, view));
+	CHECK(ofquack::ValidRodsPod("abc-1_2") && !ofquack::ValidRodsPod("a:b") && !ofquack::ValidRodsPod(""));
+	CHECK(ofquack::RodsScope("p1") == "urn:opc:resource:fusion:p1:boss/");
+}
+
+void TestTokenCollectionScriptAsksForBossOnlyWithAScope() {
+	const auto plain = ofquack::TokenCollectionScript();
+	CHECK(plain.find("const bossScope = \"\";") != std::string::npos);
+	const auto with = ofquack::TokenCollectionScript("urn:opc:resource:fusion:p1:boss/");
+	CHECK(with.find("const bossScope = \"urn:opc:resource:fusion:p1:boss/\";") != std::string::npos);
+	CHECK(with.find("scopesfq=") != std::string::npos);
+}
+
 struct TestCase {
 	const char *name;
 	void (*run)();
@@ -2217,6 +2353,12 @@ const TestCase TESTS[] = {
     {"endpoint normalisation", TestEndpointNormalisation},
     {"default login url", TestDefaultLoginUrl},
     {"token collection script", TestTokenCollectionScript},
+    {"token collection script asks for boss only with a scope", TestTokenCollectionScriptAsksForBossOnlyWithAScope},
+    {"rods request matches the checked shape", TestRodsRequestMatchesTheCheckedShape},
+    {"rods request without filter reads the view", TestRodsRequestWithoutFilterReadsTheView},
+    {"rods rows are read by name", TestRodsRowsAreReadByName},
+    {"rods view resolves through its objects", TestRodsViewResolvesThroughItsObjects},
+    {"rods catalog sql", TestRodsCatalogSql},
     {"breaker opens after consecutive failures", TestBreakerOpensAfterConsecutiveFailures},
     {"breaker resets on success", TestBreakerResetsOnSuccess},
     {"breaker probes after recovery window", TestBreakerProbesAfterRecoveryWindow},

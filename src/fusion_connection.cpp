@@ -6,6 +6,7 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "ofquack/error_codes.hpp"
 #include "ofquack/host_throttle.hpp"
+#include "ofquack/rods.hpp"
 #include "ofquack/token_cache.hpp"
 
 #include <algorithm>
@@ -308,6 +309,14 @@ ofquack::FusionConfig ResolveFusionConfig(ClientContext &context, const named_ar
 		options.sso.login_url = SecretString(secret, "sso_login_url");
 		options.sso.chrome_path = SecretString(secret, "chrome_path");
 		options.sso.profile_dir = SecretString(secret, "chrome_profile_dir");
+		const auto boss_pod = SecretString(secret, "boss_pod");
+		if (!boss_pod.empty()) {
+			// It goes into the scope the token relay is asked for.
+			if (!ofquack::ValidRodsPod(boss_pod)) {
+				throw InvalidInputException("BOSS_POD '%s' is not a pod name: letters, digits, - and _ only", boss_pod);
+			}
+			options.sso.boss_scope = ofquack::RodsScope(boss_pod);
+		}
 		const auto use_temp_profile = secret.TryGetValue("use_temp_profile");
 		if (!use_temp_profile.IsNull()) {
 			options.sso.use_temp_profile = use_temp_profile.GetValue<bool>();

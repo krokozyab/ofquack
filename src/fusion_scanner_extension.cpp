@@ -9,6 +9,7 @@
 #include "ofquack/fusion_catalog.hpp"
 #include "ofquack/function_docs.hpp"
 #include "ofquack/metadata_functions.hpp"
+#include "ofquack/rods_function.hpp"
 #include "ofquack/sso_functions.hpp"
 
 #include <curl/curl.h>
@@ -62,6 +63,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterFusionMetadataFunctions(loader);
 	RegisterFusionCatalog(loader);
 	RegisterFusionSsoFunctions(loader);
+	RegisterFusionRodsFunction(loader);
 }
 
 void FusionScannerExtension::Load(ExtensionLoader &loader) {

@@ -1,5 +1,6 @@
 #include "ofquack/transport.hpp"
 
+#include "ofquack/errors.hpp"
 #include "ofquack/soap_transport.hpp"
 
 namespace ofquack {
@@ -7,6 +8,10 @@ namespace ofquack {
 const RequestContext &RequestContext::None() {
 	static const RequestContext none {nullptr, 0, nullptr};
 	return none;
+}
+
+std::string FusionTransport::ExtractRods(const std::string &, const RequestContext &) {
+	throw PermanentError("This transport does not read RODS");
 }
 
 namespace {

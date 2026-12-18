@@ -39,6 +39,8 @@ set(EXTENSION_SOURCES
         src/metadata_functions.cpp
         src/fusion_catalog.cpp
         src/fusion_filter.cpp
+        src/rods.cpp
+        src/rods_function.cpp
         src/proc.cpp
         src/jwt.cpp
         src/token_cache.cpp
@@ -115,6 +117,7 @@ if(FUSION_SCANNER_BUILD_TESTS)
                  test/cpp/pure_test.cpp
                  src/soap_envelope.cpp
                  src/report_call.cpp
+                 src/rods.cpp
                  src/json_report.cpp
                  src/xml_report.cpp
                  src/error_decoder.cpp

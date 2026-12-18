@@ -302,6 +302,47 @@ describe the table with. Add a predicate that matches something, or wrap the
 query so that it always returns a row.
 
 
+## Business object views (RODS, experimental)
+
+### `oracle_fusion_rods(view)`
+
+Reads a Fusion business object view, the kind Data Extraction lists
+(`journalLinesExtract`, `unitsOfMeasureExtract`, …), through BOSS
+(`/api/boss/extraction/extract`) instead of BI Publisher. The view's fields and
+key come from Oracle's own BOSS metadata, read once per process through the report.
+
+```sql
+CREATE SECRET fusion (TYPE oracle_fusion, PROVIDER browser, ENDPOINT …, REPORT_PATH …,
+                      BOSS_POD '<pod>');
+SELECT * FROM fusion_scanner_sso_login();   -- collects the BOSS token too
+SELECT journalHeaderId, periodName
+FROM oracle_fusion_rods('journalLinesExtract')
+WHERE periodName = 'Dec-26' AND accountingDate >= DATE '2026-12-01';
+```
+
+- **`BOSS_POD`** is the Primary audience of *Oracle BOSS Cloud (Spectra)* in the
+  environment's identity domain (`urn:opc:resource:fusion:<pod>:boss`), not the
+  first label of the host. Finding it needs an identity domain administrator.
+- **Browser sign-in only.** The token relay gives a BOSS token only to a page with a
+  live Fusion session, so the token cannot be renewed without one: when it
+  expires, run `fusion_scanner_sso_login(force := true)` again.
+  `fusion_scanner_sso_status()` shows when (`boss_expires_at`).
+- A view's name alone, or `module.businessObject.view` when several modules have it.
+- **Sent to BOSS:** the columns read, and `=`/`IN` on text, `=`, `<`, `<=`, `>`,
+  `>=`, `IN` (and so `BETWEEN`) on whole numbers and dates. Everything else is
+  applied by DuckDB.
+- **Pages** of 5,000 rows ordered by the view's key (its primary key, else the first
+  alternate key whose fields are all read and never NULL). A view with no usable
+  key is read in one page, and a full one is an error rather than a partial result.
+- **`count(*)` reads every row**: it is not sent to BOSS yet. On a view of millions
+  of rows, count with a filter, or not at all.
+- A value of another form than its field's type (a fraction for a whole number,
+  text for a boolean) is an error, not a rounded or guessed value.
+- **Types:** int64/int32 → BIGINT, double → DOUBLE, date → DATE, date-time →
+  TIMESTAMPTZ, boolean → BOOLEAN; string and big-decimal → VARCHAR (no DECIMAL
+  holds every scale). Fields of other types, translatable fields and fields
+  readable only within their module are left out.
+
 ## Attaching Fusion as a schema
 
 ### `ATTACH 'secret' AS name (TYPE oracle_fusion, …)`

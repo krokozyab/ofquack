@@ -17,6 +17,7 @@
 #include "duckdb/planner/table_filter_set.hpp"
 #include "ofquack/oauth.hpp"
 #include "ofquack/report_call.hpp"
+#include "ofquack/rods.hpp"
 #include "ofquack/metadata_fetch.hpp"
 #include "ofquack/metadata_queries.hpp"
 #include "ofquack/fusion_catalog.hpp"
@@ -4169,6 +4170,165 @@ void TestCachedTokenIsUsedForQueries() {
 	ofquack::TokenCache::Get().Clear();
 }
 
+
+// ---------------------------------------------------------------------------
+// RODS
+
+//! Answers the BOSS dictionary through the report and reads through BOSS:
+//! journalLinesExtract over a JournalLine that inherits accountingDate.
+class RodsTransport : public FusionTransport {
+public:
+	RodsTransport(Script &script_p, int total_rows_p, bool repeat_p = false)
+	    : script(script_p), total_rows(total_rows_p), repeat(repeat_p) {
+	}
+
+	std::string Execute(const std::string &sql, const RequestContext &) override {
+		script.executed_sql.push_back(sql);
+		std::string row;
+		if (sql.find("fnd_boss_deployments") != std::string::npos) {
+			row = "&lt;ID&gt;42&lt;/ID&gt;";
+		} else if (sql.find("'BusinessView'") != std::string::npos) {
+			row = "&lt;P&gt;build/model/self/modules/oraErp/businessObjects/JournalLine/views/journalLinesExtract&lt;/P&gt;"
+			      "&lt;F&gt;{\"journalHeaderId\":{},\"periodName\":{},\"accountingDate\":{},\"lineLabel\":{}}&lt;/F&gt;";
+		} else if (sql.find("JournalLine/bo'") != std::string::npos) {
+			row = "&lt;F&gt;{\"journalHeaderId\":{\"type\":\"int64\",\"nullable\":false},\"periodName\":{\"type\":"
+			      "\"string\"},\"lineLabel\":{\"type\":\"string\",\"dataStoreMapping\":{\"rdbms\":{\"translatable\":"
+			      "true}}}}&lt;/F&gt;&lt;K&gt;{\"$primary\":[\"journalHeaderId\"]}&lt;/K&gt;"
+			      "&lt;I&gt;{\"from\":{\"module\":\"oraBase\",\"businessObject\":\"Line\"}}&lt;/I&gt;";
+		} else if (sql.find("Line/bo'") != std::string::npos) {
+			row = "&lt;F&gt;{\"accountingDate\":{\"type\":\"date\"}}&lt;/F&gt;";
+		}
+		return MakeSoapResponse(MakeReportXML("&lt;ROWSET&gt;&lt;ROW&gt;" + row + "&lt;/ROW&gt;&lt;/ROWSET&gt;"));
+	}
+
+	std::string ExtractRods(const std::string &body, const RequestContext &) override {
+		script.executed_sql.push_back(body);
+		int offset = 0;
+		const auto at = body.find(" OFFSET ");
+		if (at != std::string::npos) {
+			offset = std::atoi(body.c_str() + at + 8);
+		}
+		const auto returns = [&](const char *name) {
+			return body.find(std::string("{\"name\":\"") + name + "\"") != std::string::npos;
+		};
+		std::string rows;
+		for (int i = offset; i < std::min(offset + 5000, total_rows); i++) {
+			std::string object;
+			const auto add = [&](const std::string &member) {
+				object += (object.empty() ? "" : ",") + member;
+			};
+			if (returns("journalHeaderId")) {
+				add("\"journalHeaderId\":" + std::to_string(repeat ? 7 : i));
+			}
+			if (returns("periodName")) {
+				add(i % 2 ? "\"periodName\":\"Dec-26\"" : "\"periodName\":null");
+			}
+			if (returns("accountingDate")) {
+				add("\"accountingDate\":\"2026-12-0" + std::to_string(1 + i % 9) + "\"");
+			}
+			rows += (rows.empty() ? "" : ",") + std::string("{") + object + "}";
+		}
+		return "[" + rows + "]";
+	}
+
+private:
+	Script &script;
+	int total_rows;
+	bool repeat;
+};
+
+void StoreBossToken() {
+	ofquack::TokenCache::Get().Store(ofquack::RodsTokenKey("fusion.example.com"), std::string(60, 'b'), "", 3600);
+}
+
+//! Columns come from the object chain, filters go to BOSS in the checked form,
+//! and what BOSS is not sent DuckDB applies.
+void TestRodsReadSendsWhatBossCanApply() {
+	StoreBossToken();
+	Script script;
+	auto installed = ScopedTransportFactory(
+	    [&script](const FusionConfig &) { return std::make_shared<RodsTransport>(script, 20); });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+
+	auto described = RunQuery(connection, "DESCRIBE SELECT * FROM oracle_fusion_rods('journalLinesExtract')");
+	// The translatable field is left out; the inherited date is not.
+	CHECK(described->RowCount() == 3);
+	CHECK(described->GetValue(1, 0).ToString() == "BIGINT");
+	CHECK(described->GetValue(0, 2).ToString() == "accountingDate");
+	CHECK(described->GetValue(1, 2).ToString() == "DATE");
+
+	script.executed_sql.clear();
+	auto result = RunQuery(connection, "SELECT journalHeaderId FROM oracle_fusion_rods('journalLinesExtract') "
+	                                   "WHERE periodName = 'Dec-26' AND accountingDate >= DATE '2026-12-05' "
+	                                   "AND journalHeaderId % 3 = 0 ORDER BY 1");
+	const auto &body = script.executed_sql.back();
+	CHECK(body.find("u.periodNameValue = :s1") != std::string::npos);
+	CHECK(body.find("\"parameters\":{\"s1\":\"Dec-26\"}") != std::string::npos);
+	CHECK(body.find("u.accountingDateValue >= DATE '2026-12-05'") != std::string::npos);
+	CHECK(body.find("%") == std::string::npos);
+	CHECK(body.find("ORDER BY u.journalHeaderIdValue") != std::string::npos);
+	// The fake ignores the WHERE it was sent, so only what stayed with DuckDB
+	// filters here: multiples of 3.
+	std::vector<int64_t> ids;
+	for (idx_t row = 0; row < result->RowCount(); row++) {
+		ids.push_back(result->GetValue(0, row).GetValue<int64_t>());
+	}
+	CHECK(ids == std::vector<int64_t>({0, 3, 6, 9, 12, 15, 18}));
+	ofquack::TokenCache::Get().Clear();
+}
+
+//! Pages follow the key; a scan reads them all.
+void TestRodsPagesByKey() {
+	StoreBossToken();
+	Script script;
+	auto installed = ScopedTransportFactory(
+	    [&script](const FusionConfig &) { return std::make_shared<RodsTransport>(script, 10003); });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	auto result = RunQuery(connection, "SELECT count(*), count(DISTINCT journalHeaderId) FROM "
+	                                   "oracle_fusion_rods('journalLinesExtract')");
+	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 10003);
+	CHECK(result->GetValue(1, 0).GetValue<int64_t>() == 10003);
+	size_t reads = 0;
+	for (const auto &request : script.executed_sql) {
+		reads += request.find("\"viewQueries\"") != std::string::npos;
+	}
+	CHECK(reads == 3);
+	ofquack::TokenCache::Get().Clear();
+}
+
+//! A key that repeats within a page orders nothing: an error, not a result.
+void TestRodsRepeatedKeyIsAnError() {
+	StoreBossToken();
+	Script script;
+	auto installed = ScopedTransportFactory(
+	    [&script](const FusionConfig &) { return std::make_shared<RodsTransport>(script, 3, true); });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	auto result = connection.Query("SELECT * FROM oracle_fusion_rods('journalLinesExtract')");
+	CHECK(result->HasError());
+	CHECK(result->GetError().find("repeats a row") != std::string::npos);
+	ofquack::TokenCache::Get().Clear();
+}
+
+void TestRodsWithoutBossTokenSaysHowToSignIn() {
+	ofquack::TokenCache::Get().Clear();
+	Script script;
+	auto installed = ScopedTransportFactory(
+	    [&script](const FusionConfig &) { return std::make_shared<RodsTransport>(script, 1); });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	auto result = connection.Query("SELECT * FROM oracle_fusion_rods('journalLinesExtract')");
+	CHECK(result->HasError());
+	CHECK(result->GetError().find("BOSS_POD") != std::string::npos);
+	CHECK(script.executed_sql.empty());
+}
+
 struct TestCase {
 	const char *name;
 	void (*run)();
@@ -4298,6 +4458,10 @@ const TestCase TESTS[] = {
     {"sso status never prints the token", TestSsoStatusNeverPrintsTheToken},
     {"sso logout discards the token", TestSsoLogoutDiscardsTheToken},
     {"cached token is used for queries", TestCachedTokenIsUsedForQueries},
+    {"rods read sends what boss can apply", TestRodsReadSendsWhatBossCanApply},
+    {"rods pages by key", TestRodsPagesByKey},
+    {"rods without boss token says how to sign in", TestRodsWithoutBossTokenSaysHowToSignIn},
+    {"rods repeated key is an error", TestRodsRepeatedKeyIsAnError},
 };
 
 } // namespace

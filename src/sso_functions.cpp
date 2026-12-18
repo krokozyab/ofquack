@@ -7,6 +7,7 @@
 #include "ofquack/function_docs.hpp"
 #include "ofquack/host_throttle.hpp"
 #include "ofquack/jwt.hpp"
+#include "ofquack/rods.hpp"
 #include "ofquack/sso_functions.hpp"
 #include "ofquack/token_cache.hpp"
 
@@ -94,7 +95,9 @@ unique_ptr<FunctionData> SsoLoginBind(ClientContext &context, TableFunctionBindI
 		const auto entry = input.named_parameters.find("force");
 		return entry != input.named_parameters.end() && !entry->second.IsNull() && entry->second.GetValue<bool>();
 	}();
-	if (!force && existing.Valid() && !ofquack::TokenCache::Get().ShouldRefresh(host)) {
+	const bool boss_missing = !settings.boss_scope.empty() &&
+	                          !ofquack::TokenCache::Get().Lookup(ofquack::RodsTokenKey(host)).Valid();
+	if (!force && !boss_missing && existing.Valid() && !ofquack::TokenCache::Get().ShouldRefresh(host)) {
 		auto bind_data = make_uniq<SsoBindData>();
 		bind_data->rows.push_back({Value(host),
 		                           existing.subject.empty() ? Value(LogicalType::VARCHAR) : Value(existing.subject),
@@ -114,6 +117,17 @@ unique_ptr<FunctionData> SsoLoginBind(ClientContext &context, TableFunctionBindI
 	}
 
 	ofquack::TokenCache::Get().Store(host, result.access_token, result.refresh_token, result.expires_in_seconds);
+	if (!settings.boss_scope.empty()) {
+		if (result.boss_token.size() < 50) {
+			throw IOException(WithErrorCode(ofquack::error_code::NOT_SIGNED_IN),
+			                  "Signed in, but the token relay gave no BOSS token for " + settings.boss_scope +
+			                      " (HTTP " + result.boss_status +
+			                      "). Check BOSS_POD: it is the Primary audience of Oracle BOSS Cloud in the identity "
+			                      "domain, not the first label of the host");
+		}
+		ofquack::TokenCache::Get().Store(ofquack::RodsTokenKey(host), result.boss_token, "",
+		                                 result.boss_expires_in_seconds);
+	}
 	const auto stored = ofquack::TokenCache::Get().Lookup(host);
 
 	auto bind_data = make_uniq<SsoBindData>();
@@ -148,12 +162,14 @@ unique_ptr<FunctionData> SsoStatusBind(ClientContext &context, TableFunctionBind
 		                           token.subject.empty() ? Value(LogicalType::VARCHAR) : Value(token.subject),
 		                           TimestampFromEpoch(token.expires_at_epoch),
 		                           Value::BOOLEAN(ofquack::TokenCache::Get().ShouldRefresh(host)),
-		                           Value::BIGINT(token.Valid() ? token.expires_at_epoch - NowEpochSeconds() : 0)});
+		                           Value::BIGINT(token.Valid() ? token.expires_at_epoch - NowEpochSeconds() : 0),
+		                           TimestampFromEpoch(
+		                               ofquack::TokenCache::Get().Lookup(ofquack::RodsTokenKey(host)).expires_at_epoch)});
 	}
 
-	names = {"host", "have_token", "subject", "expires_at", "should_refresh", "expires_in_seconds"};
-	return_types = {LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::VARCHAR,
-	                LogicalType::TIMESTAMP, LogicalType::BOOLEAN, LogicalType::BIGINT};
+	names = {"host", "have_token", "subject", "expires_at", "should_refresh", "expires_in_seconds", "boss_expires_at"};
+	return_types = {LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::VARCHAR, LogicalType::TIMESTAMP,
+	                LogicalType::BOOLEAN,  LogicalType::BIGINT,  LogicalType::TIMESTAMP};
 	return std::move(bind_data);
 }
 
@@ -165,6 +181,7 @@ unique_ptr<FunctionData> SsoLogoutBind(ClientContext &context, TableFunctionBind
 
 	const auto had_token = ofquack::TokenCache::Get().Lookup(host).Valid();
 	ofquack::TokenCache::Get().Forget(host);
+	ofquack::TokenCache::Get().Forget(ofquack::RodsTokenKey(host));
 
 	auto bind_data = make_uniq<SsoBindData>();
 	bind_data->rows.push_back({Value(host), Value::BOOLEAN(had_token)});

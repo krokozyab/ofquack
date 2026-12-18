@@ -61,6 +61,12 @@ public:
 		at++;
 		return c;
 	}
+	std::optional<std::string> ReadAnyValue() {
+		return ReadValue();
+	}
+	bool StartsWithEnd() const {
+		return at >= text.size();
+	}
 	bool StartsWith(const std::string &token) const {
 		return text.compare(at, token.size(), token) == 0;
 	}
@@ -91,8 +97,13 @@ public:
 	}
 	using Object = std::vector<std::pair<std::string, std::optional<std::string>>>;
 
+	//! Per member ReadObject read last: s string, n number, b boolean, z null,
+	//! o object or array.
+	std::vector<char> kinds;
+
 	//! One JSON object as column and text, a NULL as no text.
 	Object ReadObject() {
+		kinds.clear();
 		Object object;
 		Expect("{");
 		SkipSpace();
@@ -105,6 +116,7 @@ public:
 			SkipSpace();
 			Expect(":");
 			SkipSpace();
+			kinds.push_back(Kind(Peek()));
 			auto value = ReadValue();
 			object.emplace_back(std::move(name), std::move(value));
 			SkipSpace();
@@ -119,6 +131,23 @@ public:
 	}
 
 private:
+	static char Kind(char first) {
+		switch (first) {
+		case '"':
+			return 's';
+		case '{':
+		case '[':
+			return 'o';
+		case 'n':
+			return 'z';
+		case 't':
+		case 'f':
+			return 'b';
+		default:
+			return 'n';
+		}
+	}
+
 	std::optional<std::string> ReadValue() {
 		switch (Peek()) {
 		case '"':
@@ -348,6 +377,52 @@ ParsedReport ParseJsonReport(const std::string &payload) {
 		report.truncated_at_bytes = payload.size();
 	}
 	return report;
+}
+
+std::vector<std::pair<std::string, std::optional<std::string>>> ReadJsonObject(const std::string &text,
+                                                                               std::vector<char> *kinds) {
+	const auto start = text.find_first_not_of(" \t\r\n");
+	try {
+		Cursor cursor(text, start == std::string::npos ? text.size() : start);
+		auto object = cursor.ReadObject();
+		if (kinds) {
+			*kinds = cursor.kinds;
+		}
+		cursor.SkipSpace();
+		if (cursor.StartsWithEnd()) {
+			return object;
+		}
+		cursor.Fail("the end of the object");
+	} catch (const UnexpectedEnd &) {
+		throw std::runtime_error("Malformed JSON: it ends inside an object");
+	}
+}
+
+std::vector<std::optional<std::string>> ReadJsonArray(const std::string &text) {
+	const auto start = text.find_first_not_of(" \t\r\n");
+	std::vector<std::optional<std::string>> values;
+	try {
+		Cursor cursor(text, start == std::string::npos ? text.size() : start);
+		cursor.Expect("[");
+		cursor.SkipSpace();
+		if (cursor.Accept("]")) {
+			return values;
+		}
+		for (;;) {
+			cursor.SkipSpace();
+			values.push_back(cursor.ReadAnyValue());
+			cursor.SkipSpace();
+			const char c = cursor.Next();
+			if (c == ']') {
+				return values;
+			}
+			if (c != ',') {
+				cursor.Fail("',' or ']'");
+			}
+		}
+	} catch (const UnexpectedEnd &) {
+		throw std::runtime_error("Malformed JSON: it ends inside an array");
+	}
 }
 
 std::string OracleNumberText(const std::string &token) {

@@ -469,6 +469,36 @@ layer 2: it knows libcurl and `TokenCache`, nothing of DuckDB.
 BI Publisher accepts a client credentials token are unknown. Deferred from the JDBC driver:
 provider classes and extra form parameters.
 
+## RODS
+
+`oracle_fusion_rods(view)` (`src/rods.cpp` layer 1, `src/rods_function.cpp` adapter), ported from
+the JDBC driver's RODS schema (`core/RodsSql.kt`, `RodsQueries.kt`, `RodsDictionary.kt`): business
+object views read through BOSS `POST /api/boss/extraction/extract` (`FusionTransport::ExtractRods`,
+its own HttpClient, no BI Publisher cookie). Load-bearing, each checked live by the JDBC driver:
+
+- The BOSS token comes only from `/fscmRestApi/tokenrelay?scopesfq=<RodsScope(BOSS_POD)>` in a page
+  with a live Fusion session: `fusion_scanner_sso_login()` collects it beside the Fusion token
+  (`TokenCache` key `RodsTokenKey(host)`). No renewal without a browser: expiry means a new sign-in.
+- The request shape: fields through `fieldAliases` (`<field>Value`), a filtered read through a
+  `namedSelects` entry, text and numbers as `:sN` parameters, a date only inline as
+  `DATE 'yyyy-mm-dd'` (BOSS answered 500 to every parameter form). Text only by `=`/`IN`.
+- Always ask a whole page (5,000) even for a small read: a small FETCH got a plan that timed out (504).
+- Pages are ordered by the view's `$primary` key, else the first alternate key by name, all parts read
+  and non-null; a keyless read that fills a page is an error; a repeated key, in the page or from the one
+  before, is an error.
+- A value is checked against its wire type before the cast (`ParseRodsRows`): DuckDB's cast rounds
+  `12.5` into a BIGINT and reads `"12"` as one.
+- Exactly one ACTIVE, defaulted deployment per origin (`RodsDeploymentSql`), trusted for an hour; the
+  described views are cached under it, so a Fusion update's new deployment is read anew.
+- Fields with `accessModifier` other than public or readable `module` are never asked (BOSS refused the
+  whole read); translatable ones neither (a whole read came back empty).
+- The catalog: `FND_BOSS_DEPLOYMENT_CACHE` of the one ACTIVE, defaulted deployment whose namespace is
+  `https://<host>`; a view's fields from its BusinessView, described by the nearest BusinessObject up
+  `$.inherits.from` (≤ 10).
+
+**Not verified live in this extension**; not done: an `ATTACH` schema, a view listing, OAuth tokens
+for BOSS, pushing `count(*)`.
+
 ## Still outstanding
 
 - primary keys and foreign keys are fetched by `metadata_fetch` but not surfaced as constraints

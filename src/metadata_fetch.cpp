@@ -157,6 +157,10 @@ int TypePriority(const std::string &type) {
 
 } // namespace
 
+ParsedReport RunMetadataQuery(FusionTransport &transport, const RequestContext &context, const std::string &sql) {
+	return QueryReport(transport, context, sql);
+}
+
 std::vector<TableInfo> FetchTables(FusionTransport &transport, const RequestContext &context, const std::string &schema,
                                    const std::vector<std::string> &types, uint64_t page_size, int64_t *expected_out) {
 	const auto rows_per_page = page_size > 0 ? page_size : metadata::TABLE_LIST_PAGE_SIZE;

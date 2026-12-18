@@ -106,6 +106,10 @@ public:
 	//! end of the data. Starting over is how that is told apart.
 	virtual void ResetSession() {
 	}
+
+	//! Posts one RODS extraction request (see rods.hpp) to BOSS with the BOSS
+	//! token the browser sign-in obtained, and returns the 200 body.
+	virtual std::string ExtractRods(const std::string &body, const RequestContext &context);
 };
 
 using TransportFactory = std::function<std::shared_ptr<FusionTransport>(const FusionConfig &)>;

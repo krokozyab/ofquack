@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ofquack/transport.hpp"
+#include "ofquack/xml_report.hpp"
 
 #include <cstdint>
 #include <string>
@@ -25,6 +26,9 @@ struct ColumnInfo {
 	bool nullable = true;
 	std::string remarks;
 };
+
+//! Runs one dictionary statement and returns its rows, its failures made readable.
+ParsedReport RunMetadataQuery(FusionTransport &transport, const RequestContext &context, const std::string &sql);
 
 //! Lists tables and views. Cost: one request per TABLE_LIST_PAGE_SIZE rows, plus
 //! the independent count and the confirmed terminal page.

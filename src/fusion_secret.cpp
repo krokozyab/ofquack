@@ -42,7 +42,7 @@ unique_ptr<BaseSecret> CreateFusionSecretFromBrowser(ClientContext &, CreateSecr
 		secret->TrySetValue(key, input);
 	}
 	for (const auto &key : {"sso_login_url", "chrome_path", "chrome_profile_dir", "use_temp_profile",
-	                        "sso_timeout_seconds"}) {
+	                        "sso_timeout_seconds", "boss_pod"}) {
 		secret->TrySetValue(key, input);
 	}
 	secret->redact_keys = {"password", "token"};
@@ -110,6 +110,7 @@ void RegisterFusionSecrets(ExtensionLoader &loader) {
 	browser_provider.named_parameters["chrome_profile_dir"] = LogicalType::VARCHAR;
 	browser_provider.named_parameters["use_temp_profile"] = LogicalType::BOOLEAN;
 	browser_provider.named_parameters["sso_timeout_seconds"] = LogicalType::UBIGINT;
+	browser_provider.named_parameters["boss_pod"] = LogicalType::VARCHAR;
 	loader.RegisterFunction(std::move(browser_provider));
 
 	CreateSecretFunction oauth_provider;

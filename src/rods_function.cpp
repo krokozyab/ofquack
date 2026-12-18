@@ -1,0 +1,502 @@
+#include "ofquack/rods_function.hpp"
+
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "ofquack/errors.hpp"
+#include "ofquack/function_docs.hpp"
+#include "ofquack/fusion_connection.hpp"
+#include "ofquack/fusion_filter.hpp"
+#include "ofquack/host_throttle.hpp"
+#include "ofquack/json_util.hpp"
+#include "ofquack/metadata_cache.hpp"
+#include "ofquack/metadata_fetch.hpp"
+#include "ofquack/rods.hpp"
+#include "ofquack/token_cache.hpp"
+
+#include <chrono>
+#include <map>
+#include <mutex>
+#include <set>
+
+namespace duckdb {
+
+namespace {
+
+//! An IN list longer than this stays with DuckDB.
+constexpr idx_t MAX_RODS_IN_LIST = 1000;
+//! How far up its parents a business object's fields are looked for.
+constexpr idx_t MAX_RODS_INHERITANCE = 10;
+
+LogicalType RodsLogicalType(const string &wire) {
+	if (wire == "int64" || wire == "int32") {
+		return LogicalType::BIGINT;
+	}
+	if (wire == "double" || wire == "float") {
+		return LogicalType::DOUBLE;
+	}
+	if (wire == "date") {
+		return LogicalType::DATE;
+	}
+	if (wire == "date-time") {
+		return LogicalType::TIMESTAMP_TZ;
+	}
+	if (wire == "boolean") {
+		return LogicalType::BOOLEAN;
+	}
+	// string, and big-decimal: no DECIMAL holds every scale BOSS may send.
+	return LogicalType::VARCHAR;
+}
+
+string Origin(const ofquack::FusionConfig &config) {
+	return "https://" + StringUtil::Lower(ofquack::HostOf(config.endpoint));
+}
+
+ofquack::RequestContext RodsContext(ClientContext &context, const string &principal) {
+	ofquack::RequestContext request_context;
+	request_context.is_cancelled = [&context]() {
+		return context.IsInterrupted();
+	};
+	PinTo(request_context, principal);
+	return request_context;
+}
+
+string Cell(const ofquack::ReportRow &row, const char *column) {
+	const auto found = row.find(column);
+	return found == row.end() ? string() : found->second;
+}
+
+//! How long the deployment found is trusted: a Fusion update brings a new one.
+constexpr int64_t RODS_DEPLOYMENT_TTL_SECONDS = 3600;
+
+int64_t NowSeconds() {
+	return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
+	    .count();
+}
+
+//! The one active default BOSS deployment of the origin; none or several is an
+//! error, never a guess.
+string RodsDeployment(ofquack::FusionTransport &transport, const ofquack::RequestContext &request_context,
+                      const string &cache_key, const string &origin) {
+	static std::mutex lock;
+	static std::map<string, std::pair<string, int64_t>> found;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		const auto at = found.find(cache_key);
+		if (at != found.end() && NowSeconds() - at->second.second < RODS_DEPLOYMENT_TTL_SECONDS) {
+			return at->second.first;
+		}
+	}
+	std::set<string> ids;
+	for (const auto &row : ofquack::RunMetadataQuery(transport, request_context, ofquack::RodsDeploymentSql(origin)).rows) {
+		ids.insert(Cell(row, "ID"));
+	}
+	if (ids.size() != 1) {
+		throw ofquack::PermanentError("RODS: " + std::to_string(ids.size()) +
+		                              " active default BOSS deployments for " + origin + ", where one was expected");
+	}
+	std::lock_guard<std::mutex> guard(lock);
+	found[cache_key] = {*ids.begin(), NowSeconds()};
+	return *ids.begin();
+}
+
+//! The view's fields from Oracle's BOSS metadata: a few dictionary requests,
+//! held for the life of the process under the deployment they came from.
+ofquack::RodsView DescribeRodsView(ofquack::FusionTransport &transport, const ofquack::RequestContext &request_context,
+                                   const string &cache_key, const string &origin, const string &name) {
+	static std::mutex lock;
+	static std::map<string, ofquack::RodsView> described;
+	const auto deployment = RodsDeployment(transport, request_context, cache_key, origin);
+	const auto key = cache_key + "\n" + deployment + "\n" + name;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		const auto found = described.find(key);
+		if (found != described.end()) {
+			return found->second;
+		}
+	}
+	const auto views =
+	    ofquack::RunMetadataQuery(transport, request_context, ofquack::RodsViewSql(origin, deployment, name)).rows;
+	if (views.empty()) {
+		throw ofquack::PermanentError("RODS: no view '" + name + "' in the active BOSS deployment of " + origin);
+	}
+	if (views.size() > 1) {
+		string paths;
+		for (const auto &row : views) {
+			paths += "\n  " + Cell(row, "P");
+		}
+		throw ofquack::PermanentError("RODS: several modules have a view '" + name +
+		                              "'; name it as module.businessObject.view:" + paths);
+	}
+	string module, business_object, view;
+	if (!ofquack::SplitRodsViewPath(Cell(views[0], "P"), module, business_object, view)) {
+		throw ofquack::PermanentError("RODS: a view path of an unexpected shape: " + Cell(views[0], "P"));
+	}
+	const auto names = ofquack::RodsViewFieldNames(Cell(views[0], "F"));
+	std::vector<ofquack::RodsObject> chain;
+	std::set<std::pair<string, string>> seen;
+	std::pair<string, string> at {module, business_object};
+	while (chain.size() < MAX_RODS_INHERITANCE && seen.insert(at).second) {
+		const auto rows =
+		    ofquack::RunMetadataQuery(transport, request_context, ofquack::RodsObjectSql(origin, deployment, at.first, at.second))
+		        .rows;
+		if (rows.empty()) {
+			break;
+		}
+		chain.push_back(ofquack::ParseRodsObject(Cell(rows[0], "F"), Cell(rows[0], "K"), Cell(rows[0], "I")));
+		if (!chain.back().inherits) {
+			break;
+		}
+		at = *chain.back().inherits;
+	}
+	auto resolved = ofquack::ResolveRodsView(module, business_object, view, names, chain);
+	if (resolved.fields.empty()) {
+		throw ofquack::PermanentError("RODS: view '" + name + "' has no field this extension reads");
+	}
+	std::lock_guard<std::mutex> guard(lock);
+	described[key] = resolved;
+	return resolved;
+}
+
+struct RodsBindData : public TableFunctionData {
+	ofquack::FusionConfig config;
+	string principal;
+	ofquack::RodsView view;
+	vector<FusionColumn> columns;
+};
+
+//! A BQL operand, or false when the value is not one BOSS is sent.
+bool RodsOperand(const Value &value, const ofquack::RodsField &field, vector<std::pair<string, string>> &parameters,
+                 idx_t first_parameter, string &out) {
+	if (value.IsNull()) {
+		return false;
+	}
+	const auto name = "s" + std::to_string(first_parameter + parameters.size());
+	if (field.type == "string") {
+		const auto text = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
+		// Oracle keeps '' as NULL; what BOSS does with it is not known.
+		if (text.empty()) {
+			return false;
+		}
+		parameters.emplace_back(name, ofquack::json::QuoteString(text));
+		out = ":" + name;
+		return true;
+	}
+	if (field.type == "int64" || field.type == "int32") {
+		if (!value.type().IsIntegral()) {
+			return false;
+		}
+		parameters.emplace_back(name, value.ToString());
+		out = ":" + name;
+		return true;
+	}
+	if (field.type == "date" && value.type().id() == LogicalTypeId::DATE) {
+		// BOSS answered 500 to every parameter form of a date; only this one works.
+		const auto text = value.ToString();
+		if (text.size() != 10 || text[4] != '-' || text[7] != '-' ||
+		    !std::all_of(text.begin(), text.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)) || c == '-'; })) {
+			return false;
+		}
+		out = "DATE '" + text + "'";
+		return true;
+	}
+	return false;
+}
+
+bool IsColumn(const Expression &expression) {
+	return expression.GetExpressionClass() == ExpressionClass::BOUND_REF &&
+	       expression.Cast<BoundReferenceExpression>().Index() == 0;
+}
+
+//! One predicate on one field as BQL over u.<field>Value, or false.
+bool TranslateRods(const Expression &expression, const ofquack::RodsField &field,
+                   vector<std::pair<string, string>> &parameters, idx_t first_parameter, string &out) {
+	const auto column = "u." + ofquack::RodsAlias(field.name);
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    BoundComparisonExpression::IsComparison(expression)) {
+		const auto &comparison = expression.Cast<BoundFunctionExpression>();
+		const auto &left = BoundComparisonExpression::Left(comparison);
+		const auto &right = BoundComparisonExpression::Right(comparison);
+		if (!IsColumn(left) || right.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+			return false;
+		}
+		string op;
+		switch (comparison.GetExpressionType()) {
+		case ExpressionType::COMPARE_EQUAL:
+			op = "=";
+			break;
+		case ExpressionType::COMPARE_LESSTHAN:
+			op = "<";
+			break;
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+			op = "<=";
+			break;
+		case ExpressionType::COMPARE_GREATERTHAN:
+			op = ">";
+			break;
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			op = ">=";
+			break;
+		default:
+			return false;
+		}
+		// Text orders by a collation BOSS does not say; only equality is exact.
+		if (field.type == "string" && op != "=") {
+			return false;
+		}
+		string operand;
+		if (!RodsOperand(right.Cast<BoundConstantExpression>().GetValue(), field, parameters, first_parameter,
+		                 operand)) {
+			return false;
+		}
+		out = column + " " + op + " " + operand;
+		return true;
+	}
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+	    expression.GetExpressionType() == ExpressionType::COMPARE_IN) {
+		const auto &children = expression.Cast<BoundOperatorExpression>().GetChildren();
+		if (children.size() < 2 || children.size() > MAX_RODS_IN_LIST + 1 || !IsColumn(*children[0])) {
+			return false;
+		}
+		string values;
+		for (idx_t index = 1; index < children.size(); index++) {
+			string operand;
+			if (children[index]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+			    !RodsOperand(children[index]->Cast<BoundConstantExpression>().GetValue(), field, parameters,
+			                 first_parameter, operand)) {
+				return false;
+			}
+			values += (values.empty() ? "" : ", ") + operand;
+		}
+		out = column + " IN (" + values + ")";
+		return true;
+	}
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+	    expression.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		string combined;
+		for (const auto &child : expression.Cast<BoundConjunctionExpression>().GetChildren()) {
+			string piece;
+			if (!TranslateRods(*child, field, parameters, first_parameter, piece)) {
+				return false;
+			}
+			combined += (combined.empty() ? "" : " AND ") + piece;
+		}
+		out = combined;
+		return !combined.empty();
+	}
+	return false;
+}
+
+struct RodsScanState : public GlobalTableFunctionState {
+	ofquack::RodsRead read;
+	//! Per output column, its position in read.columns; -1 for a row id.
+	vector<int64_t> output;
+	unique_ptr<Expression> local_filter;
+	std::shared_ptr<ofquack::FusionTransport> transport;
+	std::vector<std::vector<std::optional<string>>> page;
+	idx_t position = 0;
+	idx_t offset = 0;
+	bool done = false;
+	std::set<string> previous_keys;
+	vector<idx_t> key_positions;
+	idx_t row_id = 0;
+
+	idx_t MaxThreads() const override {
+		return 1;
+	}
+};
+
+unique_ptr<FunctionData> RodsBind(ClientContext &context, TableFunctionBindInput &input,
+                                  vector<LogicalType> &return_types, vector<Identifier> &names) {
+	if (input.inputs.empty() || input.inputs[0].IsNull()) {
+		throw BinderException("oracle_fusion_rods needs a view name");
+	}
+	const auto name = StringValue::Get(input.inputs[0]);
+	FusionScanOptions options;
+	auto bind_data = make_uniq<RodsBindData>();
+	bind_data->config = ResolveFusionConfig(context, input.named_parameters, options);
+	RequireUsableCredentials(bind_data->config);
+	const auto host = ofquack::HostOf(bind_data->config.endpoint);
+	if (!ofquack::TokenCache::Get().Lookup(ofquack::RodsTokenKey(host)).Valid()) {
+		throw IOException("No BOSS token is held for %s, or it has expired: set BOSS_POD on the secret and run "
+		                  "SELECT * FROM fusion_scanner_sso_login(force := true)",
+		                  host);
+	}
+	bind_data->principal = CachePrincipal(bind_data->config);
+	try {
+		auto transport = ofquack::CreateTransport(bind_data->config);
+		bind_data->view = DescribeRodsView(*transport, RodsContext(context, bind_data->principal),
+		                                   EndpointKey(bind_data->config, "rods", bind_data->principal),
+		                                   Origin(bind_data->config), name);
+	} catch (const ofquack::FusionError &error) {
+		ThrowFusionError(error);
+	}
+	for (const auto &field : bind_data->view.fields) {
+		names.emplace_back(field.name);
+		return_types.push_back(RodsLogicalType(field.type));
+		FusionColumn column;
+		column.name = field.name;
+		column.type = return_types.back();
+		column.type_from_dictionary = true;
+		bind_data->columns.push_back(column);
+	}
+	return std::move(bind_data);
+}
+
+unique_ptr<GlobalTableFunctionState> RodsInit(ClientContext &context, TableFunctionInitInput &input) {
+	const auto &bind_data = input.bind_data->Cast<RodsBindData>();
+	const auto &view = bind_data.view;
+	auto state = make_uniq<RodsScanState>();
+	state->read.view = &view;
+	const auto position_of = [&](const string &field) {
+		const auto at = std::find(state->read.columns.begin(), state->read.columns.end(), field);
+		if (at != state->read.columns.end()) {
+			return static_cast<int64_t>(at - state->read.columns.begin());
+		}
+		state->read.columns.push_back(field);
+		return static_cast<int64_t>(state->read.columns.size() - 1);
+	};
+	for (const auto id : input.column_ids) {
+		state->output.push_back(id < view.fields.size() ? position_of(view.fields[id].name) : -1);
+	}
+	if (state->read.columns.empty()) {
+		// COUNT(*) reads no field, but a read returns at least one.
+		position_of(view.fields[0].name);
+	}
+	state->read.by_key = !view.key.empty();
+	for (const auto &key : view.key) {
+		state->key_positions.push_back(static_cast<idx_t>(position_of(key)));
+	}
+	if (input.filters) {
+		auto &read = state->read;
+		auto split = SplitFusionFilters(
+		    *input.filters, bind_data.columns, input.column_ids,
+		    [&](const Expression &expression, const FusionColumn &column, string &out) {
+			    const auto *field = view.Field(column.name);
+			    vector<std::pair<string, string>> parameters;
+			    if (!field || !TranslateRods(expression, *field, parameters, read.parameters.size() + 1, out)) {
+				    return false;
+			    }
+			    read.parameters.insert(read.parameters.end(), parameters.begin(), parameters.end());
+			    read.where_fields.push_back(field->name);
+			    return true;
+		    });
+		read.where = std::move(split.where);
+		state->local_filter = std::move(split.local);
+	}
+	state->transport = ofquack::CreateTransport(bind_data.config);
+	return std::move(state);
+}
+
+void RodsFetchPage(ClientContext &context, const RodsBindData &bind_data, RodsScanState &state) {
+	const auto body = ofquack::BuildRodsRequest(state.read, state.offset, ofquack::RODS_PAGE_ROWS);
+	string response;
+	try {
+		response = state.transport->ExtractRods(body, RodsContext(context, bind_data.principal));
+		std::vector<std::string> types;
+		for (const auto &column : state.read.columns) {
+			types.push_back(bind_data.view.Field(column)->type);
+		}
+		state.page = ofquack::ParseRodsRows(response, state.read.columns, types);
+	} catch (const ofquack::FusionError &error) {
+		ThrowFusionError(error);
+	} catch (const std::runtime_error &error) {
+		throw IOException("RODS: BOSS answered something unreadable (%s): %s", error.what(), response.substr(0, 200));
+	}
+	state.position = 0;
+	state.offset += state.page.size();
+	if (state.page.size() < ofquack::RODS_PAGE_ROWS) {
+		state.done = true;
+	} else if (!state.read.by_key) {
+		// Pages of a read with no order may repeat and skip rows.
+		throw IOException("RODS: view '%s' has no key to page by, and its read filled a whole page of %llu rows, "
+		                  "so it may hold only part of the result. Narrow it with a filter",
+		                  bind_data.view.view, static_cast<unsigned long long>(ofquack::RODS_PAGE_ROWS));
+	}
+	std::set<string> keys;
+	for (const auto &row : state.read.by_key ? state.page : decltype(state.page)()) {
+		string key;
+		for (const auto position : state.key_positions) {
+			key += row[position].value_or("\x01") + '\x00';
+		}
+		if (state.previous_keys.count(key) != 0 || !keys.insert(key).second) {
+			throw IOException("RODS: a read of view '%s' repeats a row: its key does not order it",
+			                  bind_data.view.view);
+		}
+	}
+	state.previous_keys = std::move(keys);
+}
+
+void RodsScanRows(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	const auto &bind_data = data.bind_data->Cast<RodsBindData>();
+	auto &state = data.global_state->Cast<RodsScanState>();
+	if (state.position >= state.page.size()) {
+		if (state.done) {
+			return;
+		}
+		RodsFetchPage(context, bind_data, state);
+		if (state.page.empty()) {
+			return;
+		}
+	}
+	const auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.page.size() - state.position);
+	for (idx_t column = 0; column < output.ColumnCount(); column++) {
+		const auto source = state.output[column];
+		auto &vector = output.data[column];
+		const auto &type = vector.GetType();
+		for (idx_t row = 0; row < count; row++) {
+			if (source < 0) {
+				vector.SetValue(row, Value::BIGINT(static_cast<int64_t>(state.row_id + row)));
+				continue;
+			}
+			const auto &text = state.page[state.position + row][static_cast<size_t>(source)];
+			vector.SetValue(row, text ? Value(*text).DefaultCastAs(type) : Value(type));
+		}
+	}
+	output.SetChildCardinality(count);
+	state.position += count;
+	state.row_id += count;
+}
+
+void RodsScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<RodsScanState>();
+	while (true) {
+		RodsScanRows(context, data, output);
+		if (!state.local_filter || output.size() == 0) {
+			return;
+		}
+		ExpressionExecutor executor(context, *state.local_filter);
+		SelectionVector selection(STANDARD_VECTOR_SIZE);
+		const auto kept = executor.SelectExpression(output, selection);
+		if (kept == output.size()) {
+			return;
+		}
+		if (kept > 0) {
+			output.Slice(selection, kept);
+			return;
+		}
+		output.Reset();
+	}
+}
+
+} // namespace
+
+void RegisterFusionRodsFunction(ExtensionLoader &loader) {
+	TableFunction function("oracle_fusion_rods", {LogicalType::VARCHAR}, RodsScan, RodsBind, RodsInit);
+	function.projection_pushdown = true;
+	function.filter_pushdown = true;
+	AddFusionNamedParameters(function);
+	RegisterDocumented(loader, std::move(function), {"view"},
+	                   {"Reads a Fusion business object view (RODS) through BOSS, with the BOSS token the browser "
+	                    "sign-in got for the secret's BOSS_POD. Columns and filters it can are sent to BOSS.",
+	                    "SELECT * FROM oracle_fusion_rods('journalLinesExtract') WHERE periodName = 'Dec-26'",
+	                    {"oracle_fusion", "rods"}});
+}
+
+} // namespace duckdb
