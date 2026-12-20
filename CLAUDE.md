@@ -508,7 +508,15 @@ its own HttpClient, no BI Publisher cookie). Load-bearing, each checked live by 
 - The request shape: fields through `fieldAliases` (`<field>Value`), a filtered read through a
   `namedSelects` entry, text and numbers as `:sN` parameters, a date only inline as
   `DATE 'yyyy-mm-dd'` (BOSS answered 500 to every parameter form). Text only by `=`/`IN`.
-- Always ask a whole page (5,000) even for a small read: a small FETCH got a plan that timed out (504).
+- Always ask a whole page (5,000) even for a small read: a small FETCH got a plan that timed out (504). After a full
+  one ask `RODS_LARGE_PAGE_ROWS`: the cost is the request, not its rows. A large page that comes short is not trusted as
+  the end (BOSS may have a limit of its own); a 504 on one goes back to 5,000. A read that finds nothing is a 204.
+- A key of whole numbers is paged by seek (`RodsRead::after`), others by offset: at row 20,000,000 that was 0.25 s
+  against 2.25.
+- `PushRodsAggregate` answers the same optimizer rule as the Oracle scan's aggregates (`PushAggregate`), and
+  `SELECT DISTINCT`. A big-decimal is text in DuckDB, so only its cast to DECIMAL is computed, as `ROUND`; a date groups
+  by `TRUNC`. DuckDB has split `avg` into sum and count, and a lone `count(DISTINCT)` into a grouping, before the rule runs.
+  Checked live on dev1 (2026-12-20): each form equal to the same query with the push turned off.
 - Pages are ordered by the view's `$primary` key, else the first alternate key by name, all parts read
   and non-null; a keyless read that fills a page is an error; a repeated key, in the page or from the one
   before, is an error.
@@ -524,8 +532,7 @@ its own HttpClient, no BI Publisher cookie). Load-bearing, each checked live by 
 
 **Verified live on dev1** (2026-12-18): sign-in with the BOSS token, a view described and read, types,
 text `=`/`IN` and an inline date sent, a local filter, a count matching BI Publisher's; the
-`rods` schema listing 4,596 views and a join with `main`. Not done: OAuth tokens for BOSS,
-pushing `count(*)`.
+`rods` schema listing 4,596 views and a join with `main`. Not done: OAuth tokens for BOSS.
 
 The `rods` schema of an attached catalog (`MakeRodsViewGenerator`, `RemoteEntry`) exists only
 when the secret has `BOSS_POD`. Its listing is `oracle_fusion_rods_views()`'s, cached as a table

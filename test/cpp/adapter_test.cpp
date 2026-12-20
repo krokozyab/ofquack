@@ -4513,8 +4513,10 @@ void TestCachedTokenIsUsedForQueries() {
 //! journalLinesExtract over a JournalLine that inherits accountingDate.
 class RodsTransport : public FusionTransport {
 public:
-	RodsTransport(Script &script_p, int total_rows_p, bool repeat_p = false)
-	    : script(script_p), total_rows(total_rows_p), repeat(repeat_p) {
+	//! `cap`: the most rows it gives at once. `computed`: its answer to an aggregate.
+	RodsTransport(Script &script_p, int total_rows_p, bool repeat_p = false, int cap_p = 1000000,
+	              std::string computed_p = "")
+	    : script(script_p), total_rows(total_rows_p), repeat(repeat_p), cap(cap_p), computed(std::move(computed_p)) {
 	}
 
 	std::string Execute(const std::string &sql, const RequestContext &) override {
@@ -4530,10 +4532,10 @@ public:
 			row = "&lt;ID&gt;42&lt;/ID&gt;";
 		} else if (sql.find("'BusinessView'") != std::string::npos) {
 			row = "&lt;P&gt;build/model/self/modules/oraErp/businessObjects/JournalLine/views/journalLinesExtract&lt;/P&gt;"
-			      "&lt;F&gt;[\"journalHeaderId\",\"periodName\",\"accountingDate\",\"lineLabel\"]&lt;/F&gt;";
+			      "&lt;F&gt;[\"journalHeaderId\",\"periodName\",\"accountingDate\",\"lineLabel\",\"amount\"]&lt;/F&gt;";
 		} else if (sql.find("JournalLine/bo'") != std::string::npos) {
 			row = "&lt;F&gt;{\"journalHeaderId\":{\"type\":\"int64\",\"nullable\":false},\"periodName\":{\"type\":"
-			      "\"string\"},\"lineLabel\":{\"type\":\"string\",\"dataStoreMapping\":{\"rdbms\":{\"translatable\":"
+			      "\"string\"},\"amount\":{\"type\":\"big-decimal\"},\"lineLabel\":{\"type\":\"string\",\"dataStoreMapping\":{\"rdbms\":{\"translatable\":"
 			      "true}}}}&lt;/F&gt;&lt;K&gt;{\"$primary\":[\"journalHeaderId\"]}&lt;/K&gt;"
 			      "&lt;I&gt;{\"from\":{\"module\":\"oraBase\",\"businessObject\":\"Line\"}}&lt;/I&gt;";
 		} else if (sql.find("Line/bo'") != std::string::npos) {
@@ -4550,11 +4552,21 @@ public:
 		if (at != std::string::npos) {
 			offset = std::atoi(body.c_str() + at + 8);
 		}
+		if (body.find(" AS C0") != std::string::npos) {
+			return computed;
+		}
+		// The keys are the row numbers, so the rows after one start at the next.
+		const auto after = body.find("\"k1\":");
+		if (after != std::string::npos) {
+			offset = std::atoi(body.c_str() + after + 5) + 1;
+		}
+		const auto fetch = body.find(offset && after == std::string::npos ? "FETCH NEXT " : "FETCH FIRST ");
+		const auto asked = std::atoi(body.c_str() + fetch + (offset && after == std::string::npos ? 11 : 12));
 		const auto returns = [&](const char *name) {
 			return body.find(std::string("{\"name\":\"") + name + "\"") != std::string::npos;
 		};
 		std::string rows;
-		for (int i = offset; i < std::min(offset + 5000, total_rows); i++) {
+		for (int i = offset; i < std::min(offset + std::min(asked, cap), total_rows); i++) {
 			std::string object;
 			const auto add = [&](const std::string &member) {
 				object += (object.empty() ? "" : ",") + member;
@@ -4564,6 +4576,9 @@ public:
 			}
 			if (returns("periodName")) {
 				add(i % 2 ? "\"periodName\":\"Dec-26\"" : "\"periodName\":null");
+			}
+			if (returns("amount")) {
+				add("\"amount\":" + std::to_string(i) + ".5");
 			}
 			if (returns("accountingDate")) {
 				add("\"accountingDate\":\"2026-12-0" + std::to_string(1 + i % 9) + "\"");
@@ -4577,6 +4592,8 @@ private:
 	Script &script;
 	int total_rows;
 	bool repeat;
+	int cap;
+	std::string computed;
 };
 
 void StoreBossToken() {
@@ -4596,7 +4613,7 @@ void TestRodsReadSendsWhatBossCanApply() {
 
 	auto described = RunQuery(connection, "DESCRIBE SELECT * FROM oracle_fusion_rods('journalLinesExtract')");
 	// The translatable field is left out; the inherited date is not.
-	CHECK(described->RowCount() == 3);
+	CHECK(described->RowCount() == 4);
 	CHECK(described->GetValue(1, 0).ToString() == "BIGINT");
 	CHECK(described->GetValue(0, 2).ToString() == "accountingDate");
 	CHECK(described->GetValue(1, 2).ToString() == "DATE");
@@ -4638,10 +4655,105 @@ void TestRodsPagesByKey() {
 	for (const auto &request : script.executed_sql) {
 		reads += request.find("\"viewQueries\"") != std::string::npos;
 	}
+	// 5,000 rows, the 5,003 left of the 50,000 asked then, and nothing after them.
 	CHECK(reads == 3);
+	const auto &last = script.executed_sql.back();
+	CHECK(last.find("WHERE ((u.journalHeaderIdValue > :k1)) ORDER BY u.journalHeaderIdValue FETCH FIRST 5000 ROWS") !=
+	      std::string::npos);
+	CHECK(last.find("\"parameters\":{\"k1\":10002}") != std::string::npos);
+	CHECK(script.executed_sql[script.executed_sql.size() - 2].find("FETCH FIRST 50000 ROWS") != std::string::npos);
 	// Every page asked as whose BOSS token the read began with.
 	const auto boss = ofquack::TokenPrincipal(std::string(60, 'b'));
 	CHECK(!script.subjects.empty() && script.subjects.back() == boss);
+	ofquack::TokenCache::Get().Clear();
+}
+
+//! A large page cut by a limit of BOSS's own is not the end of the view.
+void TestRodsLargePageCutShortIsNotTheEnd() {
+	StoreBossToken();
+	Script script;
+	auto installed = ScopedTransportFactory([&script](const FusionConfig &) {
+		return std::make_shared<RodsTransport>(script, 31007, false, 6000);
+	});
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	// max of text is DuckDB's to compute, so the rows are read.
+	auto result = RunQuery(connection, "SELECT count(*), sum(journalHeaderId), max(periodName) FROM "
+	                                   "oracle_fusion_rods('journalLinesExtract')");
+	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 31007);
+	CHECK(result->GetValue(1, 0).GetValue<int64_t>() == int64_t(31006) * 31007 / 2);
+	ofquack::TokenCache::Get().Clear();
+}
+
+//! What BOSS computes as DuckDB would goes to it as one request; the rest reads the rows.
+void TestRodsAggregatesGoToBoss() {
+	StoreBossToken();
+	Script script;
+	std::string computed;
+	auto installed = ScopedTransportFactory([&](const FusionConfig &) {
+		return std::make_shared<RodsTransport>(script, 20, false, 1000000, computed);
+	});
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	const auto run = [&](const std::string &select, const std::string &rest, const std::string &answer) {
+		computed = answer;
+		script.executed_sql.clear();
+		return RunQuery(connection, "SELECT " + select + " FROM oracle_fusion_rods('journalLinesExtract') " + rest);
+	};
+	const auto sent = [&](const std::string &part) {
+		return script.executed_sql.back().find(part) != std::string::npos;
+	};
+
+	auto result = run("count(*)", "WHERE periodName = 'Dec-26'", "[{\"C0\":689602}]");
+	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 689602);
+	CHECK(sent("\"select\":\"SELECT COUNT(*) AS C0 FROM rodsRows u WHERE u.periodNameValue = :s1\""));
+
+	result = run("count(*)", "", "[{\"C0\":7}]");
+	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 7 && sent("SELECT COUNT(*) AS C0 FROM rodsRows u\""));
+
+	// A big-decimal is text until it is cast, and DuckDB rounds in the cast. avg is
+	// a sum and a count by the time the optimizer is done.
+	result = run("sum(amount::DECIMAL(18,2)), avg(amount::DECIMAL(18,2)), max(accountingDate), sum(journalHeaderId)", "",
+	             "[{\"C0\":6856133437.83,\"C1\":\"2026-12-09\",\"C2\":932157759758000000000000000,\"C3\":2}]");
+	CHECK(sent("SUM(ROUND(u.amountValue, 2)) AS C0, MAX(u.accountingDateValue) AS C1, SUM(u.journalHeaderIdValue) AS C2, "
+	           "COUNT(ROUND(u.amountValue, 2)) AS C3"));
+	CHECK(result->GetValue(0, 0).ToString() == "6856133437.83");
+	CHECK(result->GetValue(1, 0).ToString() == "3428066718.915");
+	CHECK(result->GetValue(2, 0).ToString() == "2026-12-09");
+	CHECK(result->GetValue(3, 0).ToString() == "932157759758000000000000000");
+
+	result = run("accountingDate, periodName, count(*) AS n", "GROUP BY ALL HAVING n > 2 ORDER BY n DESC",
+	             "[{\"C0\":\"2026-12-01\",\"C1\":null,\"C2\":3},{\"C0\":\"2026-12-01\",\"C1\":\"Dec-26\",\"C2\":5},"
+	             "{\"C0\":\"2026-12-02\",\"C1\":\"Dec-26\",\"C2\":1}]");
+	CHECK(sent("GROUP BY TRUNC(u.accountingDateValue), u.periodNameValue ORDER BY TRUNC(u.accountingDateValue), "
+	           "u.periodNameValue FETCH FIRST 5000 ROWS ONLY"));
+	CHECK(result->RowCount() == 2 && result->GetValue(2, 0).GetValue<int64_t>() == 5 && result->GetValue(1, 1).IsNull());
+
+	result = run("DISTINCT periodName", "ORDER BY 1", "[{\"C0\":\"B\"},{\"C0\":\"A\"}]");
+	CHECK(sent("SELECT u.periodNameValue AS C0 FROM rodsRows u GROUP BY u.periodNameValue"));
+	CHECK(result->RowCount() == 2 && result->GetValue(0, 0).ToString() == "A");
+	result = run("count(DISTINCT periodName)", "", "[{\"C0\":\"A\"},{\"C0\":null},{\"C0\":\"B\"}]");
+	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 2);
+	auto explained = RunQuery(connection, "EXPLAIN SELECT count(*) FROM oracle_fusion_rods('journalLinesExtract')");
+	CHECK(explained->GetValue(1, 0).ToString().find("COUNT(*) AS C0") != std::string::npos);
+
+	// Left with DuckDB: a filter BOSS is not sent, text order, a cast that may fail
+	// quietly, a sum of doubles, a sample.
+	for (const auto &query : std::vector<std::pair<std::string, std::string>> {
+	         {"count(*)", "WHERE journalHeaderId % 3 = 0"},
+	         {"max(periodName)", ""},
+	         {"min(TRY_CAST(amount AS DECIMAL(18,2)))", ""},
+	         {"sum(amount::DOUBLE)", ""},
+	         {"count(*) FILTER (WHERE journalHeaderId > 3)", ""},
+	         {"count(*)", "USING SAMPLE 5 ROWS"}}) {
+		run(query.first, query.second, "not to be asked");
+		CHECK(!sent(" AS C0"));
+	}
+	// More rows than the one an aggregate has is no result.
+	computed = "[{\"C0\":1},{\"C0\":2}]";
+	CHECK(connection.Query("SELECT count(*) FROM oracle_fusion_rods('journalLinesExtract')")->HasError());
 	ofquack::TokenCache::Get().Clear();
 }
 
@@ -5077,8 +5189,10 @@ void TestRodsSchemaInAnAttachedCatalog() {
 	ofquack::TokenCache::Get().Store("fusion.example.com", "aaa.bbb.ccc", "", 3600);
 	StoreBossToken();
 	Script script;
-	auto installed = ScopedTransportFactory(
-	    [&script](const FusionConfig &) { return std::make_shared<RodsTransport>(script, 20); });
+	auto installed = ScopedTransportFactory([&script](const FusionConfig &) {
+		return std::make_shared<RodsTransport>(script, 20, false, 1000000,
+		                                       "[{\"C0\":20,\"C1\":\"2026-12-09\"}]");
+	});
 	DuckDB db(nullptr);
 	Connection connection(db);
 	RunQuery(connection, "CREATE SECRET r (TYPE oracle_fusion, PROVIDER browser, ENDPOINT "
@@ -5093,6 +5207,7 @@ void TestRodsSchemaInAnAttachedCatalog() {
 	auto counted = RunQuery(connection, "SELECT count(*), max(accountingDate) FROM f.rods.journalLinesExtract "
 	                                    "WHERE periodName = 'Dec-26'");
 	CHECK(counted->GetValue(0, 0).GetValue<int64_t>() == 20);
+	CHECK(script.executed_sql.back().find("COUNT(*) AS C0") != std::string::npos);
 	CHECK(script.executed_sql.back().find("u.periodNameValue = :s1") != std::string::npos);
 	// EXPLAIN shows the BOSS request with the filter it carries.
 	auto explained = RunQuery(connection, "EXPLAIN SELECT journalHeaderId FROM f.rods.journalLinesExtract WHERE periodName = 'Dec-26'");
@@ -5109,7 +5224,7 @@ void TestRodsSchemaInAnAttachedCatalog() {
 	CHECK(bql.find("Not read: lineLabel (translatable)") != std::string::npos);
 	// Its fields are the view's now.
 	auto described = RunQuery(connection, "DESCRIBE f.rods.journalLinesExtract");
-	CHECK(described->RowCount() == 3);
+	CHECK(described->RowCount() == 4);
 	// A name the listing does not hold is no view, and does not become one.
 	CHECK(connection.Query("SELECT * FROM f.rods.journalLinesExtrakt")->HasError());
 	auto still = RunQuery(connection, "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'f' AND "
@@ -5351,6 +5466,8 @@ const TestCase TESTS[] = {
     {"cached token is used for queries", TestCachedTokenIsUsedForQueries},
     {"rods read sends what boss can apply", TestRodsReadSendsWhatBossCanApply},
     {"rods pages by key", TestRodsPagesByKey},
+    {"rods large page cut short is not the end", TestRodsLargePageCutShortIsNotTheEnd},
+    {"rods aggregates go to boss", TestRodsAggregatesGoToBoss},
     {"rods without boss token says how to sign in", TestRodsWithoutBossTokenSaysHowToSignIn},
     {"rods repeated key is an error", TestRodsRepeatedKeyIsAnError},
     {"text filters go only to varchar2", TestTextFiltersGoOnlyToVarchar2},

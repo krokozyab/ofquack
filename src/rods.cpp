@@ -379,6 +379,21 @@ std::string RodsRequestParameters(const std::string &request) {
 	           : request.substr(open, close - open);
 }
 
+//! u's rows past `after` in key order: BQL compares no row values, so k1 > a OR (k1 = a AND k2 > b).
+static std::string SeekAfter(const std::vector<std::string> &key, const std::vector<std::string> &after,
+                             std::vector<std::pair<std::string, std::string>> &parameters) {
+	std::string seek;
+	std::string equal;
+	for (size_t i = 0; i < key.size(); i++) {
+		const auto column = "u." + RodsAlias(key[i]);
+		const auto name = "k" + std::to_string(i + 1);
+		parameters.emplace_back(name, after.at(i));
+		seek += (seek.empty() ? "" : " OR ") + std::string("(") + equal + column + " > :" + name + ")";
+		equal += column + " = :" + name + " AND ";
+	}
+	return seek;
+}
+
 std::string BuildRodsRequest(const RodsRead &read, uint64_t offset, uint64_t limit) {
 	const auto &view = *read.view;
 	std::vector<std::string> fields;
@@ -387,8 +402,10 @@ std::string BuildRodsRequest(const RodsRead &read, uint64_t offset, uint64_t lim
 			fields.push_back(name);
 		}
 	};
-	for (const auto &name : read.columns) {
-		add(name);
+	if (read.items.empty()) {
+		for (const auto &name : read.columns) {
+			add(name);
+		}
 	}
 	for (const auto &name : read.where_fields) {
 		add(name);
@@ -397,6 +414,10 @@ std::string BuildRodsRequest(const RodsRead &read, uint64_t offset, uint64_t lim
 		for (const auto &name : view.key) {
 			add(name);
 		}
+	}
+	if (fields.empty()) {
+		// COUNT(*) names no field, but a view is asked for at least one.
+		add(view.fields.at(0).name);
 	}
 	std::string aliases;
 	for (const auto &name : fields) {
@@ -409,7 +430,7 @@ std::string BuildRodsRequest(const RodsRead &read, uint64_t offset, uint64_t lim
 	// A filtered read goes through a named select: the form checked with parameters.
 	std::string from = std::string(VIEW_KEY) + " t";
 	std::string t = "t";
-	if (!read.where.empty()) {
+	if (!read.where.empty() || !read.items.empty() || !read.after.empty()) {
 		std::string all;
 		for (const auto &name : fields) {
 			all += (all.empty() ? "" : ", ") + std::string("t.") + RodsAlias(name);
@@ -421,32 +442,50 @@ std::string BuildRodsRequest(const RodsRead &read, uint64_t offset, uint64_t lim
 	}
 	std::string items;
 	std::string returned;
-	for (const auto &name : read.columns) {
-		items += (items.empty() ? "" : ", ") + t + "." + RodsAlias(name) + " AS " + name;
+	std::string order;
+	for (size_t i = 0; i < read.columns.size(); i++) {
+		const auto &name = read.columns[i];
+		const auto item = read.items.empty() ? RodsItem {t + "." + RodsAlias(name), view.Field(name)->type} : read.items[i];
+		items += (items.empty() ? "" : ", ") + item.bql + " AS " + name;
 		returned += (returned.empty() ? "" : ",") + std::string("{\"name\":") + json::QuoteString(name) +
-		            ",\"type\":" + json::QuoteString(view.Field(name)->type) + "}";
+		            ",\"type\":" + json::QuoteString(item.type) + "}";
+		if (i < read.groups) {
+			order += (order.empty() ? "" : ", ") + item.bql;
+		}
 	}
 	auto select = "SELECT " + items + " FROM " + from;
-	if (!read.where.empty()) {
-		select += " WHERE " + read.where;
+	auto parameters = read.parameters;
+	auto where = read.where;
+	if (!read.after.empty()) {
+		where += (where.empty() ? "(" : " AND (") + SeekAfter(view.key, read.after, parameters) + ")";
+	}
+	if (!where.empty()) {
+		select += " WHERE " + where;
+	}
+	if (read.groups > 0) {
+		select += " GROUP BY " + order;
 	}
 	if (read.by_key) {
-		std::string order;
 		for (const auto &name : view.key) {
 			order += (order.empty() ? "" : ", ") + t + "." + RodsAlias(name);
 		}
+	}
+	if (!order.empty()) {
 		select += " ORDER BY " + order;
 	}
-	select += offset == 0 ? " FETCH FIRST " + std::to_string(limit) + " ROWS ONLY"
+	// An aggregate without groups is one row: nothing to page.
+	if (read.items.empty() || read.groups > 0) {
+		select += offset == 0 ? " FETCH FIRST " + std::to_string(limit) + " ROWS ONLY"
 	                      : " OFFSET " + std::to_string(offset) + " ROWS FETCH NEXT " + std::to_string(limit) +
 	                            " ROWS ONLY";
+	}
 	body += ",\"select\":" + json::QuoteString(select) + ",\"return\":[" + returned + "]";
-	if (!read.parameters.empty()) {
-		std::string parameters;
-		for (const auto &parameter : read.parameters) {
-			parameters += (parameters.empty() ? "" : ",") + json::QuoteString(parameter.first) + ":" + parameter.second;
+	if (!parameters.empty()) {
+		std::string written;
+		for (const auto &parameter : parameters) {
+			written += (written.empty() ? "" : ",") + json::QuoteString(parameter.first) + ":" + parameter.second;
 		}
-		body += ",\"parameters\":{" + parameters + "}";
+		body += ",\"parameters\":{" + written + "}";
 	}
 	return body + "}";
 }

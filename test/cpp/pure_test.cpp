@@ -2223,6 +2223,26 @@ void TestRodsRequestMatchesTheCheckedShape() {
 	      "{\"s1\":\"Dec-26\"}}");
 }
 
+//! The next page of a two-part key, beside a filter: the shape checked live.
+void TestRodsRequestSeeksAfterTheLastKey() {
+	auto view = JournalLines();
+	view.fields.push_back({"lineNumber", "int64", false});
+	view.key = {"journalHeaderId", "lineNumber"};
+	ofquack::RodsRead read;
+	read.view = &view;
+	read.columns = {"journalHeaderId", "lineNumber"};
+	read.where = "u.periodNameValue = :s1";
+	read.where_fields = {"periodName"};
+	read.parameters = {{"s1", "\"Dec-26\""}};
+	read.by_key = true;
+	read.after = {"7", "12"};
+	const auto body = ofquack::BuildRodsRequest(read, 0, 50000);
+	CHECK(body.find("WHERE u.periodNameValue = :s1 AND ((u.journalHeaderIdValue > :k1) OR (u.journalHeaderIdValue = :k1 "
+	                "AND u.lineNumberValue > :k2)) ORDER BY u.journalHeaderIdValue, u.lineNumberValue FETCH FIRST 50000 "
+	                "ROWS ONLY") != std::string::npos);
+	CHECK(body.find("\"parameters\":{\"s1\":\"Dec-26\",\"k1\":7,\"k2\":12}") != std::string::npos);
+}
+
 void TestRodsRequestWithoutFilterReadsTheView() {
 	const auto view = JournalLines();
 	ofquack::RodsRead read;
@@ -2987,6 +3007,7 @@ const TestCase TESTS[] = {
     {"token collection script asks for boss only with a scope", TestTokenCollectionScriptAsksForBossOnlyWithAScope},
     {"rods request matches the checked shape", TestRodsRequestMatchesTheCheckedShape},
     {"rods request without filter reads the view", TestRodsRequestWithoutFilterReadsTheView},
+    {"rods request seeks after the last key", TestRodsRequestSeeksAfterTheLastKey},
     {"last request is kept", TestLastRequestIsKept},
     {"carriage returns only in result text", TestCarriageReturnsOnlyInResultText},
     {"review 16 parsers", TestReview16Parsers},

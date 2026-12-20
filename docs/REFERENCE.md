@@ -351,11 +351,19 @@ never queried shows a placeholder column.
 - **Sent to BOSS:** the columns read, and `=`/`IN` on text, `=`, `<`, `<=`, `>`,
   `>=`, `IN` (and so `BETWEEN`) on whole numbers and dates. Everything else is
   applied by DuckDB.
-- **Pages** of 5,000 rows ordered by the view's key (its primary key, else the first
-  alternate key whose fields are all read and never NULL). A view with no usable
-  key is read in one page, and a full one is an error rather than a partial result.
-- **`count(*)` reads every row**: it is not sent to BOSS yet. On a view of millions
-  of rows, count with a filter, or not at all.
+- **Pages** ordered by the view's key (its primary key, else the first alternate key
+  whose fields are all read and never NULL): 5,000 rows first, then up to 50,000, fewer
+  for a read of many columns. A key of whole numbers is followed by its values, any other
+  by offset. A view with no usable key is read in one page, and a full one is an error
+  rather than a partial result.
+- **Aggregates are computed by BOSS**, so a count of 23 million rows takes about two
+  seconds: `count`, `sum`, `avg`, `min`, `max`, `count(DISTINCT …)`, `GROUP BY` text,
+  whole numbers and dates, and `SELECT DISTINCT` of those. Amounts (big-decimal) arrive
+  as text, so cast them: `sum(accountedDr::DECIMAL(18,2))`.
+- **Aggregates that still read every row:** `min`/`max` of text, `TRY_CAST`, a sum of
+  doubles, `FILTER (WHERE …)`, `count(DISTINCT …)` beside other aggregates or groups, and
+  any query with a filter BOSS is not sent. `EXPLAIN` shows which it is.
+  `SET fusion_scanner_aggregate_pushdown = false` turns the sending off.
 - A value of another form than its field's type (a fraction for a whole number,
   text for a boolean) is an error, not a rounded or guessed value.
 - **Types:** int64/int32 → BIGINT, double → DOUBLE, date → DATE, date-time →

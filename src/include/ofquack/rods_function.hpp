@@ -9,6 +9,18 @@ namespace duckdb {
 
 class ExtensionLoader;
 
+//! One group key or aggregate the optimizer asks a scan to have computed.
+struct PushedItem {
+	//! The aggregate's name; empty for a group key.
+	string function;
+	//! The scan's column it is of; none for count_star.
+	column_t column = DConstants::INVALID_INDEX;
+	//! What the query casts that column to first, or INVALID.
+	LogicalType cast = LogicalType::INVALID;
+	//! What it returns.
+	LogicalType type;
+};
+
 //! oracle_fusion_rods(view): a RODS view read through BOSS (see rods.hpp).
 void RegisterFusionRodsFunction(ExtensionLoader &loader);
 
@@ -19,6 +31,12 @@ void ForgetRodsMetadata(const ofquack::FusionConfig &config, const string &princ
 //! The one active default BOSS deployment of the secret's environment (an id),
 //! or an exception saying why there is none.
 string RodsDeploymentOf(ClientContext &context, const ofquack::FusionConfig &config, const string &principal);
+
+//! The bind data of a read whose rows are `items` (group keys first) as BOSS
+//! computes them over what a RODS scan would read; null when it is no RODS
+//! scan, or BOSS would not compute them exactly as DuckDB does.
+unique_ptr<FunctionData> PushRodsAggregate(const FunctionData &bind_data, const vector<column_t> &column_ids,
+                                           optional_ptr<TableFilterSet> filters, const vector<PushedItem> &items);
 
 //! Works out the first BOSS request of a RODS scan for EXPLAIN and keeps it in
 //! its bind data; false when the bind data is no RODS scan's.

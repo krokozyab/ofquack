@@ -6,10 +6,14 @@
 #include "duckdb/catalog/duck_catalog.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
@@ -17,6 +21,7 @@
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
@@ -1542,83 +1547,63 @@ bool CatalogColumnsSurviveInvalidationForTesting(ClientContext &context) {
 
 namespace {
 
-//! Follows a column binding down through projections that pass columns on
-//! unchanged, to a column of the scan.
-bool ResolveToScanColumn(const vector<LogicalProjection *> &projections, const LogicalGet &get, ColumnBinding binding,
-                         column_t &column) {
-	for (const auto *projection : projections) {
-		if (binding.table_index != projection->table_index) {
+//! Follows an expression down through projections that pass columns on
+//! unchanged, or cast them once, to a column of the scan.
+bool ResolveToScanColumn(const vector<LogicalProjection *> &projections, const LogicalGet &get,
+                         const Expression &expression, PushedItem &item) {
+	const auto *current = &expression;
+	for (idx_t level = 0;; level++) {
+		if (BoundCastExpression::IsCast(*current)) {
+			const auto &cast = current->Cast<BoundFunctionExpression>();
+			if (item.cast.id() != LogicalTypeId::INVALID || BoundCastExpression::IsTryCast(cast)) {
+				return false;
+			}
+			item.cast = cast.GetReturnType();
+			current = &BoundCastExpression::Child(cast);
+		}
+		if (current->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
 			return false;
 		}
-		const auto &expression = projection->GetExpression(binding);
-		if (expression.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		const auto binding = current->Cast<BoundColumnRefExpression>().Binding();
+		if (level < projections.size()) {
+			if (binding.table_index != projections[level]->table_index) {
+				return false;
+			}
+			current = &projections[level]->GetExpression(binding);
+			continue;
+		}
+		const auto &column_ids = get.GetColumnIds();
+		const auto position = binding.column_index.GetIndex();
+		if (binding.table_index != get.table_index || position >= column_ids.size() || column_ids[position].HasChildren()) {
 			return false;
 		}
-		binding = expression.Cast<BoundColumnRefExpression>().Binding();
+		item.column = column_ids[position].GetPrimaryIndex();
+		return true;
 	}
-	if (binding.table_index != get.table_index) {
-		return false;
-	}
-	const auto &column_ids = get.GetColumnIds();
-	const auto position = binding.column_index.GetIndex();
-	if (position >= column_ids.size() || column_ids[position].HasChildren()) {
-		return false;
-	}
-	column = column_ids[position].GetPrimaryIndex();
-	return true;
 }
 
 bool ExactNumber(const LogicalType &type) {
 	return type.IsIntegral() || type.id() == LogicalTypeId::DECIMAL;
 }
 
-void PushAggregate(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &op, ColumnBindingReplacer &replacer) {
-	auto &aggregate = op->Cast<LogicalAggregate>();
-	if (!aggregate.grouping_functions.empty() || aggregate.grouping_sets.size() > 1 ||
-	    (aggregate.grouping_sets.size() == 1 && aggregate.grouping_sets[0].size() != aggregate.groups.size())) {
-		return;
-	}
-	vector<LogicalProjection *> projections;
-	auto *node = aggregate.children[0].get();
-	while (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		projections.push_back(&node->Cast<LogicalProjection>());
-		node = node->children[0].get();
-	}
-	if (node->type != LogicalOperatorType::LOGICAL_GET) {
-		return;
-	}
-	auto &get = node->Cast<LogicalGet>();
-	auto *bind = get.bind_data ? dynamic_cast<FusionCatalogScanBindData *>(get.bind_data.get()) : nullptr;
-	if (!bind || !bind->pushed_sql.empty() || get.extra_info.sample_options ||
-	    (get.dynamic_filters && get.dynamic_filters->HasFilters())) {
-		return;
-	}
-	vector<column_t> scanned;
-	for (const auto &id : get.GetColumnIds()) {
-		if (id.HasChildren()) {
-			return;
-		}
-		scanned.push_back(id.GetPrimaryIndex());
+//! The bind data of a scan whose rows are `items` (`groups` keys first) as
+//! Oracle computes them, or null when it would not do so exactly as DuckDB.
+unique_ptr<FunctionData> PushOracleAggregate(const FusionCatalogScanBindData &bind, const vector<column_t> &scanned,
+                                             optional_ptr<TableFilterSet> filters, const vector<PushedItem> &items,
+                                             idx_t groups) {
+	if (!bind.pushed_sql.empty()) {
+		return nullptr;
 	}
 	string where;
 	bool compares_text = false;
-	if (get.table_filters.HasFilters() || get.table_filters.HasMultiColumnFilters()) {
-		auto split = SplitFusionFilters(get.table_filters, bind->columns, scanned);
+	if (filters) {
+		auto split = SplitFusionFilters(*filters, bind.columns, scanned);
 		if (split.local) {
-			return;
+			return nullptr;
 		}
 		where = std::move(split.where);
 		compares_text = split.compares_text;
 	}
-	const auto resolve = [&](const Expression &expression) -> optional_ptr<const FusionColumn> {
-		column_t column;
-		if (expression.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
-		    !ResolveToScanColumn(projections, get, expression.Cast<BoundColumnRefExpression>().Binding(), column) ||
-		    column >= bind->columns.size() || !bind->columns[column].type_from_dictionary) {
-			return nullptr;
-		}
-		return &bind->columns[column];
-	};
 	vector<FusionColumn> columns;
 	string select_list;
 	string group_list;
@@ -1630,84 +1615,176 @@ void PushAggregate(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 		select_list += (select_list.empty() ? "" : ", ") + sql + " " + column.name;
 		columns.push_back(std::move(column));
 	};
-	for (const auto &group : aggregate.groups) {
-		const auto column = resolve(*group);
-		if (!column || column->type != group->GetReturnType()) {
-			return;
-		}
-		// Grouping needs only equality: by value for numbers and timestamps, by
-		// bytes for VARCHAR2 (CHAR pads; a double can merge distinct NUMBERs).
-		const auto &type = column->type;
-		const bool text = type.id() == LogicalTypeId::VARCHAR && IsVarchar2(column->oracle_type_name);
-		if ((!ExactNumber(type) && type.id() != LogicalTypeId::TIMESTAMP && !text) || column->lossy) {
-			return;
-		}
-		compares_text = compares_text || text;
-		const auto quoted = KeywordHelper::WriteQuotedAndEscaped(column->name, '"');
-		add(quoted, type);
-		group_list += (group_list.empty() ? "" : ", ") + quoted;
-	}
-	for (const auto &expression : aggregate.expressions) {
-		if (expression->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
-			return;
-		}
-		const auto &call = expression->Cast<BoundAggregateExpression>();
-		if (call.IsDistinct() || call.GetFilter() || call.GetOrderBys() || call.GetChildren().size() > 1) {
-			return;
-		}
-		const auto name = StringUtil::Lower(call.Function().GetName().GetIdentifierName());
-		const auto &wanted = call.GetReturnType();
-		if (name == "count_star" && call.GetChildren().empty()) {
+	for (const auto &item : items) {
+		const auto &name = item.function;
+		const auto &wanted = item.type;
+		if (name == "count_star") {
 			add("COUNT(*)", wanted);
 			continue;
 		}
-		if (call.GetChildren().size() != 1) {
-			return;
+		if (item.cast.id() != LogicalTypeId::INVALID || item.column >= bind.columns.size() ||
+		    !bind.columns[item.column].type_from_dictionary) {
+			return nullptr;
 		}
-		const auto column = resolve(*call.GetChildren()[0]);
-		if (!column) {
-			return;
-		}
-		const auto quoted = KeywordHelper::WriteQuotedAndEscaped(column->name, '"');
-		const auto &type = column->type;
-		if (name == "count" && wanted == LogicalType::BIGINT && ofquack::IsSortableOracleType(column->oracle_type_name) &&
+		const auto &column = bind.columns[item.column];
+		const auto &type = column.type;
+		const auto quoted = KeywordHelper::WriteQuotedAndEscaped(column.name, '"');
+		if (name.empty()) {
+			// Grouping needs only equality: by value for numbers and timestamps, by
+			// bytes for VARCHAR2 (CHAR pads; a double can merge distinct NUMBERs).
+			const bool text = type.id() == LogicalTypeId::VARCHAR && IsVarchar2(column.oracle_type_name);
+			if (type != wanted || (!ExactNumber(type) && type.id() != LogicalTypeId::TIMESTAMP && !text) || column.lossy) {
+				return nullptr;
+			}
+			compares_text = compares_text || text;
+			add(quoted, type);
+			group_list += (group_list.empty() ? "" : ", ") + quoted;
+		} else if (name == "count" && wanted == LogicalType::BIGINT && ofquack::IsSortableOracleType(column.oracle_type_name) &&
 		    // A NUMBER past what a lossy DECIMAL holds reads as NULL here, and DuckDB would not count it.
-		    !(column->lossy && type.id() == LogicalTypeId::DECIMAL)) {
+		    !(column.lossy && type.id() == LogicalTypeId::DECIMAL)) {
 			// Not a LOB or LONG, which Oracle does not count the way it counts the rest.
 			add("COUNT(" + quoted + ")", wanted);
 		} else if ((name == "min" || name == "max") && wanted == type &&
 		           (ExactNumber(type) || type.id() == LogicalTypeId::DOUBLE || type.id() == LogicalTypeId::TIMESTAMP) &&
 		           // A lossy DECIMAL may not hold Oracle's extreme, where DuckDB's would be of the rounded values.
-		           !(column->lossy && type.id() == LogicalTypeId::DECIMAL)) {
+		           !(column.lossy && type.id() == LogicalTypeId::DECIMAL)) {
 			// Converting a NUMBER to a double keeps its order, so the extreme is the same.
 			add(StringUtil::Upper(name) + "(" + quoted + ")", wanted);
-		} else if (name == "sum" && !column->lossy && ((type.IsIntegral() && wanted == LogicalType::HUGEINT) ||
+		} else if (name == "sum" && !column.lossy && ((type.IsIntegral() && wanted == LogicalType::HUGEINT) ||
 		                             (type.id() == LogicalTypeId::DECIMAL &&
 		                              wanted == LogicalType::DECIMAL(38, DecimalType::GetScale(type))))) {
 			// As text: a sum can outgrow what a NUMBER reads back as here, and the
 			// decimal point must not be the session's.
 			add("TO_CHAR(SUM(" + quoted + "), 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''')", wanted);
 		} else {
-			return;
+			return nullptr;
 		}
 	}
-	if (columns.empty()) {
+	auto pushed = make_uniq<FusionCatalogScanBindData>();
+	pushed->state = bind.state;
+	pushed->object_name = bind.object_name;
+	pushed->pushed_sql = "SELECT " + select_list + " FROM " + KeywordHelper::WriteQuotedAndEscaped(bind.object_name, '"') +
+	                     (where.empty() ? "" : " WHERE " + where) + (group_list.empty() ? "" : " GROUP BY " + group_list);
+	pushed->pushed_groups = groups;
+	pushed->pushed_compares_text = compares_text;
+	pushed->columns = std::move(columns);
+	return std::move(pushed);
+}
+
+//! Replaces an AGGREGATE, or a SELECT DISTINCT of a RODS view, over a scan with
+//! a scan of what it computes.
+void PushAggregate(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &op, ColumnBindingReplacer &replacer) {
+	vector<LogicalProjection *> projections;
+	auto *node = op->children[0].get();
+	while (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		projections.push_back(&node->Cast<LogicalProjection>());
+		node = node->children[0].get();
+	}
+	if (node->type != LogicalOperatorType::LOGICAL_GET) {
 		return;
 	}
-	auto pushed = make_uniq<FusionCatalogScanBindData>();
-	pushed->state = bind->state;
-	pushed->object_name = bind->object_name;
-	pushed->pushed_sql = "SELECT " + select_list + " FROM " + KeywordHelper::WriteQuotedAndEscaped(bind->object_name, '"') +
-	                     (where.empty() ? "" : " WHERE " + where) + (group_list.empty() ? "" : " GROUP BY " + group_list);
-	pushed->pushed_groups = aggregate.groups.size();
-	pushed->pushed_compares_text = compares_text;
+	auto &get = node->Cast<LogicalGet>();
+	if (!get.bind_data || get.extra_info.sample_options ||
+	    (get.dynamic_filters && get.dynamic_filters->HasFilters())) {
+		return;
+	}
+	vector<column_t> scanned;
+	for (const auto &id : get.GetColumnIds()) {
+		if (id.HasChildren()) {
+			return;
+		}
+		scanned.push_back(id.GetPrimaryIndex());
+	}
+	// Groups first, then aggregates; and what each is read as above.
+	vector<PushedItem> items;
+	vector<ColumnBinding> read_as;
+	const auto add = [&](const string &function, optional_ptr<const Expression> of, const LogicalType &type,
+	                     ColumnBinding binding) {
+		PushedItem item;
+		item.function = function;
+		item.type = type;
+		if (of && !ResolveToScanColumn(projections, get, *of, item)) {
+			return false;
+		}
+		items.push_back(std::move(item));
+		read_as.push_back(binding);
+		return true;
+	};
+	idx_t groups;
+	if (op->type == LogicalOperatorType::LOGICAL_DISTINCT) {
+		// Its rows are its child's: each column of them has to be a target.
+		const auto &distinct = op->Cast<LogicalDistinct>();
+		const auto bindings = op->GetColumnBindings();
+		if (distinct.distinct_type != DistinctType::DISTINCT || distinct.order_by ||
+		    distinct.distinct_targets.size() != bindings.size()) {
+			return;
+		}
+		for (const auto &target : distinct.distinct_targets) {
+			if (target->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				return;
+			}
+			const auto binding = target->Cast<BoundColumnRefExpression>().Binding();
+			if (std::find(bindings.begin(), bindings.end(), binding) == bindings.end() ||
+			    std::find(read_as.begin(), read_as.end(), binding) != read_as.end() ||
+			    !add("", *target, target->GetReturnType(), binding)) {
+				return;
+			}
+		}
+		groups = items.size();
+	} else {
+		const auto &aggregate = op->Cast<LogicalAggregate>();
+		if (!aggregate.grouping_functions.empty() || aggregate.grouping_sets.size() > 1 ||
+		    (aggregate.grouping_sets.size() == 1 && aggregate.grouping_sets[0].size() != aggregate.groups.size())) {
+			return;
+		}
+		for (const auto &group : aggregate.groups) {
+			if (!add("", *group, group->GetReturnType(),
+			         ColumnBinding(aggregate.group_index, ProjectionIndex(items.size())))) {
+				return;
+			}
+		}
+		groups = items.size();
+		for (const auto &expression : aggregate.expressions) {
+			if (expression->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+				return;
+			}
+			const auto &call = expression->Cast<BoundAggregateExpression>();
+			const auto name = StringUtil::Lower(call.Function().GetName().GetIdentifierName());
+			if (call.IsDistinct() || call.GetFilter() || call.GetOrderBys() ||
+			    call.GetChildren().size() != (name == "count_star" ? 0 : 1)) {
+				return;
+			}
+			optional_ptr<const Expression> argument;
+			if (!call.GetChildren().empty()) {
+				argument = *call.GetChildren()[0];
+			}
+			if (!add(name, argument, call.GetReturnType(),
+			         ColumnBinding(aggregate.aggregate_index, ProjectionIndex(items.size() - groups)))) {
+				return;
+			}
+		}
+	}
+	if (items.empty()) {
+		return;
+	}
+	const optional_ptr<TableFilterSet> filters =
+	    get.table_filters.HasFilters() || get.table_filters.HasMultiColumnFilters() ? &get.table_filters : nullptr;
+	unique_ptr<FunctionData> pushed;
+	const auto *bind = dynamic_cast<const FusionCatalogScanBindData *>(get.bind_data.get());
+	if (!bind) {
+		pushed = PushRodsAggregate(*get.bind_data, scanned, filters, items);
+	} else if (op->type != LogicalOperatorType::LOGICAL_DISTINCT) {
+		pushed = PushOracleAggregate(*bind, scanned, filters, items, groups);
+	}
+	if (!pushed) {
+		return;
+	}
 	vector<LogicalType> types;
 	vector<Identifier> names;
-	for (const auto &column : columns) {
-		types.push_back(column.type);
-		names.emplace_back(column.name);
+	for (const auto &item : items) {
+		names.emplace_back("C" + std::to_string(types.size()));
+		types.push_back(item.type);
 	}
-	pushed->columns = std::move(columns);
 
 	BoundTableFunction function(get.function);
 	function.filter_pushdown = false;
@@ -1717,28 +1794,22 @@ void PushAggregate(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 	const auto get_index = get.table_index;
 	auto scan = make_uniq<LogicalGet>(get_index, std::move(function), std::move(pushed), types, names);
 	vector<ColumnIndex> ids;
+	vector<unique_ptr<Expression>> select;
 	for (idx_t index = 0; index < types.size(); index++) {
 		ids.emplace_back(index);
+		select.push_back(make_uniq<BoundColumnRefExpression>(types[index], ColumnBinding(get_index, ProjectionIndex(index))));
 	}
 	scan->SetColumnIds(std::move(ids));
 
-	// Groups first, then aggregates, read by what read the AGGREGATE.
-	vector<unique_ptr<Expression>> select;
-	for (idx_t index = 0; index < types.size(); index++) {
-		select.push_back(make_uniq<BoundColumnRefExpression>(types[index], ColumnBinding(get_index, ProjectionIndex(index))));
-	}
-	const auto groups = aggregate.groups.size();
-	const auto aggregates = aggregate.expressions.size();
-	const auto aggregate_index = aggregate.aggregate_index;
-	const auto group_index = aggregate.group_index;
-	const auto estimate = aggregate.has_estimated_cardinality ? aggregate.estimated_cardinality : 1;
-	auto projection = make_uniq<LogicalProjection>(group_index, std::move(select));
+	// Read by what read the operator, at an index of its own.
+	const auto estimate = op->has_estimated_cardinality ? op->estimated_cardinality : 1;
+	const auto index = input.optimizer.binder.GenerateTableIndex();
+	auto projection = make_uniq<LogicalProjection>(index, std::move(select));
 	projection->children.push_back(std::move(scan));
 	projection->SetEstimatedCardinality(estimate);
 	op = std::move(projection);
-	for (idx_t index = 0; index < aggregates; index++) {
-		replacer.replacement_bindings.emplace_back(ColumnBinding(aggregate_index, ProjectionIndex(index)),
-		                                           ColumnBinding(group_index, ProjectionIndex(groups + index)));
+	for (idx_t item = 0; item < read_as.size(); item++) {
+		replacer.replacement_bindings.emplace_back(read_as[item], ColumnBinding(index, ProjectionIndex(item)));
 	}
 }
 
@@ -1749,7 +1820,8 @@ void Walk(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &op, Colum
 	if (!replacer.replacement_bindings.empty()) {
 		replacer.VisitOperator(*op);
 	}
-	if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+	if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+	    op->type == LogicalOperatorType::LOGICAL_DISTINCT) {
 		PushAggregate(input, op, replacer);
 	}
 }

@@ -113,6 +113,12 @@ RodsObject ParseRodsObject(const std::string &fields_json, const std::string &id
 RodsView ResolveRodsView(const std::string &module, const std::string &business_object, const std::string &view,
                          const std::vector<std::string> &names, const std::vector<RodsObject> &chain);
 
+//! A value BOSS computes: BQL over `u.<field>Value`, and its wire type.
+struct RodsItem {
+	std::string bql;
+	std::string type;
+};
+
 //! One read: `columns` returned in this order; `where` over `u.<field>Value`
 //! (see RodsAlias), naming `where_fields`; `parameters` by name, each value
 //! JSON text.
@@ -124,6 +130,14 @@ struct RodsRead {
 	std::vector<std::pair<std::string, std::string>> parameters;
 	//! Ordered by the view's key, so pages follow one another.
 	bool by_key = false;
+	//! An aggregate instead of rows: what each of `columns` (then names of its own)
+	//! holds, the first `groups` of them the group keys. `where_fields` names the
+	//! fields these use too.
+	std::vector<RodsItem> items;
+	size_t groups = 0;
+	//! Reads the rows after this key, its parts whole numbers as text, and not by
+	//! offset: a deep OFFSET of a view of 23 million rows took ten times as long.
+	std::vector<std::string> after;
 };
 
 std::string RodsAlias(const std::string &field);
@@ -147,5 +161,10 @@ std::vector<std::vector<std::optional<std::string>>> ParseRodsRows(const std::st
 
 //! Rows asked of BOSS per request: a smaller FETCH got a plan that timed out.
 constexpr uint64_t RODS_PAGE_ROWS = 5000;
+
+//! Rows asked for once a first page came full: on dev1 50,000 rows of 27
+//! columns took as long as 5,000. Fewer for a wide read, to bound the answer.
+constexpr uint64_t RODS_LARGE_PAGE_ROWS = 50000;
+constexpr uint64_t RODS_LARGE_PAGE_CELLS = 1500000;
 
 } // namespace ofquack

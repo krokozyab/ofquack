@@ -386,12 +386,16 @@ public:
 		    });
 	}
 
-	//! The body of a 200, or the error the status means; 429, 502 and 503 are
-	//! retried like any transient failure.
+	//! The body of a 200, no rows for a 204, or the error the status means; 429,
+	//! 502 and 503 are retried like any transient failure.
 	std::string RodsAnswer(const HttpResponse &response, const std::string &sent_token) {
 		const auto status = response.status_code;
 		if (status == 200) {
 			return response.body;
+		}
+		if (status == 204) {
+			// What BOSS says of a read that finds nothing, a page past the end too.
+			return "[]";
 		}
 		const auto title = json::StringField(response.body, "title");
 		const auto detail = json::StringField(response.body, "detail");
