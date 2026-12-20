@@ -378,8 +378,12 @@ SELECT count(*) FROM f.rest_hcm.workers;
 ```
 
 - `oracle_fusion_rest_resources(refresh := false)` lists all three families (about 4,000
-  resources, half a minute) and caches the lists; the schemas show what is cached. A
-  family that cannot be read is one row with its `error`.
+  resources, half a minute) and caches the lists; the schemas show what is cached, so
+  **until it has run once their `Tables` are empty** in `SHOW TABLES` and a client's tree.
+  Refresh the tree afterwards (F5 in DBeaver). A resource queried by name needs no list
+  loaded first. A family that cannot be read is one row with its `error`.
+- A resource never queried shows one placeholder column, `rest_fields_not_read_yet`;
+  after its first query, refresh the tree to see its attributes.
 - `oracle_fusion_rest_describe('invoices')` lists a resource's attributes, children, and
   finders with their parameters. Outside an attached catalog a resource is named
   `'invoices'`, `'rest_hcm.workers'` or `'rest_crm.accounts'`, also in
@@ -491,6 +495,10 @@ not be cancelled. One statement fills it:
 ```sql
 SELECT * FROM oracle_fusion_tables();
 ```
+
+This fills `main`. The REST schemas are filled by
+[`oracle_fusion_rest_resources()`](#rest-resources), `rods` by
+`oracle_fusion_rods_views()`. A client's tree has to be refreshed afterwards.
 
 After that the catalog lists **every table and view in the dictionary**, and
 every query that names one works. Columns are not part of the list: a table's

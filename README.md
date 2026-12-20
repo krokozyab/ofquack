@@ -259,6 +259,17 @@ That fetches every table and view in the instance and saves the list to
 After it, an attached catalog lists **all of them** and every query that names a
 table works.
 
+The other schemas have lists of their own, each loaded once the same way:
+
+| Schema | Fill it with |
+|---|---|
+| `main` | `SELECT * FROM oracle_fusion_tables();` |
+| `rest`, `rest_hcm`, `rest_crm` | `SELECT * FROM oracle_fusion_rest_resources();` (about half a minute) |
+| `rods` (a secret with `BOSS_POD`) | `SELECT * FROM oracle_fusion_rods_views();` |
+
+Then refresh the tree: in DBeaver, select the attached catalog and press **F5**.
+There is no need to `ATTACH` again.
+
 Columns are not part of the list and do not need to be: a table's columns are
 fetched the first time it is queried, and cached with it. So you pay once for
 the list, and after that only for the tables you actually read.
@@ -272,7 +283,9 @@ the list, and after that only for the tables you actually read.
 
 **One wrinkle in the tree.** A table that is listed but has never been queried
 carries a placeholder column until it is. Expanding it in a client shows that
-placeholder rather than its real columns; querying it once replaces them.
+placeholder rather than its real columns; querying it once and refreshing the
+tree replaces them. A REST resource's children (`invoices__invoiceLines`) are
+listed only after the resource itself was queried, too.
 DuckDB reads a table's column list without any hook the extension could use to
 fetch it first, so listing a name and describing it cannot both be lazy.
 
@@ -325,7 +338,9 @@ More detail: [capabilities and limits](docs/CAPABILITIES.md).
 
 **The attached schema is empty — no tables in the tree** — the table list has
 not been loaded on this machine yet. `SELECT * FROM oracle_fusion_tables();`
-once, and the tree fills with every table and view.
+once, then refresh the tree (F5 in DBeaver), and it fills with every table and view.
+If only `rest`, `rest_hcm`, `rest_crm` or `rods` is empty, load
+[that schema's own list](#first-run-load-the-table-list).
 `fusion_scanner_cache_status()` shows what is cached.
 
 **The first query on a new machine is unexpectedly slow** — naming a table on a
