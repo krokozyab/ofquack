@@ -354,12 +354,15 @@ never queried shows a placeholder column.
 - **Pages** ordered by the view's key (its primary key, else the first alternate key
   whose fields are all read and never NULL): 5,000 rows first, then up to 50,000, fewer
   for a read of many columns. A key of whole numbers is followed by its values, any other
-  by offset. A view with no usable key is read in one page, and a full one is an error
-  rather than a partial result.
+  by offset. Only an empty page ends a read. A view with no usable key is read in one
+  page, checked against BOSS's own count; a full one is an error rather than a partial result.
 - **Aggregates are computed by BOSS**, so a count of 23 million rows takes about two
   seconds: `count`, `sum`, `avg`, `min`, `max`, `count(DISTINCT …)`, `GROUP BY` text,
   whole numbers and dates, and `SELECT DISTINCT` of those. Amounts (big-decimal) arrive
-  as text, so cast them: `sum(accountedDr::DECIMAL(18,2))`.
+  as text, so cast them: `sum(accountedDr::DECIMAL(18,2))`. A value too large for the
+  cast is the same error as without the sending.
+- **A date** is compared by its day. BOSS keeps a time in some of them that it does not
+  return, so a day is sent as a range.
 - **Aggregates that still read every row:** `min`/`max` of text, `TRY_CAST`, a sum of
   doubles, `FILTER (WHERE …)`, `count(DISTINCT …)` beside other aggregates or groups, and
   any query with a filter BOSS is not sent. `EXPLAIN` shows which it is.

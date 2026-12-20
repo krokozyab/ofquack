@@ -224,6 +224,9 @@ struct RodsBindData : public TableFunctionData {
 	//! Set when the optimizer moved an aggregate to BOSS (PushRodsAggregate):
 	//! the read's columns are then its groups and results. No items otherwise.
 	ofquack::RodsRead pushed;
+	//! Of those columns, the largest size a cast DECIMAL column had, and the cast:
+	//! DuckDB fails on a value it cannot hold, and BOSS has no such limit.
+	vector<std::pair<idx_t, LogicalType>> pushed_casts;
 
 	//! Bound again per execution: a prepared read would keep fields a new
 	//! deployment renamed, past the check GetScanFunction makes.
@@ -282,6 +285,40 @@ bool IsWhole(const string &wire) {
 	return wire == "int64" || wire == "int32";
 }
 
+//! A date of a view can hide a time BOSS does not return but compares by (seen
+//! on dev1: = DATE '2026-12-11' found none of that day's 24 batches), so a day
+//! is a range.
+bool CompareDay(const string &column, ExpressionType comparison, const Value &value, const ofquack::RodsField &field,
+                string &out) {
+	vector<std::pair<string, string>> none;
+	string day;
+	string next;
+	if (value.IsNull() || value.type().id() != LogicalTypeId::DATE || !Value::IsFinite(value.GetValue<date_t>()) ||
+	    !RodsOperand(value, field, none, 1, day) ||
+	    !RodsOperand(Value::DATE(date_t(value.GetValue<date_t>().days + 1)), field, none, 1, next)) {
+		return false;
+	}
+	switch (comparison) {
+	case ExpressionType::COMPARE_EQUAL:
+		out = "(" + column + " >= " + day + " AND " + column + " < " + next + ")";
+		return true;
+	case ExpressionType::COMPARE_LESSTHAN:
+		out = column + " < " + day;
+		return true;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		out = column + " < " + next;
+		return true;
+	case ExpressionType::COMPARE_GREATERTHAN:
+		out = column + " >= " + next;
+		return true;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		out = column + " >= " + day;
+		return true;
+	default:
+		return false;
+	}
+}
+
 bool IsColumn(const Expression &expression) {
 	return expression.GetExpressionClass() == ExpressionClass::BOUND_REF &&
 	       expression.Cast<BoundReferenceExpression>().Index() == 0;
@@ -298,6 +335,10 @@ bool TranslateRods(const Expression &expression, const ofquack::RodsField &field
 		const auto &right = BoundComparisonExpression::Right(comparison);
 		if (!IsColumn(left) || right.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 			return false;
+		}
+		if (field.type == "date") {
+			return CompareDay(column, comparison.GetExpressionType(), right.Cast<BoundConstantExpression>().GetValue(), field,
+			                  out);
 		}
 		string op;
 		switch (comparison.GetExpressionType()) {
@@ -340,6 +381,15 @@ bool TranslateRods(const Expression &expression, const ofquack::RodsField &field
 		string values;
 		for (idx_t index = 1; index < children.size(); index++) {
 			string operand;
+			if (field.type == "date") {
+				if (children[index]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+				    !CompareDay(column, ExpressionType::COMPARE_EQUAL,
+				                children[index]->Cast<BoundConstantExpression>().GetValue(), field, operand)) {
+					return false;
+				}
+				values += (values.empty() ? "" : " OR ") + operand;
+				continue;
+			}
 			if (children[index]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
 			    !RodsOperand(children[index]->Cast<BoundConstantExpression>().GetValue(), field, parameters,
 			                 first_parameter, operand)) {
@@ -347,7 +397,7 @@ bool TranslateRods(const Expression &expression, const ofquack::RodsField &field
 			}
 			values += (values.empty() ? "" : ", ") + operand;
 		}
-		out = column + " IN (" + values + ")";
+		out = field.type == "date" ? "(" + values + ")" : column + " IN (" + values + ")";
 		return true;
 	}
 	if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
@@ -380,6 +430,8 @@ struct RodsScanState : public GlobalTableFunctionState {
 	//! Rows the next request asks for, and the most one may.
 	idx_t page_rows = ofquack::RODS_PAGE_ROWS;
 	idx_t large_page_rows = ofquack::RODS_PAGE_ROWS;
+	//! Groups of a pushed aggregate, as its last page counted them.
+	idx_t groups_total = 0;
 	//! Pages go on after the last key, not by offset.
 	bool seeks = false;
 	bool done = false;
@@ -542,9 +594,13 @@ InsertionOrderPreservingMap<string> RodsToString(TableFunctionToStringInput &inp
 	return result;
 }
 
-void RodsFetchPage(ClientContext &context, const RodsBindData &bind_data, RodsScanState &state) {
+//! One request of `read`. A page larger than the checked size that BOSS gives up
+//! on is asked for again at that size, which the scan then keeps to.
+std::vector<std::vector<std::optional<string>>> ExtractRodsPage(ClientContext &context, const RodsBindData &bind_data,
+                                                                RodsScanState &state, const ofquack::RodsRead &read,
+                                                                const std::vector<string> &types, idx_t &page_rows) {
 	const auto request = [&]() {
-		return ofquack::BuildRodsRequest(state.read, state.read.after.empty() ? state.offset : 0, state.page_rows);
+		return ofquack::BuildRodsRequest(read, read.after.empty() ? state.offset : 0, page_rows);
 	};
 	string response;
 	try {
@@ -553,19 +609,36 @@ void RodsFetchPage(ClientContext &context, const RodsBindData &bind_data, RodsSc
 		try {
 			response = state.transport->ExtractRods(request(), request_context);
 		} catch (const ofquack::SlowQueryError &) {
-			if (state.page_rows == ofquack::RODS_PAGE_ROWS) {
+			if (page_rows == ofquack::RODS_PAGE_ROWS) {
 				throw;
 			}
-			// The larger page was too much for this view: back to the checked size.
-			state.page_rows = state.large_page_rows = ofquack::RODS_PAGE_ROWS;
+			page_rows = state.large_page_rows = ofquack::RODS_PAGE_ROWS;
 			response = state.transport->ExtractRods(request(), request_context);
 		}
-		state.page = ofquack::ParseRodsRows(response, state.read.columns, state.types);
+		return ofquack::ParseRodsRows(response, read.columns, types);
 	} catch (const ofquack::FusionError &error) {
 		ThrowFusionError(error);
 	} catch (const std::runtime_error &error) {
 		throw IOException("RODS: BOSS answered something unreadable (%s): %s", error.what(), response.substr(0, 200));
 	}
+}
+
+//! Fails as DuckDB's own cast would when a value it had to hold is too large.
+void RefuseOverflow(const RodsBindData &bind_data, const RodsScanState &state) {
+	for (const auto &row : state.page) {
+		for (const auto &cast : bind_data.pushed_casts) {
+			const auto &largest = row[cast.first];
+			string error;
+			if (largest && !Value(*largest).DefaultTryCastAs(cast.second, &error)) {
+				throw ConversionException("RODS: a value of view %s as large as %s does not fit %s", bind_data.view.view,
+				                          *largest, cast.second.ToString());
+			}
+		}
+	}
+}
+
+void RodsFetchPage(ClientContext &context, const RodsBindData &bind_data, RodsScanState &state) {
+	state.page = ExtractRodsPage(context, bind_data, state, state.read, state.types, state.page_rows);
 	state.position = 0;
 	state.offset += state.page.size();
 	const bool full = state.page.size() >= state.page_rows;
@@ -575,7 +648,37 @@ void RodsFetchPage(ClientContext &context, const RodsBindData &bind_data, RodsSc
 			                  bind_data.view.view, std::to_string(state.page.size()));
 		}
 		state.done = true;
-	} else if (!full && state.page_rows == ofquack::RODS_PAGE_ROWS) {
+		RefuseOverflow(bind_data, state);
+	} else if (!state.read.items.empty()) {
+		// Each page runs the grouping again, so it says how many groups there are.
+		const auto total = state.page.empty() ? idx_t(0) : std::stoull(state.page.back().back().value_or("0"));
+		state.done = state.page.empty() || state.offset >= total;
+		if (state.page.empty() && state.offset < state.groups_total) {
+			throw IOException("RODS: BOSS counts %s groups of view '%s' but returned only %s",
+			                  std::to_string(state.groups_total), bind_data.view.view, std::to_string(state.offset));
+		}
+		state.groups_total = total;
+		RefuseOverflow(bind_data, state);
+	} else if (state.page.empty()) {
+		// Only that: a short page may have met a limit of BOSS's own.
+		state.done = true;
+	} else if (!full && state.key_positions.empty()) {
+		// Nothing to go on by, so the rows are counted instead.
+		ofquack::RodsRead count;
+		count.view = state.read.view;
+		count.where = state.read.where;
+		count.where_fields = state.read.where_fields;
+		count.parameters = state.read.parameters;
+		count.columns = {"C0"};
+		count.items = {{"COUNT(*)", "int64"}};
+		idx_t rows = ofquack::RODS_PAGE_ROWS;
+		const auto counted = ExtractRodsPage(context, bind_data, state, count, {"int64"}, rows);
+		if (counted.size() != 1 || counted[0][0].value_or("") != std::to_string(state.page.size())) {
+			throw IOException("RODS: view '%s' has no key to page by, and BOSS returned %s of the %s rows it counts. "
+			                  "Narrow it with a filter, or run it again",
+			                  bind_data.view.view, std::to_string(state.page.size()),
+			                  counted.empty() ? "unknown" : counted[0][0].value_or("unknown"));
+		}
 		state.done = true;
 	} else if (state.key_positions.empty()) {
 		// Pages of a read with no order may repeat and skip rows.
@@ -583,8 +686,6 @@ void RodsFetchPage(ClientContext &context, const RodsBindData &bind_data, RodsSc
 		                  "so it may hold only part of the result. Narrow it with a filter",
 		                  bind_data.view.view, std::to_string(ofquack::RODS_PAGE_ROWS));
 	}
-	// A large page that came short may have met a limit of BOSS's own, not the
-	// end: a page of the checked size says which.
 	state.page_rows = full ? state.large_page_rows : ofquack::RODS_PAGE_ROWS;
 	if (state.seeks && !state.page.empty()) {
 		state.read.after.clear();
@@ -968,6 +1069,7 @@ unique_ptr<FunctionData> PushRodsAggregate(const FunctionData &bind_data, const 
 		return nullptr;
 	}
 	ofquack::RodsRead read;
+	vector<std::pair<string, LogicalType>> casts;
 	read.where = std::move(planned.read.where);
 	read.where_fields = std::move(planned.read.where_fields);
 	read.parameters = std::move(planned.read.parameters);
@@ -991,6 +1093,10 @@ unique_ptr<FunctionData> PushRodsAggregate(const FunctionData &bind_data, const 
 			auto operand = "u." + ofquack::RodsAlias(field.name);
 			if (decimal) {
 				operand = "ROUND(" + operand + ", " + std::to_string(DecimalType::GetScale(item.cast)) + ")";
+				const std::pair<string, LogicalType> cast("MAX(ABS(" + operand + "))", item.cast);
+				if (std::find(casts.begin(), casts.end(), cast) == casts.end()) {
+					casts.push_back(cast);
+				}
 			}
 			if (item.function.empty()) {
 				if (decimal || item.type != read_as || (!whole && field.type != "string" && field.type != "date")) {
@@ -1018,6 +1124,18 @@ unique_ptr<FunctionData> PushRodsAggregate(const FunctionData &bind_data, const 
 		read.items.push_back(std::move(out));
 	}
 	auto pushed = make_uniq<RodsBindData>(*rods);
+	// Past the columns asked for, what the scan checks the answer by.
+	const auto check = [&](const string &bql, const char *type) {
+		read.columns.push_back("C" + std::to_string(read.columns.size()));
+		read.items.push_back({bql, type});
+	};
+	for (const auto &cast : casts) {
+		pushed->pushed_casts.emplace_back(read.columns.size(), cast.second);
+		check(cast.first, "big-decimal");
+	}
+	if (read.groups > 0) {
+		check("COUNT(*) OVER ()", "int64");
+	}
 	pushed->pushed = std::move(read);
 	pushed->table_entry = nullptr;
 	return std::move(pushed);

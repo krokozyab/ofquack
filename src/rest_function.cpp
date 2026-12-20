@@ -647,6 +647,8 @@ void FetchPage(ClientContext &context, const RestBindData &bind, RestScanState &
 		prefix.insert(prefix.end(), item.values.begin(), item.values.begin() + static_cast<int64_t>(keys));
 		if (expand) {
 			if (auto nested = ofquack::WholeNestedPage(item.nested, state.leaf_fields)) {
+				// The checks a page read on its own goes through: no row twice, none missing.
+				OpenCollection(bind, state, level + 1, "", {}, "", false).pager.Accept(*nested);
 				for (auto &row : nested->items) {
 					emit(prefix, std::move(row.values));
 				}

@@ -11,6 +11,7 @@
 #include "base64.h"
 #include "ofquack/errors.hpp"
 #include "ofquack/json_report.hpp"
+#include "ofquack/json_util.hpp"
 
 #include <stdexcept>
 #include <tinyxml2.h>
@@ -648,6 +649,23 @@ ParsedReport ParseRows(const std::string &xml) {
 	}
 	std::vector<tx2::XMLElement *> result_elements;
 	CollectResultElements(doc, result_elements);
+	if (result_elements.empty()) {
+		// No rows come as an empty <G_1> beside the parameters. Anything else here is
+		// not a result, and read as one it would end a scan as if at its last page.
+		const auto *root = doc.RootElement();
+		if (!root || LocalName(*root) != "DATA_DS") {
+			throw std::runtime_error("The report returned something other than a data set: " + json::Utf8Prefix(xml, 200));
+		}
+		for (auto child = root->FirstChildElement(); child; child = child->NextSiblingElement()) {
+			const auto name = LocalName(*child);
+			const char *text = child->GetText();
+			if (name.rfind("P_", 0) != 0 && name.rfind("p_", 0) != 0 &&
+			    (child->FirstChildElement() || (text && !IsBlank(text)))) {
+				throw std::runtime_error("The report returned <" + name + "> where its rows belong" +
+				                         (text ? ": " + json::Utf8Prefix(text, 200) : std::string()));
+			}
+		}
+	}
 
 	ParsedReport report;
 	// Tracks which names have been recorded; `report.columns` keeps the order.

@@ -4623,7 +4623,9 @@ void TestRodsReadSendsWhatBossCanApply() {
 	auto result = RunQuery(connection, "SELECT journalHeaderId FROM oracle_fusion_rods('journalLinesExtract') "
 	                                   "WHERE periodName = 'Dec-26' AND accountingDate >= DATE '2026-12-05' "
 	                                   "AND journalHeaderId % 3 = 0 ORDER BY 1");
-	const auto &body = script.executed_sql.back();
+	// The first page; the one after it asks for what follows the last key.
+	CHECK(script.executed_sql.back().find("\"k1\":19") != std::string::npos);
+	const auto &body = script.executed_sql[script.executed_sql.size() - 2];
 	CHECK(body.find("u.periodNameValue = :s1") != std::string::npos);
 	CHECK(body.find("\"parameters\":{\"s1\":\"Dec-26\"}") != std::string::npos);
 	CHECK(body.find("u.accountingDateValue >= DATE '2026-12-05'") != std::string::npos);
@@ -4636,6 +4638,32 @@ void TestRodsReadSendsWhatBossCanApply() {
 		ids.push_back(result->GetValue(0, row).GetValue<int64_t>());
 	}
 	CHECK(ids == std::vector<int64_t>({0, 3, 6, 9, 12, 15, 18}));
+	ofquack::TokenCache::Get().Clear();
+}
+
+//! A date BOSS compares by can hide a time, so a day is sent as a range.
+void TestRodsDaysAreRanges() {
+	StoreBossToken();
+	Script script;
+	auto installed = ScopedTransportFactory(
+	    [&script](const FusionConfig &) { return std::make_shared<RodsTransport>(script, 0); });
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	const std::string day = "u.accountingDateValue >= DATE '2026-12-31'";
+	const std::string next = "u.accountingDateValue < DATE '2027-01-01'";
+	for (const auto &form : std::vector<std::pair<std::string, std::string>> {
+	         {"= DATE '2026-12-31'", "WHERE (" + day + " AND " + next + ") ORDER"},
+	         {"<= DATE '2026-12-31'", "WHERE " + next + " ORDER"},
+	         {"< DATE '2026-12-31'", "WHERE u.accountingDateValue < DATE '2026-12-31' ORDER"},
+	         {"> DATE '2026-12-31'", "WHERE u.accountingDateValue >= DATE '2027-01-01' ORDER"},
+	         {">= DATE '2026-12-31'", "WHERE " + day + " ORDER"},
+	         {"IN (DATE '2026-12-31', DATE '2020-02-28')",
+	          "(u.accountingDateValue >= DATE '2020-02-28' AND u.accountingDateValue < DATE '2020-02-29')"}}) {
+		RunQuery(connection, "SELECT journalHeaderId FROM oracle_fusion_rods('journalLinesExtract') WHERE accountingDate " +
+		                         form.first);
+		CHECK(script.executed_sql.back().find(form.second) != std::string::npos);
+	}
 	ofquack::TokenCache::Get().Clear();
 }
 
@@ -4716,8 +4744,9 @@ void TestRefreshDuringAListingIsAnOrdinaryError() {
 void TestRodsLargePageCutShortIsNotTheEnd() {
 	StoreBossToken();
 	Script script;
-	auto installed = ScopedTransportFactory([&script](const FusionConfig &) {
-		return std::make_shared<RodsTransport>(script, 31007, false, 6000);
+	int cap = 6000;
+	auto installed = ScopedTransportFactory([&script, &cap](const FusionConfig &) {
+		return std::make_shared<RodsTransport>(script, 31007, false, cap);
 	});
 	DuckDB db(nullptr);
 	Connection connection(db);
@@ -4727,6 +4756,10 @@ void TestRodsLargePageCutShortIsNotTheEnd() {
 	                                   "oracle_fusion_rods('journalLinesExtract')");
 	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 31007);
 	CHECK(result->GetValue(1, 0).GetValue<int64_t>() == int64_t(31006) * 31007 / 2);
+	// Nor is a page of the smallest size.
+	cap = 1000;
+	result = RunQuery(connection, "SELECT count(*), max(periodName) FROM oracle_fusion_rods('journalLinesExtract')");
+	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 31007);
 	ofquack::TokenCache::Get().Clear();
 }
 
@@ -4762,7 +4795,7 @@ void TestRodsAggregatesGoToBoss() {
 	result = run("sum(amount::DECIMAL(18,2)), avg(amount::DECIMAL(18,2)), max(accountingDate), sum(journalHeaderId)", "",
 	             "[{\"C0\":6856133437.83,\"C1\":\"2026-12-09\",\"C2\":932157759758000000000000000,\"C3\":2}]");
 	CHECK(sent("SUM(ROUND(u.amountValue, 2)) AS C0, MAX(u.accountingDateValue) AS C1, SUM(u.journalHeaderIdValue) AS C2, "
-	           "COUNT(ROUND(u.amountValue, 2)) AS C3"));
+	           "COUNT(ROUND(u.amountValue, 2)) AS C3, MAX(ABS(ROUND(u.amountValue, 2))) AS C4 FROM"));
 	CHECK(result->GetValue(0, 0).ToString() == "6856133437.83");
 	CHECK(result->GetValue(1, 0).ToString() == "3428066718.915");
 	CHECK(result->GetValue(2, 0).ToString() == "2026-12-09");
@@ -4775,8 +4808,19 @@ void TestRodsAggregatesGoToBoss() {
 	           "u.periodNameValue FETCH FIRST 5000 ROWS ONLY"));
 	CHECK(result->RowCount() == 2 && result->GetValue(2, 0).GetValue<int64_t>() == 5 && result->GetValue(1, 1).IsNull());
 
+	// The cast fails on a value it cannot hold, though the answer itself would fit.
+	computed = "[{\"C0\":0.5,\"C1\":19.5}]";
+	auto overflow = connection.Query("SELECT min(amount::DECIMAL(2,1)) FROM oracle_fusion_rods('journalLinesExtract')");
+	CHECK(overflow->HasError() && overflow->GetError().find("19.5") != std::string::npos);
+	result = run("min(amount::DECIMAL(3,1))", "", "[{\"C0\":0.5,\"C1\":19.5}]");
+	CHECK(result->GetValue(0, 0).ToString() == "0.5");
+	// BOSS counts more groups than it gave, and gives no more.
+	computed = "[{\"C0\":\"A\",\"C1\":5}]";
+	auto fewer = connection.Query("SELECT DISTINCT periodName FROM oracle_fusion_rods('journalLinesExtract')");
+	CHECK(fewer->HasError());
+
 	result = run("DISTINCT periodName", "ORDER BY 1", "[{\"C0\":\"B\"},{\"C0\":\"A\"}]");
-	CHECK(sent("SELECT u.periodNameValue AS C0 FROM rodsRows u GROUP BY u.periodNameValue"));
+	CHECK(sent("SELECT u.periodNameValue AS C0, COUNT(*) OVER () AS C1 FROM rodsRows u GROUP BY u.periodNameValue"));
 	CHECK(result->RowCount() == 2 && result->GetValue(0, 0).ToString() == "A");
 	// With no projection between, and the columns in their own order.
 	result = run("DISTINCT *", "ORDER BY ALL", "not to be asked");
@@ -5015,6 +5059,9 @@ public:
 				if (cut) {
 					nested.resize(1);
 				}
+				if (id == 1006) {
+					nested[1] = nested[0]; // the right count, with one line twice and one lost
+				}
 				row += ",\"lines\":{\"items\":[" + Join(nested) + "],\"count\":" + std::to_string(nested.size()) +
 				       ",\"hasMore\":" + (cut ? "true" : "false") + Links("opaque" + std::to_string(id) + "/child/lines", "") + "}";
 			}
@@ -5210,6 +5257,7 @@ void TestRestChildrenOfGivenParents() {
 	CHECK(rest.Ask("SELECT count(*) FROM fus.rest.invoices i JOIN fus.rest.invoices__lines l ON l.__parent_Id = i.Id WHERE i.Id IN (2, 3)") == "5");
 	CHECK(rest.Ask("SELECT count(*) FROM parents p JOIN fus.rest.invoices__lines l ON l.__parent_Id = p.id WHERE p.id < 0") == "0");
 	// Without parents, or with too many, nothing is read piecemeal.
+	CHECK(rest.Ask(lines + "__parent_Id = 1006").find("repeats a row") != std::string::npos);
 	CHECK(rest.Ask("SELECT * FROM fus.rest.invoices__lines").find("__parent_Id IN") != std::string::npos);
 	CHECK(rest.Ask("SELECT * FROM fus.rest.invoices__lines WHERE __parent_Id IS NOT NULL").find("__parent_Id IN") != std::string::npos);
 	CHECK(rest.Ask("SELECT count(*) FROM fus.rest.invoices__lines WHERE __parent_Id > 0").find("rest_max_parents") != std::string::npos);
@@ -5517,6 +5565,7 @@ const TestCase TESTS[] = {
     {"sso logout discards the token", TestSsoLogoutDiscardsTheToken},
     {"cached token is used for queries", TestCachedTokenIsUsedForQueries},
     {"rods read sends what boss can apply", TestRodsReadSendsWhatBossCanApply},
+    {"rods days are ranges", TestRodsDaysAreRanges},
     {"rods pages by key", TestRodsPagesByKey},
     {"rods large page cut short is not the end", TestRodsLargePageCutShortIsNotTheEnd},
     {"rods aggregates go to boss", TestRodsAggregatesGoToBoss},

@@ -512,13 +512,16 @@ its own HttpClient, no BI Publisher cookie). Load-bearing, each checked live by 
   `namedSelects` entry, text and numbers as `:sN` parameters, a date only inline as
   `DATE 'yyyy-mm-dd'` (BOSS answered 500 to every parameter form). Text only by `=`/`IN`.
 - Always ask a whole page (5,000) even for a small read: a small FETCH got a plan that timed out (504). After a full
-  one ask `RODS_LARGE_PAGE_ROWS`: the cost is the request, not its rows. A large page that comes short is not trusted as
-  the end (BOSS may have a limit of its own); a 504 on one goes back to 5,000. A read that finds nothing is a 204.
+  one ask `RODS_LARGE_PAGE_ROWS`: the cost is the request, not its rows. Only an empty page ends a
+  read (BOSS may have a limit of its own), a keyless one is checked by `COUNT(*)`, groups by `COUNT(*) OVER ()`; a 504 on
+  a large page goes back to 5,000. A read that finds nothing is a 204.
+- A view's date can hide a time that BOSS compares by and does not return: `dateCreated = DATE '2026-12-11'` found none of
+  that day's 24 batches. A day is sent as a range (`CompareDay`), and grouped by `TRUNC`.
 - A key of whole numbers is paged by seek (`RodsRead::after`), others by offset: at row 20,000,000 that was 0.25 s
   against 2.25.
 - `PushRodsAggregate` answers the same optimizer rule as the Oracle scan's aggregates (`PushAggregate`), and
-  `SELECT DISTINCT`. A big-decimal is text in DuckDB, so only its cast to DECIMAL is computed, as `ROUND`; a date groups
-  by `TRUNC`. DuckDB has split `avg` into sum and count, and a lone `count(DISTINCT)` into a grouping, before the rule runs.
+  `SELECT DISTINCT`. A big-decimal is text in DuckDB, so only its cast to DECIMAL is computed, as `ROUND`, with
+  `MAX(ABS(ROUND(…)))` beside it to fail where the cast would. DuckDB has split `avg` into sum and count, and a lone `count(DISTINCT)` into a grouping, before the rule runs.
   Checked live on dev1 (2026-12-20): each form equal to the same query with the push turned off.
 - Pages are ordered by the view's `$primary` key, else the first alternate key by name, all parts read
   and non-null; a keyless read that fills a page is an error; a repeated key, in the page or from the one
