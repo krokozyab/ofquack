@@ -125,7 +125,7 @@ Publisher accepts a client credentials token.
 | `CLIENT_ID`, `CLIENT_SECRET` | oauth | The application's credentials. `CLIENT_ID` is required. |
 | `OAUTH_SCOPE` | oauth | Space-delimited scope of the Fusion resource. Part of the metadata cache key. Not `SCOPE`: `CREATE SECRET` keeps that for the URL prefix the secret applies to. |
 | `CLIENT_AUTH` | oauth | `post` (default) sends the client id and secret in the form, `basic` in an HTTP Basic header, as identity domains also accept. |
-| `SSO_LOGIN_URL` | browser | Where to send the browser. Defaults to the endpoint's host, which is normally right. |
+| `SSO_LOGIN_URL` | browser | Where to send the browser: an `https://` address. Defaults to the endpoint's host, which is normally right. The token is collected only on a page of that host or the endpoint's. |
 | `CHROME_PATH` | browser | Path to a Chrome/Edge/Chromium binary, when it is not where we look. |
 | `CHROME_PROFILE_DIR` | browser | Where the browser profile lives. Default `~/.fusion_scanner/chrome-profile`; it is what remembers you between sessions. |
 | `USE_TEMP_PROFILE` | browser | `true` forces a throwaway profile, so every sign-in starts clean. |
@@ -400,8 +400,8 @@ SELECT count(*) FROM f.rest_hcm.workers;
   TIMESTAMPTZ, boolean → BOOLEAN, string → VARCHAR. Others (attachments) are not read;
   `EXPLAIN` names them. A value its type cannot hold exactly is an error, never rounded:
   leave the column out, or read numbers as text with `number_mode := 'text'`.
-- **Sent to Fusion:** the columns read, and on queryable attributes `=`, `<>`, `IN` (text,
-  numbers; `=`, `<>` on dates), `<`, `<=`, `>`, `>=` and `BETWEEN` on numbers and dates,
+- **Sent to Fusion:** the columns read, and on queryable attributes `=` and `IN` on text and
+  numbers, `=` on dates, `<>` on numbers and dates, `<`, `<=`, `>`, `>=` and `BETWEEN` on numbers and dates,
   `IS [NOT] NULL`. DuckDB applies every filter again, so what is sent only saves time.
 - **A join** hands the read its other side's keys, 100 to a request.
 - **Pages** of 500 rows, the most Fusion gives. By the key, each page the rows after the

@@ -312,8 +312,8 @@ private:
 };
 
 //! False when the column is known already.
-bool AddColumn(ParsedReport &report, const std::string &name) {
-	if (std::find(report.columns.begin(), report.columns.end(), name) != report.columns.end()) {
+bool AddColumn(ParsedReport &report, std::unordered_set<std::string> &known, const std::string &name) {
+	if (!known.insert(name).second) {
 		return false;
 	}
 	report.columns.push_back(name);
@@ -366,22 +366,32 @@ size_t AfterRootTag(const std::string &payload) {
 	if (end == std::string::npos) {
 		return end;
 	}
-	// A data model with parameter tags writes them (<P_MODE>...) before the
-	// data sets: the data starts at the first of these.
-	// The tag itself, not one whose name starts the same (DS_COLS_COUNT).
-	const auto tag = [&](const std::string &name) {
-		for (auto at = payload.find(name, end); at != std::string::npos; at = payload.find(name, at + 1)) {
-			const auto after = at + name.size() < payload.size() ? payload[at + name.size()] : '>';
-			if (after == '>' || after == '/' || after == ' ') {
-				return at;
-			}
+	// A data model with parameter tags writes them (<P_MODE>...) before the data
+	// sets: they are stepped over whole, since a value can hold the text <DS_ROWS>.
+	const auto first = payload.find_first_not_of(" \t\r\n", end + 1);
+	for (auto at = first; at != std::string::npos && payload[at] == '<';
+	     at = payload.find_first_not_of(" \t\r\n", at)) {
+		const auto name_end = payload.find_first_of(" \t\r\n/>", at + 1);
+		const auto open_end = payload.find('>', at);
+		if (name_end == std::string::npos || open_end == std::string::npos) {
+			break;
 		}
-		return std::string::npos;
-	};
-	const auto cols = tag("<DS_COLS");
-	const auto rows = tag("<DS_ROWS");
-	const auto data = std::min(cols, rows);
-	return data != std::string::npos ? data : payload.find_first_not_of(" \t\r\n", end + 1);
+		const auto name = payload.substr(at + 1, name_end - at - 1);
+		if (name == "DS_COLS" || name == "DS_ROWS") {
+			return at;
+		}
+		if (payload[open_end - 1] == '/') {
+			at = open_end + 1;
+			continue;
+		}
+		const auto close = "</" + name + ">";
+		const auto closed = name.empty() ? std::string::npos : payload.find(close, open_end);
+		if (closed == std::string::npos) {
+			break;
+		}
+		at = closed + close.size();
+	}
+	return first;
 }
 
 } // namespace
@@ -401,11 +411,12 @@ ParsedReport ParseJsonReport(const std::string &payload) {
 		throw std::runtime_error("Malformed JSON report: no DATA_DS element");
 	}
 	Cursor cursor(payload, start);
+	std::unordered_set<std::string> known_columns;
 	try {
 		if (EnterDataSet(cursor, "DS_COLS")) {
 			while (EnterRow(cursor, "DS_COLS")) {
 				for (const auto &column : ReadElement(cursor, "C")) {
-					if (!AddColumn(report, column.first)) {
+					if (!AddColumn(report, known_columns, column.first)) {
 						ThrowDuplicateColumn(column.first);
 					}
 				}
@@ -418,7 +429,7 @@ ParsedReport ParseJsonReport(const std::string &payload) {
 				ReportRow row;
 				std::unordered_set<std::string> nulls;
 				for (auto &value : ReadElement(cursor, "J")) {
-					AddColumn(report, value.first);
+					AddColumn(report, known_columns, value.first);
 					const bool known = row.count(value.first) != 0 || nulls.count(value.first) != 0;
 					if (!value.second && !known) {
 						nulls.insert(value.first);

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <string_view>
 #include <vector>
 
 namespace ofquack {
@@ -81,9 +82,10 @@ std::string TextOfElement(const std::string &xml, const std::string &local_name)
 		if (tag_end == std::string::npos) {
 			return {};
 		}
-		const auto colon = xml.rfind(':', tag_end);
-		if (colon != std::string::npos && colon > open) {
-			name_start = colon + 1;
+		// Within the tag: a search of the whole text for each one took quadratic time.
+		const auto colon = std::string_view(xml).substr(name_start, tag_end - name_start).rfind(':');
+		if (colon != std::string_view::npos) {
+			name_start += colon + 1;
 		}
 		const auto name = xml.substr(name_start, tag_end - name_start);
 		if (MatchesIgnoringCase(name, 0, local_name) && name.size() == local_name.size()) {
@@ -112,9 +114,9 @@ std::string TextOfElement(const std::string &xml, const std::string &local_name)
 			for (auto at = end_tag; at != std::string::npos; at = FindIgnoringCase(xml, "</", at + 2)) {
 				auto name_at = at + 2;
 				const auto name_end = xml.find_first_of(" \t\r\n>", name_at);
-				const auto prefix = xml.rfind(':', name_end);
-				if (prefix != std::string::npos && prefix > at) {
-					name_at = prefix + 1;
+				const auto prefix = std::string_view(xml).substr(name_at, name_end - name_at).rfind(':');
+				if (prefix != std::string_view::npos) {
+					name_at += prefix + 1;
 				}
 				if (name_end != std::string::npos && name_end - name_at == local_name.size() &&
 				    MatchesIgnoringCase(xml, name_at, local_name)) {

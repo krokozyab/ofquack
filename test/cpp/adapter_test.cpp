@@ -16,6 +16,7 @@
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "ofquack/oauth.hpp"
+#include "ofquack/remote_entry.hpp"
 #include "ofquack/report_call.hpp"
 #include "ofquack/rods.hpp"
 #include "ofquack/metadata_fetch.hpp"
@@ -4668,6 +4669,49 @@ void TestRodsPagesByKey() {
 	ofquack::TokenCache::Get().Clear();
 }
 
+//! Nothing can be made, changed or dropped in the catalog, and trying does not
+//! cost the database: an internal error would invalidate it.
+void TestCatalogRefusesEveryWrite() {
+	ResetCache();
+	Script script;
+	auto installed = InstallCatalog(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	Attach(connection);
+	for (const auto *statement :
+	     {"COMMENT ON TABLE fus.main.GL_JE_HEADERS IS 'x'", "ALTER TABLE fus.main.GL_JE_HEADERS RENAME TO y",
+	      "ALTER TABLE fus.main.GL_JE_HEADERS ADD COLUMN z INTEGER", "DROP TABLE fus.main.GL_JE_HEADERS",
+	      "CREATE VIEW fus.main.GL_JE_HEADERS AS SELECT 1 AS a", "CREATE VIEW fus.rest.v AS SELECT 1 AS a",
+	      "CREATE MACRO fus.main.m(a) AS a + 1", "CREATE SEQUENCE fus.main.s", "CREATE TYPE fus.main.t AS ENUM ('a')",
+	      "CREATE SCHEMA fus.main.main", "CREATE SCHEMA fus.other", "CREATE TABLE fus.main.t (a INTEGER)",
+	      "INSERT INTO fus.main.GL_JE_HEADERS SELECT * FROM fus.main.GL_JE_HEADERS"}) {
+		auto refused = connection.Query(statement);
+		CHECK(refused->HasError());
+		CHECK(refused->GetError().find("INTERNAL") == std::string::npos);
+	}
+	CHECK(RunQuery(connection, "SELECT 1")->RowCount() == 1);
+	RunQuery(connection, "SET fusion_scanner_aggregate_pushdown = false");
+	CHECK(RunQuery(connection, "SELECT count(*) FROM fus.main.GL_JE_HEADERS")->RowCount() == 1);
+	RunQuery(connection, "CREATE SCHEMA IF NOT EXISTS fus.main");
+	RunQuery(connection, "ATTACH 'fusion' AS ro (TYPE oracle_fusion, READ_ONLY)");
+	CHECK(RunQuery(connection, "SELECT count(*) FROM ro.main.GL_JE_HEADERS")->RowCount() == 1);
+	CHECK(connection.Query("CREATE MACRO ro.main.m(a) AS a + 1")->HasError());
+}
+
+//! A name offered to a listing and gone by the time it is made is an ordinary
+//! error; a name never offered is simply none.
+void TestRefreshDuringAListingIsAnOrdinaryError() {
+	duckdb::OfferedNames offered;
+	offered.Offer({duckdb::Identifier("GONE")});
+	CHECK(!offered.None(duckdb::Identifier("OTHER")));
+	try {
+		offered.None(duckdb::Identifier("gone"));
+		CHECK(false);
+	} catch (const duckdb::CatalogException &) {
+	}
+}
+
 //! A large page cut by a limit of BOSS's own is not the end of the view.
 void TestRodsLargePageCutShortIsNotTheEnd() {
 	StoreBossToken();
@@ -4734,6 +4778,14 @@ void TestRodsAggregatesGoToBoss() {
 	result = run("DISTINCT periodName", "ORDER BY 1", "[{\"C0\":\"B\"},{\"C0\":\"A\"}]");
 	CHECK(sent("SELECT u.periodNameValue AS C0 FROM rodsRows u GROUP BY u.periodNameValue"));
 	CHECK(result->RowCount() == 2 && result->GetValue(0, 0).ToString() == "A");
+	// With no projection between, and the columns in their own order.
+	result = run("DISTINCT *", "ORDER BY ALL", "not to be asked");
+	CHECK(!sent(" AS C0")); // amount is a big-decimal, which is not grouped by
+	computed = "[{\"C0\":1,\"C1\":\"A\",\"C2\":\"2026-12-01\"}]";
+	result = RunQuery(connection, "SELECT DISTINCT journalHeaderId, periodName, accountingDate FROM "
+	                              "oracle_fusion_rods('journalLinesExtract')");
+	CHECK(sent(" AS C2") && result->GetValue(0, 0).ToString() == "1" && result->GetValue(1, 0).ToString() == "A" &&
+	      result->GetValue(2, 0).ToString() == "2026-12-01");
 	result = run("count(DISTINCT periodName)", "", "[{\"C0\":\"A\"},{\"C0\":null},{\"C0\":\"B\"}]");
 	CHECK(result->GetValue(0, 0).GetValue<int64_t>() == 2);
 	auto explained = RunQuery(connection, "EXPLAIN SELECT count(*) FROM oracle_fusion_rods('journalLinesExtract')");
@@ -5468,6 +5520,8 @@ const TestCase TESTS[] = {
     {"rods pages by key", TestRodsPagesByKey},
     {"rods large page cut short is not the end", TestRodsLargePageCutShortIsNotTheEnd},
     {"rods aggregates go to boss", TestRodsAggregatesGoToBoss},
+    {"catalog refuses every write", TestCatalogRefusesEveryWrite},
+    {"refresh during a listing is an ordinary error", TestRefreshDuringAListingIsAnOrdinaryError},
     {"rods without boss token says how to sign in", TestRodsWithoutBossTokenSaysHowToSignIn},
     {"rods repeated key is an error", TestRodsRepeatedKeyIsAnError},
     {"text filters go only to varchar2", TestTextFiltersGoOnlyToVarchar2},

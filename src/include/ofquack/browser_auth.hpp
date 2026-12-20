@@ -3,12 +3,15 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace ofquack {
 
 struct BrowserAuthSettings {
 	//! Fusion host to sign in to, e.g. https://host.fa.em2.oraclecloud.com
 	std::string login_url;
+	//! The host the token is for. Only its pages, or the login URL's, are asked for one.
+	std::string host;
 	//! Explicit browser binary. Empty means search the usual places.
 	std::string chrome_path;
 	//! Profile directory. Empty means ~/.fusion_scanner/chrome-profile.
@@ -62,6 +65,7 @@ std::string DefaultLoginUrl(const std::string &endpoint);
 //! The JavaScript run in the signed-in page to collect the token. Exposed so a
 //! test can assert the endpoints it uses without launching anything.
 //! `boss_scope`: also collect a BOSS token for that scope (empty: none).
-std::string TokenCollectionScript(const std::string &boss_scope = "");
+//! `hosts`: the only hosts whose pages it asks (empty: any).
+std::string TokenCollectionScript(const std::string &boss_scope = "", const std::vector<std::string> &hosts = {});
 
 } // namespace ofquack

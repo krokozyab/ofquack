@@ -46,13 +46,23 @@ HostRegistry &Registry() {
 
 } // namespace
 
+static std::string Lowered(std::string text) {
+	std::transform(text.begin(), text.end(), text.begin(),
+	               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return text;
+}
+
+//! Past "scheme://", or 0 without one: a :// in a path or a query starts no authority.
+static size_t AuthorityStart(const std::string &url) {
+	const auto end = url.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-");
+	return end != std::string::npos && end > 0 && url.compare(end, 3, "://") == 0 ? end + 3 : 0;
+}
+
 std::string HostOf(const std::string &url) {
-	auto rest = url;
-	const auto scheme = rest.find("://");
-	if (scheme != std::string::npos) {
-		rest = rest.substr(scheme + 3);
-	}
-	const auto path = rest.find_first_of("/?#");
+	const auto start = AuthorityStart(url);
+	auto rest = url.substr(start);
+	// A browser reads \ as /.
+	const auto path = rest.find_first_of("/?#\\");
 	if (path != std::string::npos) {
 		rest = rest.substr(0, path);
 	}
@@ -64,10 +74,8 @@ std::string HostOf(const std::string &url) {
 	}
 	// One host, one token, throttle and breaker: FA.example.com and
 	// fa.example.com:443 are the same server.
-	std::transform(rest.begin(), rest.end(), rest.begin(),
-	               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-	const bool https = scheme == std::string::npos || url.compare(0, scheme, "https") == 0 ||
-	                   url.compare(0, scheme, "HTTPS") == 0;
+	rest = Lowered(std::move(rest));
+	const bool https = start == 0 || Lowered(url.substr(0, start)) == "https://";
 	if (https && rest.size() > 4 && rest.compare(rest.size() - 4, 4, ":443") == 0) {
 		rest.erase(rest.size() - 4);
 	}
@@ -82,15 +90,13 @@ bool IsLoopbackUrl(const std::string &url) {
 }
 
 bool SendsInTheClear(const std::string &url) {
-	auto scheme = url.substr(0, 8);
-	std::transform(scheme.begin(), scheme.end(), scheme.begin(),
-	               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-	return scheme != "https://" && !IsLoopbackUrl(url);
+	// Any other scheme is refused even to this machine: file:// and gopher:// are no Fusion.
+	const auto scheme = Lowered(url.substr(0, AuthorityStart(url)));
+	return scheme != "https://" && !(scheme == "http://" && IsLoopbackUrl(url));
 }
 
 std::string PrintableUrl(const std::string &url) {
-	const auto scheme = url.find("://");
-	const auto authority = scheme == std::string::npos ? 0 : scheme + 3;
+	const auto authority = AuthorityStart(url);
 	const auto path = std::min(url.find_first_of("/?#", authority), url.size());
 	const auto end = std::min(url.find_first_of("?#", authority), url.size());
 	const auto at = url.rfind('@', path);
@@ -107,9 +113,9 @@ std::string NormalizeFusionEndpoint(const std::string &endpoint) {
 	const auto last = trimmed.find_last_not_of(" \t\r\n");
 	trimmed = trimmed.substr(first, last - first + 1);
 
-	const auto scheme_end = trimmed.find("://");
-	const auto scheme = scheme_end == std::string::npos ? std::string("https://") : trimmed.substr(0, scheme_end + 3);
-	auto rest = scheme_end == std::string::npos ? trimmed : trimmed.substr(scheme_end + 3);
+	const auto authority = AuthorityStart(trimmed);
+	const auto scheme = authority == 0 ? std::string("https://") : trimmed.substr(0, authority);
+	auto rest = trimmed.substr(authority);
 
 	// Anything past the authority is the user's own choice of path, including a
 	// query string, and is kept.

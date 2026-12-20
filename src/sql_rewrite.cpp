@@ -108,24 +108,19 @@ std::string Trimmed(const std::string &sql) {
 	while (!statement.empty() && (statement.back() == ';' || std::isspace(static_cast<unsigned char>(statement.back())))) {
 		statement.pop_back();
 	}
+	// A --+ hint on the last line needs the line break that ends it.
+	const auto line = statement.rfind('\n');
+	if (!sql.empty() && sql.back() == '\n' &&
+	    statement.find("--+", line == std::string::npos ? 0 : line) != std::string::npos) {
+		statement.push_back('\n');
+	}
 	return statement;
 }
 
-} // namespace
-
-std::string ApplyPagination(const std::string &normalized_sql, uint64_t offset, uint64_t fetch_size) {
-	return Trimmed(normalized_sql) + " OFFSET " + std::to_string(offset) + " ROWS FETCH NEXT " +
-	       std::to_string(fetch_size) + " ROWS ONLY";
-}
-
-std::string ProbePastAnyEnd(const std::string &sql) {
-	return Trimmed(sql) + " OFFSET 1e15 ROW FETCH NEXT ROW ONLY";
-}
-
-bool HasOrderBy(const std::string &normalized_sql) {
-	// (SELECT ... ORDER BY b) is the caller's whole statement: its own
-	// parentheses are no subquery.
-	auto statement = Trimmed(normalized_sql);
+//! Without parentheses around the whole of it: (SELECT ... ORDER BY b) takes no
+//! OFFSET after them (ORA-00907), and its own parentheses are no subquery.
+std::string Unwrapped(const std::string &sql) {
+	auto statement = Trimmed(sql);
 	while (statement.size() >= 2 && statement.front() == '(' && statement.back() == ')' &&
 	       TopLevelText(statement).find_first_not_of(' ', 1) == statement.size() - 1) {
 		statement = statement.substr(1, statement.size() - 2);
@@ -133,6 +128,22 @@ bool HasOrderBy(const std::string &normalized_sql) {
 		const auto last = statement.find_last_not_of(" \t\r\n");
 		statement = first == std::string::npos ? std::string() : statement.substr(first, last - first + 1);
 	}
+	return statement;
+}
+
+} // namespace
+
+std::string ApplyPagination(const std::string &normalized_sql, uint64_t offset, uint64_t fetch_size) {
+	return Unwrapped(normalized_sql) + " OFFSET " + std::to_string(offset) + " ROWS FETCH NEXT " +
+	       std::to_string(fetch_size) + " ROWS ONLY";
+}
+
+std::string ProbePastAnyEnd(const std::string &sql) {
+	return Unwrapped(sql) + " OFFSET 1e15 ROW FETCH NEXT ROW ONLY";
+}
+
+bool HasOrderBy(const std::string &normalized_sql) {
+	const auto statement = Unwrapped(normalized_sql);
 	// An ORDER BY of a subquery or an OVER() orders nothing the caller sees.
 	const auto text = TopLevelText(statement);
 	// ORDER only introduces the clause when BY comes straight after it. On its
@@ -191,6 +202,10 @@ std::string DecodeXmlgenName(const std::string &reported) {
 		if (reported.compare(i, 2, "_x") == 0 && i + 7 <= reported.size() && reported[i + 6] == '_' &&
 		    reported.find_first_not_of("0123456789ABCDEF", i + 2) == i + 6) {
 			const auto code = std::stoul(reported.substr(i + 2, 4), nullptr, 16);
+			if (code == 0 || (code >= 0xD800 && code <= 0xDFFF)) {
+				name += reported[i]; // no character of its own: kept as written
+				continue;
+			}
 			if (code < 0x80) {
 				name += static_cast<char>(code);
 			} else if (code < 0x800) {

@@ -131,7 +131,11 @@ string OracleLiteral(const Value &value, const FusionColumn &column) {
 		}
 		auto text = value.ToString();
 		RequireGregorianDate(text);
-		// DuckDB prints 'YYYY-MM-DD HH:MM:SS[.ffffff]'.
+		// DuckDB prints 'YYYY-MM-DD HH:MM:SS[.ffffff]'. A TO_TIMESTAMP beside an Oracle
+		// DATE makes Oracle convert the column, and the index on it is lost.
+		if (text.size() == 19 && (column.oracle_type_name == "DATE" || column.oracle_type_name == "D")) {
+			return "TO_DATE('" + text + "', 'YYYY-MM-DD HH24:MI:SS')";
+		}
 		return "TO_TIMESTAMP('" + text + "', 'YYYY-MM-DD HH24:MI:SS.FF')";
 	}
 
@@ -469,7 +473,7 @@ namespace {
 
 bool KeyRanges(const Expression &expression, const FusionColumn &column, const string &quoted_name, string &out) {
 	vector<std::pair<int64_t, int64_t>> merged;
-	if (!KeyIntervals(expression, merged)) {
+	if (!KeyIntervals(expression, merged) || merged.empty()) {
 		return false;
 	}
 	const auto literal = [&](int64_t value) {

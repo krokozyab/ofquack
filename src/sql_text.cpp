@@ -168,6 +168,7 @@ std::string NormalizeSql(const std::string &sql) {
 	std::string out;
 	out.reserve(sql.size());
 	bool pending_space = false;
+	bool ends_in_hint = false;
 
 	Lex(sql, [&](State state, size_t index) {
 		if (index >= sql.size()) {
@@ -193,6 +194,7 @@ std::string NormalizeSql(const std::string &sql) {
 			out.push_back(' ');
 		}
 		pending_space = false;
+		ends_in_hint = state == State::LINE_HINT;
 		out.push_back(c);
 	});
 
@@ -202,6 +204,10 @@ std::string NormalizeSql(const std::string &sql) {
 		return {};
 	}
 	out.resize(last + 1);
+	if (ends_in_hint) {
+		// What is appended to the statement must not become part of the hint.
+		out.push_back('\n');
+	}
 	return out;
 }
 

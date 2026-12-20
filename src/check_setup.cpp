@@ -99,7 +99,7 @@ vector<CheckRow> CheckSetup(ClientContext &context, const named_argument_map_t &
 		    const char *mode = config.auth == ofquack::AuthMode::BASIC    ? "username and password"
 		                       : config.auth == ofquack::AuthMode::OAUTH ? "OAuth client"
 		                                                                 : "browser sign-in or token";
-		    return config.endpoint + ", report " + config.report_path + ", " + mode;
+		    return ofquack::PrintableUrl(config.endpoint) + ", report " + config.report_path + ", " + mode;
 	    })) {
 		for (const auto *step : {"credentials", "report", "json report", "text order", "boss"}) {
 			skip(step, "a secret");

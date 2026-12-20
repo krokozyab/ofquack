@@ -98,6 +98,7 @@ unique_ptr<FunctionData> SsoLoginBind(ClientContext &context, TableFunctionBindI
 	const auto host = ofquack::HostOf(config.endpoint);
 
 	auto settings = options.sso;
+	settings.host = host;
 	if (settings.login_url.empty()) {
 		settings.login_url = ofquack::DefaultLoginUrl(config.endpoint);
 	}

@@ -251,6 +251,11 @@ void CollectFilter(const Expression &expression, const ofquack::RestAttribute &a
 			op = "=";
 			break;
 		case ExpressionType::COMPARE_NOTEQUAL:
+			// Where Fusion ignores case, <> 'foo' would leave out 'FOO', and nothing
+			// here could bring it back; = only gives more than was asked for.
+			if (attribute.type == "string") {
+				return;
+			}
 			op = "<>";
 			break;
 		case ExpressionType::COMPARE_LESSTHAN:
@@ -271,7 +276,7 @@ void CollectFilter(const Expression &expression, const ofquack::RestAttribute &a
 		// Text orders by a collation Fusion does not say; only equality is the same.
 		string literal;
 		if (!IsTheColumn(left) || right.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
-		    (attribute.type == "string" && op != "=" && op != "<>") ||
+		    (attribute.type == "string" && op != "=") ||
 		    !RestLiteral(right.Cast<BoundConstantExpression>().GetValue(), attribute, literal)) {
 			return;
 		}
@@ -610,7 +615,8 @@ void FetchPage(ClientContext &context, const RestBindData &bind, RestScanState &
 	    state.transport->GetRest(CollectionUrl(bind, state, collection), RestContext(context, bind.principal));
 	auto read = ofquack::ParseRestPage(body, collection.pager.Offset(), collection.fields, child);
 	collection.pager.Accept(read);
-	if (!leaf && level == 0) {
+	// Not the parent looked up again below: it was counted.
+	if (!leaf && level == 0 && (collection.expand || bind.chain.size() > 2)) {
 		state.parents += read.items.size();
 		if (bind.max_parents > 0 && MaxValue<int64_t>(read.total, static_cast<int64_t>(state.parents)) >
 		                                static_cast<int64_t>(bind.max_parents)) {
@@ -651,7 +657,8 @@ void FetchPage(ClientContext &context, const RestBindData &bind, RestScanState &
 				// Looked up again without expanding: that answer has the links.
 				const auto &key = *bind.root->Attribute(bind.root->key[0]);
 				const auto text = item.values[0].value_or("");
-				const auto literal = key.type == "string" ? ofquack::RestTextLiteral(text) : std::optional<string>(text);
+				const auto literal = key.type == "integer" || key.type == "number" ? std::optional<string>(text)
+				                                                                     : ofquack::RestTextLiteral(text);
 				if (!literal || literal->empty()) {
 					throw ofquack::PermanentError("REST: a parent of " + bind.label + " cannot be looked up again");
 				}
@@ -1001,7 +1008,7 @@ public:
 		for (const auto &described : Memory().described[key]) {
 			AddChildren(*described.second, described.first, names);
 		}
-		return names;
+		return offered.Offer(std::move(names));
 	}
 
 	//! Only names that exist: an entry, once made, stays in the catalog. With no
@@ -1015,12 +1022,12 @@ public:
 		if (root.empty()) {
 			path = StringUtil::Split(wanted, CHILD_SEPARATOR);
 			if (path.size() < 2) {
-				return nullptr;
+				return offered.None(entry_name);
 			}
 			root = Find(context, path[0]);
 			path.erase(path.begin());
 			if (root.empty()) {
-				return nullptr;
+				return offered.None(entry_name);
 			}
 			const auto described = DescribeResource(context, config, family, principal, root);
 			const auto *node = described.get();
@@ -1028,7 +1035,7 @@ public:
 			for (auto &name : path) {
 				node = ChildOf(*node, name);
 				if (!node) {
-					return nullptr;
+					return offered.None(entry_name);
 				}
 				name = node->name;
 				label += CHILD_SEPARATOR + name;
@@ -1111,6 +1118,7 @@ private:
 	FusionScanOptions options;
 	string principal;
 	string key;
+	OfferedNames offered;
 	std::mutex lock;
 	//! Upper-cased name to name.
 	std::map<string, string> listed;

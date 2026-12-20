@@ -450,6 +450,14 @@ ofquack::FusionConfig ResolveFusionConfig(ClientContext &context, const named_ar
 	// that naming the host and naming the full service URL are one connection
 	// rather than two.
 	config.endpoint = ofquack::NormalizeFusionEndpoint(config.endpoint);
+	const auto has_control = [](const string &text) {
+		return std::any_of(text.begin(), text.end(),
+		                   [](char c) { return static_cast<unsigned char>(c) < ' ' || c == 0x7F; });
+	};
+	if (has_control(config.endpoint) || has_control(options.schema)) {
+		// It would spell the key another token or listing is cached under.
+		throw BinderException("ENDPOINT and SCHEMA cannot hold line breaks or other control characters");
+	}
 	if (ofquack::SendsInTheClear(config.endpoint)) {
 		throw BinderException("ENDPOINT %s is not https: the credentials and the data would travel unencrypted",
 		                      ofquack::PrintableUrl(config.endpoint));

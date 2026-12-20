@@ -1,6 +1,7 @@
 #include "ofquack/browser_auth.hpp"
 
 #include "ofquack/errors.hpp"
+#include "ofquack/host_throttle.hpp"
 #include "ofquack/http_curl.hpp"
 #include "ofquack/json_util.hpp"
 #include "ofquack/proc.hpp"
@@ -109,12 +110,14 @@ std::string EnvironmentValue(const char *name) {
 
 } // namespace
 
-std::string TokenCollectionScript(const std::string &boss_scope) {
+std::string TokenCollectionScript(const std::string &boss_scope, const std::vector<std::string> &hosts) {
 	// Runs inside the signed-in Fusion page, so it inherits the session cookie.
 	// The anti-CSRF token has to be fetched first: tokenrelay rejects a request
 	// without it, which is what stops another site from doing this.
 	std::string script = R"JS((async () => {
   try {
+    const hosts = TOKEN_HOSTS;
+    if (hosts.length && !hosts.includes(location.host)) { return {status: 'waiting', detail: 'at ' + location.host}; }
     const csrfResponse = await fetch('/fscmRestApi/anticsrf', {method: 'GET', credentials: 'same-origin'});
     if (!csrfResponse.ok) { return {status: 'waiting'}; }
     const csrf = await csrfResponse.json();
@@ -166,6 +169,11 @@ std::string TokenCollectionScript(const std::string &boss_scope) {
     return {status: 'waiting', detail: String(error)};
   }
 })())JS";
+	std::string list;
+	for (const auto &host : hosts) {
+		list += (list.empty() ? "" : ",") + json::QuoteString(host);
+	}
+	script.replace(script.find("TOKEN_HOSTS"), 11, "[" + list + "]");
 	// The BOSS token is asked for only when a pod is set: its scope names the pod.
 	script.replace(script.find("BOSS_SCOPE"), 10, json::QuoteString(boss_scope));
 	return script;
@@ -334,7 +342,10 @@ BrowserAuthResult PollForToken(WebSocket &socket, const BrowserAuthSettings &set
 		if (settings.is_cancelled && settings.is_cancelled()) {
 			throw CancelledError("The sign-in was cancelled");
 		}
-		const auto expression = json::QuoteString(TokenCollectionScript(settings.boss_scope));
+		const auto expression = json::QuoteString(TokenCollectionScript(
+		    settings.boss_scope, settings.host.empty()
+		                             ? std::vector<std::string> {}
+		                             : std::vector<std::string> {settings.host, HostOf(settings.login_url)}));
 		evaluations.insert(next_message_id);
 		send("Runtime.evaluate",
 		     "{\"expression\":" + expression + ",\"awaitPromise\":true,\"returnByValue\":true}");
@@ -421,6 +432,12 @@ BrowserAuthResult AuthenticateThroughBrowser(const BrowserAuthSettings &settings
 	}
 	if (settings.login_url.empty()) {
 		throw PermanentError("Browser sign-in needs the Fusion URL to open: set sso_login_url on the secret");
+	}
+	// It becomes an argument of the browser, where one that starts with -- is a switch.
+	if (SendsInTheClear(settings.login_url) ||
+	    std::any_of(settings.login_url.begin(), settings.login_url.end(),
+	                [](char c) { return static_cast<unsigned char>(c) <= ' ' || c == 0x7F; })) {
+		throw PermanentError("SSO_LOGIN_URL has to be an https:// address, not " + PrintableUrl(settings.login_url));
 	}
 
 	auto profile_dir = settings.profile_dir;

@@ -35,6 +35,7 @@
 #include "ofquack/metadata_fetch.hpp"
 #include "ofquack/metadata_functions.hpp"
 #include "ofquack/oracle_type_map.hpp"
+#include "ofquack/remote_entry.hpp"
 #include "ofquack/sql_rewrite.hpp"
 #include "ofquack/rest_function.hpp"
 #include "ofquack/rods_function.hpp"
@@ -1111,6 +1112,7 @@ public:
 	}
 
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override {
+		state->RequireSamePrincipal();
 		ResolveColumns(context);
 		auto &cache = MetadataCache::Get();
 		if (tables_revision != cache.TablesRevision(state->endpoint_key) ||
@@ -1255,24 +1257,67 @@ public:
 		state->listed_generation = cache.Generation();
 		state->listed_with_columns = std::make_unique<std::unordered_set<string>>(
 		    cache.TablesWithColumns(state->endpoint_key, CATALOG_CACHE_TTL_SECONDS));
-		return names;
+		return offered.Offer(std::move(names));
 	}
 
 	//! Called once per name offered by GetDefaultEntries, and once for a name
 	//! looked up directly. Both must be cheap, so neither fetches columns: a
 	//! query resolves them in GetScanFunction instead.
 	unique_ptr<CatalogEntry> CreateDefaultEntry(ClientContext &context, const Identifier &entry_name) override {
-		return FusionTableEntry::Create(context, catalog, schema, state, entry_name.GetIdentifierName(),
-		                                /* lazy */ true);
+		auto entry = FusionTableEntry::Create(context, catalog, schema, state, entry_name.GetIdentifierName(),
+		                                      /* lazy */ true);
+		return entry ? std::move(entry) : offered.None(entry_name);
 	}
 
 private:
 	SchemaCatalogEntry &schema;
 	std::shared_ptr<FusionAttachedState> state;
+	OfferedNames offered;
 };
 
 //! The schema of an attached catalog that holds the RODS views.
 const char *const RODS_SCHEMA = "rods";
+
+//! A schema nothing can be created, altered or dropped in: DuckDB would keep
+//! the new object locally, and a view would stand in for the Fusion table of
+//! its name.
+class FusionSchemaEntry : public DuckSchemaEntry {
+public:
+	using DuckSchemaEntry::DuckSchemaEntry;
+
+	optional_ptr<CatalogEntry> CreateFunction(CatalogTransaction, CreateFunctionInfo &) override {
+		Refuse();
+	}
+	optional_ptr<CatalogEntry> CreateIndex(CatalogTransaction, CreateIndexInfo &, TableCatalogEntry &) override {
+		Refuse();
+	}
+	optional_ptr<CatalogEntry> CreateView(CatalogTransaction, CreateViewInfo &) override {
+		Refuse();
+	}
+	optional_ptr<CatalogEntry> CreateSequence(CatalogTransaction, CreateSequenceInfo &) override {
+		Refuse();
+	}
+	optional_ptr<CatalogEntry> CreateTableFunction(CatalogTransaction, CreateTableFunctionInfo &) override {
+		Refuse();
+	}
+	optional_ptr<CatalogEntry> CreateType(CatalogTransaction, CreateTypeInfo &) override {
+		Refuse();
+	}
+	//! COMMENT ON too: the entries of Fusion's tables have no copy to alter, and
+	//! DuckDB answers that with an internal error that invalidates the database.
+	void Alter(CatalogTransaction, AlterInfo &) override {
+		Refuse();
+	}
+	void DropEntry(ClientContext &, DropInfo &) override {
+		Refuse();
+	}
+
+private:
+	[[noreturn]] static void Refuse() {
+		throw NotImplementedException("ofquack is read-only: nothing can be created, altered or dropped in an attached "
+		                              "Oracle Fusion catalog");
+	}
+};
 
 class FusionCatalog : public DuckCatalog {
 public:
@@ -1373,8 +1418,17 @@ public:
 	optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) override {
 		// DuckCatalog::Initialize creates `main` through this very method, so
 		// refusing unconditionally would refuse our own construction.
-		if (info.SchemaName() == DEFAULT_SCHEMA || initializing) {
-			return DuckCatalog::CreateSchema(transaction, info);
+		if (initializing) {
+			auto entry = make_uniq<FusionSchemaEntry>(*this, info);
+			auto &created = *entry;
+			if (GetSchemaCatalogSet().CreateEntry(transaction, info.SchemaName(), std::move(entry), LogicalDependencyList())) {
+				return created;
+			}
+			return nullptr;
+		}
+		if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT && info.ParentSchemas().empty() &&
+		    GetSchemaCatalogSet().GetEntry(transaction, info.SchemaName())) {
+			return nullptr;
 		}
 		throw NotImplementedException("ofquack exposes its own schemas and cannot create another");
 	}
@@ -1479,7 +1533,9 @@ unique_ptr<Catalog> FusionAttach(optional_ptr<StorageExtensionInfo>, ClientConte
 	// DML entry point below throws. That covers the paths DuckDB's own
 	// modified_databases check would have caught, and the internal ones it
 	// would not.
-	(void)options;
+	// ATTACH ... (READ_ONLY) has already marked the database by now, so DuckDB
+	// refuses writes to it itself; only its local storage is opened as usual.
+	options.access_mode = AccessMode::AUTOMATIC;
 	info.path = ":memory:";
 
 	auto catalog = make_uniq<FusionCatalog>(db, std::move(state));
@@ -1719,14 +1775,14 @@ void PushAggregate(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 		    distinct.distinct_targets.size() != bindings.size()) {
 			return;
 		}
-		for (const auto &target : distinct.distinct_targets) {
-			if (target->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-				return;
-			}
-			const auto binding = target->Cast<BoundColumnRefExpression>().Binding();
-			if (std::find(bindings.begin(), bindings.end(), binding) == bindings.end() ||
-			    std::find(read_as.begin(), read_as.end(), binding) != read_as.end() ||
-			    !add("", *target, target->GetReturnType(), binding)) {
+		// In the order of its columns, which what is above can read by position.
+		for (const auto &binding : bindings) {
+			const auto target = std::find_if(distinct.distinct_targets.begin(), distinct.distinct_targets.end(),
+			                                 [&](const unique_ptr<Expression> &candidate) {
+				                                 return candidate->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+				                                        candidate->Cast<BoundColumnRefExpression>().Binding() == binding;
+			                                 });
+			if (target == distinct.distinct_targets.end() || !add("", **target, (*target)->GetReturnType(), binding)) {
 				return;
 			}
 		}
@@ -1791,17 +1847,18 @@ void PushAggregate(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &
 	function.projection_pushdown = false;
 	function.cardinality = nullptr;
 	function.get_table_entry = nullptr;
-	const auto get_index = get.table_index;
-	auto scan = make_uniq<LogicalGet>(get_index, std::move(function), std::move(pushed), types, names);
+	// Indexes of their own: a DISTINCT has its child's bindings, so a scan that kept
+	// the old index would have the projection below read itself.
+	const auto scan_index = input.optimizer.binder.GenerateTableIndex();
+	auto scan = make_uniq<LogicalGet>(scan_index, std::move(function), std::move(pushed), types, names);
 	vector<ColumnIndex> ids;
 	vector<unique_ptr<Expression>> select;
 	for (idx_t index = 0; index < types.size(); index++) {
 		ids.emplace_back(index);
-		select.push_back(make_uniq<BoundColumnRefExpression>(types[index], ColumnBinding(get_index, ProjectionIndex(index))));
+		select.push_back(make_uniq<BoundColumnRefExpression>(types[index], ColumnBinding(scan_index, ProjectionIndex(index))));
 	}
 	scan->SetColumnIds(std::move(ids));
 
-	// Read by what read the operator, at an index of its own.
 	const auto estimate = op->has_estimated_cardinality ? op->estimated_cardinality : 1;
 	const auto index = input.optimizer.binder.GenerateTableIndex();
 	auto projection = make_uniq<LogicalProjection>(index, std::move(select));

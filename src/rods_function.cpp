@@ -862,7 +862,7 @@ public:
 		for (const auto &view : listed) {
 			names.emplace_back(view.second.first);
 		}
-		return names;
+		return offered.Offer(std::move(names));
 	}
 
 	//! Only names the listing holds: an entry, once made, stays in the catalog,
@@ -891,7 +891,7 @@ public:
 			}
 			const auto found = listed.find(StringUtil::Upper(wanted));
 			if (found == listed.end()) {
-				return nullptr;
+				return offered.None(entry_name);
 			}
 			entry_label = found->second.first;
 			target = found->second.second;
@@ -938,6 +938,7 @@ private:
 	std::mutex lock;
 	//! Upper-cased name to (name, module.businessObject.view).
 	std::map<string, std::pair<string, string>> listed;
+	OfferedNames offered;
 	bool loaded = false;
 	uint64_t loaded_revision = 0;
 };

@@ -35,10 +35,14 @@ std::string Quoted(const std::string &text) {
 }
 
 //! A name that goes into SQL and a path: letters, digits, _ and $ only.
+bool IsName(const std::string &name) {
+	return !name.empty() && std::all_of(name.begin(), name.end(), [](char c) {
+		return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
+	});
+}
+
 void RequireName(const std::string &name, const std::string &what) {
-	if (name.empty() || !std::all_of(name.begin(), name.end(), [](char c) {
-		    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
-	    })) {
+	if (!IsName(name)) {
 		throw PermanentError("RODS: '" + name + "' is not a " + what + " name");
 	}
 }
@@ -303,6 +307,11 @@ RodsView ResolveRodsView(const std::string &module, const std::string &business_
 	std::set<std::string> lowered;
 	for (const auto &name : names) {
 		bool described = false;
+		if (!IsName(name)) {
+			// It would go into the statement as it is.
+			out.not_read.push_back(name + " (not a plain name)");
+			continue;
+		}
 		for (const auto &object : chain) {
 			const auto found = object.fields.find(name);
 			if (found == object.fields.end()) {

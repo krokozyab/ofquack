@@ -2223,6 +2223,59 @@ void TestRodsRequestMatchesTheCheckedShape() {
 	      "{\"s1\":\"Dec-26\"}}");
 }
 
+//! Audit: what a crafted address, link, name or value may not do.
+void TestHostileAddressesAndValues() {
+	using namespace ofquack;
+	// A :// in a query starts no authority, \ ends one, a scheme has any case.
+	CHECK(HostOf("attacker.com/token?x=://127.0.0.1") == "attacker.com");
+	CHECK(HostOf("https://evil.com\\@good.com/") == "evil.com");
+	CHECK(HostOf("HttpS://Fa.example.com:443/x") == "fa.example.com");
+	CHECK(SendsInTheClear("attacker.com/token?x=://127.0.0.1") && SendsInTheClear("file://localhost/etc/passwd"));
+	CHECK(SendsInTheClear("gopher://127.0.0.1:6379/x") && !SendsInTheClear("http://127.0.0.1:8080/x"));
+	CHECK(PrintableUrl("a.com/x?secret=://b") == "a.com/x");
+	std::string host;
+	std::string path;
+	uint16_t port = 0;
+	CHECK(!ParseWebSocketUrl("ws://127.0.0.1:9222/a\r\nX: y", host, port, path));
+	CHECK(ParseWebSocketUrl("ws://127.0.0.1:9222/devtools/page/1", host, port, path));
+	try {
+		WebSocket socket("ws://169.254.169.254:80/latest");
+		CHECK(false);
+	} catch (const PermanentError &) {
+	}
+	// Only the page of a host the token is for is asked for one.
+	CHECK(TokenCollectionScript("", {"fa.example.com"}).find("const hosts = [\"fa.example.com\"]") != std::string::npos);
+	for (const auto *link : {"..%2f..%2fx", "a%5C..%5Cx", "a\\x", "../x"}) {
+		try {
+			RestRelative("https://h/fscmRestApi/resources/" + std::string(link), "h", "fscmRestApi");
+			CHECK(false);
+		} catch (const PermanentError &) {
+		}
+	}
+	// A value that holds the text of a data set's tag is a value.
+	CHECK(!IsJsonReport("<DATA_DS><P_SQL>SELECT '<DS_ROWS>' FROM t</P_SQL><G_1><RESULT><![CDATA[<DS_ROWS>]]></RESULT></G_1></DATA_DS>"));
+	CHECK(IsJsonReport("<DATA_DS>\n<P_MODE>x</P_MODE><P_NONE/><DS_ROWS/></DATA_DS>"));
+	// What follows a one-line hint at the end stays a clause.
+	CHECK(ApplyPagination(NormalizeSql("SELECT * FROM dual merge --+ note\n"), 0, 5).find("note\n OFFSET 0 ROWS") !=
+	      std::string::npos);
+	CHECK(ApplyPagination("((SELECT a FROM t ORDER BY a))", 5, 5) ==
+	      "SELECT a FROM t ORDER BY a OFFSET 5 ROWS FETCH NEXT 5 ROWS ONLY");
+	CHECK(ApplyPagination("(SELECT 1 FROM t) UNION (SELECT 2 FROM t)", 0, 5).rfind("(SELECT 1", 0) == 0);
+	CHECK(DecodeXmlgenName("A_x0000_B") == "A_x0000_B" && DecodeXmlgenName("A_xD800_") == "A_xD800_");
+	CHECK(DecodeXmlgenName("A_x0023_") == "A#");
+	// Fusion counts more nested rows than it gave: not the whole collection.
+	CHECK(!WholeNestedPage(std::string("{\"items\":[{\"Id\":1}],\"hasMore\":false,\"totalResults\":2}"), {{"Id", "integer"}}));
+	CHECK(WholeNestedPage(std::string("{\"items\":[{\"Id\":1}],\"hasMore\":false,\"totalResults\":1}"), {{"Id", "integer"}}));
+	// No colon anywhere: the prefix search used to run to the start for every tag.
+	std::string page = "<Envelope>";
+	for (int i = 0; i < 400000; i++) {
+		page += "<b>x</b>";
+	}
+	const auto began = std::chrono::steady_clock::now();
+	DescribeFailure(page);
+	CHECK(std::chrono::steady_clock::now() - began < std::chrono::seconds(5));
+}
+
 //! The next page of a two-part key, beside a filter: the shape checked live.
 void TestRodsRequestSeeksAfterTheLastKey() {
 	auto view = JournalLines();
@@ -3008,6 +3061,7 @@ const TestCase TESTS[] = {
     {"rods request matches the checked shape", TestRodsRequestMatchesTheCheckedShape},
     {"rods request without filter reads the view", TestRodsRequestWithoutFilterReadsTheView},
     {"rods request seeks after the last key", TestRodsRequestSeeksAfterTheLastKey},
+    {"hostile addresses and values", TestHostileAddressesAndValues},
     {"last request is kept", TestLastRequestIsKept},
     {"carriage returns only in result text", TestCarriageReturnsOnlyInResultText},
     {"review 16 parsers", TestReview16Parsers},

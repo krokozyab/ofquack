@@ -96,6 +96,10 @@ struct HeaderList {
 		curl_slist_free_all(list);
 	}
 	void Append(const std::string &header) {
+		// A token or a password with a line break in it would write headers of its own.
+		if (header.find_first_of("\r\n") != std::string::npos) {
+			throw PermanentError("A credential holds a line break and cannot be sent in an HTTP header");
+		}
 		auto *appended = curl_slist_append(list, header.c_str());
 		if (!appended) {
 			// The old list is still ours to free; sending without the header is not an option.
@@ -176,6 +180,11 @@ HttpResponse HttpClient::Perform(const HttpRequest &request, bool post) {
 	// Only there: set at all, the option replaces NO_PROXY for every other host.
 	curl_easy_setopt(handle, CURLOPT_NOPROXY, IsLoopbackUrl(request.url) ? "*" : nullptr);
 	curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+	curl_easy_setopt(handle, CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+	curl_easy_setopt(handle, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
 
 	if (request.is_cancelled) {
 		curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L);

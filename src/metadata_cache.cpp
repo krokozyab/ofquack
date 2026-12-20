@@ -7,6 +7,7 @@
 #include "ofquack/token_cache.hpp"
 
 #include <chrono>
+#include <filesystem>
 #include <cstdint>
 #include <set>
 
@@ -75,6 +76,9 @@ std::string DefaultCachePath() {
 		if (!fs->DirectoryExists(directory)) {
 			fs->CreateDirectory(directory);
 		}
+		// Its owner's alone: user names, the dictionary and the browser's profile are in it.
+		std::error_code ignored;
+		std::filesystem::permissions(std::filesystem::u8path(directory), std::filesystem::perms::owner_all, ignored);
 	} catch (const std::exception &) {
 		return {};
 	}

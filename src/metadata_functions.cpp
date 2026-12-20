@@ -6,6 +6,7 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "ofquack/errors.hpp"
+#include "ofquack/host_throttle.hpp"
 #include "ofquack/fusion_connection.hpp"
 #include "ofquack/function_docs.hpp"
 #include "ofquack/metadata_cache.hpp"
@@ -412,6 +413,9 @@ unique_ptr<FunctionData> CacheWarmBind(ClientContext &context, TableFunctionBind
 		                  cache.Path());
 	}
 	auto bind_data = make_uniq<MaterialisedBindData>();
+	bind_data->pinned = true;
+	bind_data->config = config;
+	bind_data->principal = principal;
 	bind_data->run = [config, principal, endpoint_key, options, pattern, limit,
 	                  named = input.named_parameters](ClientContext &context) {
 	auto &cache = MetadataCache::Get();
@@ -628,7 +632,7 @@ unique_ptr<FunctionData> CacheStatusBind(ClientContext &context, TableFunctionBi
 	try {
 		FusionScanOptions options;
 		const auto config = ResolveFusionConfig(context, input.named_parameters, options);
-		display_endpoint = config.endpoint;
+		display_endpoint = ofquack::PrintableUrl(config.endpoint);
 		principal = CachePrincipal(config);
 		if (!principal.empty()) {
 			endpoint_key = EndpointKey(config, options.schema, principal);
@@ -689,12 +693,18 @@ unique_ptr<FunctionData> CacheInvalidateBind(ClientContext &context, TableFuncti
 	const auto endpoint_key = EndpointKey(config, options.schema, principal);
 
 	std::string table_name;
+	bool everything = false;
 	const auto table_name_parameter = input.named_parameters.find("table_name");
 	const auto legacy_table_parameter = input.named_parameters.find("table");
 	if (table_name_parameter != input.named_parameters.end() && !table_name_parameter->second.IsNull()) {
 		table_name = table_name_parameter->second.ToString();
 	} else if (legacy_table_parameter != input.named_parameters.end() && !legacy_table_parameter->second.IsNull()) {
 		table_name = legacy_table_parameter->second.ToString();
+	} else {
+		everything = true;
+	}
+	if (!everything && table_name.empty()) {
+		throw BinderException("table_name is empty; leave it out to invalidate everything cached for this instance");
 	}
 
 	auto &cache = MetadataCache::Get();
@@ -704,6 +714,9 @@ unique_ptr<FunctionData> CacheInvalidateBind(ClientContext &context, TableFuncti
 		                  cache.Path());
 	}
 	auto bind_data = make_uniq<MaterialisedBindData>();
+	bind_data->pinned = true;
+	bind_data->config = config;
+	bind_data->principal = principal;
 	bind_data->run = [config, principal, endpoint_key, table_name](ClientContext &) {
 		auto &cache = MetadataCache::Get();
 		const auto tables_before = cache.CountTables(endpoint_key);

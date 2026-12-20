@@ -84,6 +84,11 @@ bool ParseWebSocketUrl(const std::string &url, std::string &host, uint16_t &port
 	auto rest = url.substr(SCHEME.size());
 	const auto slash = rest.find('/');
 	path = slash == std::string::npos ? "/" : rest.substr(slash);
+	// It is written into the request line as it is.
+	if (std::any_of(path.begin(), path.end(),
+	                [](char c) { return static_cast<unsigned char>(c) <= ' ' || static_cast<unsigned char>(c) >= 0x7F; })) {
+		return false;
+	}
 	auto authority = slash == std::string::npos ? rest : rest.substr(0, slash);
 
 	const auto colon = authority.rfind(':');
@@ -307,7 +312,8 @@ WebSocket::WebSocket(const std::string &url) : impl(new Impl()) {
 	sockaddr_in address {};
 	address.sin_family = AF_INET;
 	address.sin_port = htons(port);
-	if (inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1) {
+	if (inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1 ||
+	    address.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
 		// The debugging port is always on loopback; anything else is a mistake
 		// rather than something to resolve.
 		throw PermanentError("The browser debugging address must be a loopback IP, not " + host);
@@ -428,6 +434,9 @@ bool WebSocket::ReceiveText(std::string &payload, int64_t timeout_ms) {
 			case OPCODE_CONTINUATION:
 				if (!assembling) {
 					continue;
+				}
+				if (assembled.size() + frame_payload.size() > MAX_FRAME_BYTES) {
+					throw PermanentError("The browser debugging connection sent a message too large to be one of its own");
 				}
 				assembled += frame_payload;
 				break;

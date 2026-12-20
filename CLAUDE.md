@@ -372,7 +372,10 @@ Things that will bite if changed:
 - `SupportsCreateTable` is a separate hook — `CREATE TABLE` does not go through
   `PlanCreateTableAs`, so without it a local table would quietly appear inside the catalog and
   shadow a real Fusion one.
-- The attachment is **not** marked `READ_ONLY`: DuckDB refuses an in-memory database in
+- `main`, `rods` and the `rest` schemas are `FusionSchemaEntry`, which refuses every create, alter and drop: a local
+  view would stand in for the Fusion table of its name, and `COMMENT ON` ended in an internal error. A name offered to
+  a listing and then not made is one too, so the generators answer through `OfferedNames`.
+- The attachment is **not** marked `READ_ONLY` unless the user asks (`ATTACH … (READ_ONLY)`): DuckDB refuses an in-memory database in
   read-only mode, and `info.path` is replaced with `:memory:` because a `DuckCatalog` opens a
   local storage manager from it. Read-only is enforced by the catalog's own refusals instead.
 
@@ -552,7 +555,7 @@ What Fusion does below was seen live on dev1, here (2026-12-20) or by the JDBC d
 
 - `REST-Framework-Version: 4` always: without it Fusion dropped the second condition of a `q=` silently.
 - **Every filter stays with the scan** (the translator given to `SplitFusionFilters` notes a condition and returns
-  false), so `q=` only narrows. Not sent: `= ''` (matched every row), text with `'` `*` `\` `;`, text order, datetime.
+  false), so `q=` only narrows. Not sent: `= ''` (matched every row), `<>` on text (where case is ignored it would lose rows), text with `'` `*` `\` `;`, text order, datetime.
 - A finder with a missing or empty value answers **every row**; `RestFinderCall` checks it against the describe.
 - `RestPager` is the one place that decides a read is whole: by key (`Id > last`) for one queryable integer key of a
   top resource, else by offset with no row twice and as many rows as `totalResults`. A row without a key is

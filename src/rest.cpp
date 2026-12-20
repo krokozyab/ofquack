@@ -338,7 +338,11 @@ std::optional<RestPage> WholeNestedPage(const std::optional<std::string> &nested
 	if (collection.Text("items").empty() || collection.Text("hasMore") != "false") {
 		return std::nullopt;
 	}
-	return ParseRestPage(*nested, 0, fields);
+	auto page = ParseRestPage(*nested, 0, fields);
+	if (page.total > static_cast<int64_t>(page.items.size())) {
+		return std::nullopt;
+	}
+	return page;
 }
 
 std::string NestedSelf(const std::optional<std::string> &nested) {
@@ -358,7 +362,8 @@ std::string RestRelative(const std::string &href, const std::string &host, const
 	const auto path = href.substr(slash);
 	const auto bare = Lower(path.substr(0, path.find_first_of("?#")));
 	if (path.rfind("/" + family + "/resources/", 0) != 0 || bare.find("/..") != std::string::npos ||
-	    bare.find("%2e") != std::string::npos ||
+	    bare.find("%2e") != std::string::npos || bare.find("%2f") != std::string::npos ||
+	    bare.find("%5c") != std::string::npos || bare.find('\\') != std::string::npos ||
 	    std::any_of(path.begin(), path.end(), [](char c) { return static_cast<unsigned char>(c) <= ' '; })) {
 		throw PermanentError("REST: a link leads outside /" + family + "/resources/ and is not followed");
 	}

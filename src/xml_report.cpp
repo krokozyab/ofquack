@@ -503,8 +503,9 @@ std::string KeepCarriageReturns(const std::string &xml) {
 		if (end == std::string::npos) {
 			return std::string::npos;
 		}
-		const auto colon = xml.rfind(':', end);
-		const auto local = colon != std::string::npos && colon >= name ? colon + 1 : name;
+		// Within the tag: a search of the whole text for each one took quadratic time.
+		const auto colon = std::string_view(xml).substr(name, end - name).rfind(':');
+		const auto local = colon != std::string_view::npos ? name + colon + 1 : name;
 		if (xml.compare(local, end - local, "RESULT") != 0 || end - local != 6) {
 			return std::string::npos;
 		}

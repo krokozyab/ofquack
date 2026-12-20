@@ -605,7 +605,9 @@ private:
 			} else if (const auto cached = OAuthCachedToken(config.oauth); !cached.empty()) {
 				authorization = "Authorization: Bearer " + cached;
 			} else if (breaker->CurrentState() == CircuitBreaker::State::OPEN) {
-				break; // RequireClosed below says why, without asking the identity provider
+				// Says why, without asking the identity provider. When the recovery
+				// window ended just now it lets this through, and a token is asked for.
+				ProbeRelease probe(*breaker, breaker->RequireClosed(host));
 			}
 		}
 		RequirePrincipal(authorization, context);

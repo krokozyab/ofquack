@@ -47,7 +47,9 @@ const ColumnList &RemoteEntry::GetColumns() const {
 
 TableFunction RemoteEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
 	// The catalog is the person's who attached it, as its main schema is.
-	if (!principal.empty() && CachePrincipal(config) != principal) {
+	// Not being signed in any more is left for the read to report.
+	const auto current = CachePrincipal(config);
+	if (!principal.empty() && !current.empty() && current != principal) {
 		throw BinderException("Another user has signed in to Oracle Fusion since this catalog was attached. "
 		                      "DETACH it and ATTACH it again");
 	}
