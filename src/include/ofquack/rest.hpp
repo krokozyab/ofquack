@@ -2,8 +2,8 @@
 
 #include <cstdint>
 #include <optional>
-#include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -126,8 +126,8 @@ constexpr uint64_t REST_EXPAND_ROWS = 100;
 //! Pages through one collection and decides when it has been read whole.
 //!
 //! By key when it can: rows after the last key seen, so nothing shifts under
-//! the read. Otherwise by offset, which proves itself: no row may come in two
-//! pages, and the rows must be as many as Fusion counts.
+//! the read. Otherwise by offset, which proves itself: no row may come twice,
+//! and the rows must be as many as Fusion counts.
 class RestPager {
 public:
 	RestPager() = default;
@@ -164,7 +164,7 @@ private:
 	uint64_t pages = 0;
 	int64_t total = -1;
 	std::optional<std::string> last;
-	std::set<std::string> seen;
+	std::unordered_set<std::string> seen;
 	bool done = false;
 };
 

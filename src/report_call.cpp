@@ -118,4 +118,18 @@ std::string ExecuteJsonReport(const std::string &json_report, const std::string 
 	}
 }
 
+std::optional<bool> KnownReports::Find(const std::string &key, int64_t now_seconds) {
+	std::lock_guard<std::mutex> guard(lock);
+	const auto found = known.find(key);
+	if (found == known.end() || (!found->second.first && now_seconds - found->second.second >= ABSENT_FOR_SECONDS)) {
+		return std::nullopt;
+	}
+	return found->second.first;
+}
+
+void KnownReports::Put(const std::string &key, bool exists, int64_t now_seconds) {
+	std::lock_guard<std::mutex> guard(lock);
+	known[key] = {exists, now_seconds};
+}
+
 } // namespace ofquack

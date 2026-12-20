@@ -1331,6 +1331,45 @@ void TestEndpointNormalisation() {
 	CHECK(NormalizeFusionEndpoint("   ").empty());
 }
 
+//! Messages show where a request went, never what else its URL carried.
+void TestUrlsAreShownWithoutCredentials() {
+	using ofquack::PrintableUrl;
+	CHECK(PrintableUrl("https://u:p%40ss@fa.example.com:8443/a/b?token=x#y") == "https://fa.example.com:8443/a/b");
+	CHECK(PrintableUrl("u:p@fa.example.com") == "fa.example.com");
+	CHECK(PrintableUrl("https://fa.example.com/a@b") == "https://fa.example.com/a@b");
+	CHECK(PrintableUrl("https://u:p@h?x=/@y") == "https://h" && PrintableUrl("").empty());
+
+	CHECK(!ofquack::SendsInTheClear("HTTPS://fa.example.com") && ofquack::SendsInTheClear("http://fa.example.com"));
+	CHECK(!ofquack::SendsInTheClear("http://127.0.0.1:80/x") && !ofquack::SendsInTheClear("http://[::1]:80/x"));
+	// A name that only begins like this machine's.
+	CHECK(ofquack::SendsInTheClear("http://127.0.0.1.example.com") &&
+	      ofquack::SendsInTheClear("http://localhost@fa.example.com"));
+
+	ofquack::HttpRequest request;
+	request.url = "http://user:hidden@127.0.0.1:1/path?key=secret";
+	request.connect_timeout_seconds = 1;
+	request.read_timeout_seconds = 1;
+	std::string error;
+	try {
+		ofquack::HttpClient().Get(request);
+	} catch (const ofquack::FusionError &failed) {
+		error = failed.what();
+	}
+	CHECK(error.find("GET http://127.0.0.1:1/path") != std::string::npos);
+	CHECK(error.find("hidden") == std::string::npos && error.find("secret") == std::string::npos);
+}
+
+//! A report deployed while the process runs is found, one that is there is not asked about again.
+void TestAbsentReportIsAskedAboutAgain() {
+	ofquack::KnownReports known;
+	const auto later = 1000 + ofquack::KnownReports::ABSENT_FOR_SECONDS;
+	CHECK(!known.Find("r", 1000));
+	known.Put("r", false, 1000);
+	CHECK(known.Find("r", later - 1) == std::optional<bool>(false) && !known.Find("r", later));
+	known.Put("r", true, later);
+	CHECK(known.Find("r", later * 100) == std::optional<bool>(true));
+}
+
 //! sso_login_url is optional: the report endpoint and the application share a
 //! host, and reaching the application unauthenticated is what triggers the
 //! sign-on redirect. Asking for it again would be asking twice for one fact.
@@ -2479,6 +2518,8 @@ void TestRestPagerReadsTheWholeOrFails() {
 	CHECK(Throws([&]() { repeats.Accept(RestRows({"3"}, false)); }));
 	steps.Accept(RestRows({"4"}, false));
 	CHECK(steps.Done());
+	// Twice in one page too, though the count is right.
+	CHECK(Throws([&]() { by_offset().Accept(RestRows({"1", "1", "3"}, false, 3)); }));
 	auto misses = by_offset();
 	misses.Accept(RestRows({"5"}, true, 3));
 	CHECK(Throws([&]() { misses.Accept(RestRows({"4"}, false)); }));
@@ -2863,6 +2904,8 @@ const TestCase TESTS[] = {
     {"token for keeps to one person", TestTokenForKeepsToOnePerson},
     {"column splitting a tie", TestColumnSplittingATie},
     {"oauth token form", TestOAuthTokenForm},
+    {"urls are shown without credentials", TestUrlsAreShownWithoutCredentials},
+    {"absent report is asked about again", TestAbsentReportIsAskedAboutAgain},
     {"probe past any end is no longer than a page", TestProbePastAnyEndIsNoLongerThanAPage},
     {"json report refuses duplicate names", TestJsonReportRefusesDuplicateNames},
     {"inference keeps numbers that do not fit", TestInferenceKeepsNumbersThatDoNotFit},

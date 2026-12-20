@@ -1,8 +1,12 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ofquack {
@@ -46,5 +50,21 @@ using SendReport = std::function<std::string(ReportCall, const std::string &repo
 //! (ORA-40654: ROWID, LONG, XMLTYPE) go through `xmlgen_report`, if that is one.
 std::string ExecuteJsonReport(const std::string &json_report, const std::string &xmlgen_report,
                               const SendReport &send);
+
+//! Which reports are there, per report and person. "It is there" holds for the
+//! process; "it is not" for a while only, or a report deployed meanwhile would
+//! go unused until a restart.
+class KnownReports {
+public:
+	static constexpr int64_t ABSENT_FOR_SECONDS = 600;
+
+	std::optional<bool> Find(const std::string &key, int64_t now_seconds);
+	void Put(const std::string &key, bool exists, int64_t now_seconds);
+
+private:
+	std::mutex lock;
+	//! Whether it is there, and when that was seen.
+	std::map<std::string, std::pair<bool, int64_t>> known;
+};
 
 } // namespace ofquack

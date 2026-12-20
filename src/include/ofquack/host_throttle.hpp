@@ -54,6 +54,17 @@ std::shared_ptr<CircuitBreaker> BreakerForHost(const std::string &host, const Ci
 //! Host part of a URL, used as the throttle and breaker key.
 std::string HostOf(const std::string &url);
 
+//! Whether the URL names this machine: 127.0.0.1, localhost or [::1].
+bool IsLoopbackUrl(const std::string &url);
+
+//! Whether credentials sent to the URL could be read on the way: anything but
+//! https, except to this machine.
+bool SendsInTheClear(const std::string &url);
+
+//! The URL for a message: without the user and password, the query and the
+//! fragment it may carry.
+std::string PrintableUrl(const std::string &url);
+
 //! Completes an endpoint that names only the instance.
 //!
 //! The BI Publisher service lives at the same path on every Fusion instance,

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <iterator>
 #include <mutex>
 #include <unordered_map>
 
@@ -49,6 +50,7 @@ CachedToken TokenCache::Lookup(const std::string &host) {
 	// The buffer is applied here rather than at store time, so a token that has
 	// aged past usefulness reports itself as absent.
 	if (state.now() >= entry->second.expires_at_epoch) {
+		state.tokens.erase(entry);
 		return {};
 	}
 	return entry->second;
@@ -87,6 +89,10 @@ void TokenCache::Store(const std::string &host, const std::string &access_token,
 	const auto margin = std::min<int64_t>(TOKEN_EXPIRY_BUFFER_SECONDS, lifetime > 0 ? lifetime / 2 : 0);
 	token.expires_at_epoch = expires_at - margin;
 
+	// A client no one looks up again must not keep its last token here for good.
+	for (auto held = state.tokens.begin(); held != state.tokens.end();) {
+		held = token.obtained_at_epoch >= held->second.expires_at_epoch ? state.tokens.erase(held) : std::next(held);
+	}
 	state.tokens[host] = std::move(token);
 }
 

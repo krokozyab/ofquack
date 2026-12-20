@@ -373,6 +373,19 @@ ofquack::FusionConfig ResolveFusionConfig(ClientContext &context, const named_ar
 
 	// Named parameters win over the secret: they are the more specific request.
 	if (!endpoint_override.empty()) {
+		const auto host = ofquack::HostOf(ofquack::NormalizeFusionEndpoint(endpoint_override));
+		const auto own = ofquack::HostOf(ofquack::NormalizeFusionEndpoint(config.endpoint));
+		if (!own.empty() && host != own) {
+			// The secret's password, token or sign-in page belong to its own host.
+			if (NamedString(named_parameters, "username").empty() || NamedString(named_parameters, "password").empty()) {
+				throw BinderException("Secret '%s' is for %s, and its credentials are not sent to %s. Create a secret for "
+				                      "that host, or pass username := and password := for it",
+				                      entry->secret->GetName().GetIdentifierName(), own, host);
+			}
+			config.token.clear();
+			config.oauth = {};
+			options.sso = {};
+		}
 		config.endpoint = endpoint_override;
 	}
 	const auto report_path_override = NamedString(named_parameters, "report_path");
@@ -437,6 +450,10 @@ ofquack::FusionConfig ResolveFusionConfig(ClientContext &context, const named_ar
 	// that naming the host and naming the full service URL are one connection
 	// rather than two.
 	config.endpoint = ofquack::NormalizeFusionEndpoint(config.endpoint);
+	if (ofquack::SendsInTheClear(config.endpoint)) {
+		throw BinderException("ENDPOINT %s is not https: the credentials and the data would travel unencrypted",
+		                      ofquack::PrintableUrl(config.endpoint));
+	}
 	if (config.report_path.empty()) {
 		throw BinderException("No REPORT_PATH: set it on the secret or pass "
 		                      "report_path := '/Custom/Financials/RP_ARB.xdo'");

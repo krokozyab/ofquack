@@ -74,6 +74,30 @@ std::string HostOf(const std::string &url) {
 	return rest;
 }
 
+bool IsLoopbackUrl(const std::string &url) {
+	const auto host = HostOf(url);
+	// [::1]:8080 is one host with its port.
+	const auto bare = host.rfind('[', 0) == 0 ? host.substr(0, host.find(']') + 1) : host.substr(0, host.find(':'));
+	return bare == "127.0.0.1" || bare == "localhost" || bare == "[::1]";
+}
+
+bool SendsInTheClear(const std::string &url) {
+	auto scheme = url.substr(0, 8);
+	std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+	               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return scheme != "https://" && !IsLoopbackUrl(url);
+}
+
+std::string PrintableUrl(const std::string &url) {
+	const auto scheme = url.find("://");
+	const auto authority = scheme == std::string::npos ? 0 : scheme + 3;
+	const auto path = std::min(url.find_first_of("/?#", authority), url.size());
+	const auto end = std::min(url.find_first_of("?#", authority), url.size());
+	const auto at = url.rfind('@', path);
+	const auto host = at == std::string::npos || at < authority ? authority : at + 1;
+	return url.substr(0, authority) + url.substr(host, end - host);
+}
+
 std::string NormalizeFusionEndpoint(const std::string &endpoint) {
 	auto trimmed = endpoint;
 	const auto first = trimmed.find_first_not_of(" \t\r\n");

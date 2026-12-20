@@ -5,13 +5,12 @@
 #include "ofquack/host_throttle.hpp"
 #include "ofquack/json_util.hpp"
 
-#include <algorithm>
-#include <cctype>
 #include "ofquack/token_cache.hpp"
 
 #include <cctype>
 #include <cstdio>
 #include <functional>
+#include <iterator>
 #include <mutex>
 #include <memory>
 #include <map>
@@ -41,14 +40,12 @@ std::string CacheKey(const OAuthClient &client) {
 	       std::to_string(std::hash<std::string>()(client.client_secret));
 }
 
-//! `error: error_description` of an OAuth error response, else its start.
+//! `: error: error_description` of an OAuth error response, or nothing: any
+//! other body is not shown, since it may hold a token.
 std::string Described(const std::string &body) {
 	const auto error = json::StringField(body, "error");
 	const auto description = json::StringField(body, "error_description");
-	if (error.empty() && description.empty()) {
-		return json::Utf8Prefix(body, 300);
-	}
-	return error + (error.empty() || description.empty() ? "" : ": ") + description;
+	return (error.empty() ? "" : ": " + error) + (description.empty() ? "" : ": " + description);
 }
 
 } // namespace
@@ -89,15 +86,19 @@ std::string OAuthAccessToken(const OAuthClient &client, HttpClient &http, uint64
 	// them all. Per client, so a stalled provider holds up only its own, and
 	// the wait stays cancellable.
 	static std::mutex registry_lock;
-	static std::map<std::string, std::shared_ptr<std::timed_mutex>> fetching;
+	static std::map<std::string, std::weak_ptr<std::timed_mutex>> fetching;
 	std::shared_ptr<std::timed_mutex> mine;
 	{
 		std::lock_guard<std::mutex> guard(registry_lock);
-		auto &slot = fetching[key];
-		if (!slot) {
-			slot = std::make_shared<std::timed_mutex>();
+		mine = fetching[key].lock();
+		if (!mine) {
+			// Clients no one is asking for now leave no lock behind.
+			for (auto slot = fetching.begin(); slot != fetching.end();) {
+				slot = slot->second.expired() ? fetching.erase(slot) : std::next(slot);
+			}
+			mine = std::make_shared<std::timed_mutex>();
+			fetching[key] = mine;
 		}
-		mine = slot;
 	}
 	while (!mine->try_lock_for(std::chrono::milliseconds(100))) {
 		if (is_cancelled && is_cancelled()) {
@@ -108,13 +109,8 @@ std::string OAuthAccessToken(const OAuthClient &client, HttpClient &http, uint64
 	if (const auto held = cache.Lookup(key); held.Valid()) {
 		return held.access_token;
 	}
-	const auto host = HostOf(client.token_endpoint);
-	// [::1]:8080 is one host with its port, and HTTPS:// is https.
-	const auto bare = host.rfind('[', 0) == 0 ? host.substr(0, host.find(']') + 1) : host.substr(0, host.find(':'));
-	std::string scheme = client.token_endpoint.substr(0, 8);
-	std::transform(scheme.begin(), scheme.end(), scheme.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-	if (scheme != "https://" && bare != "127.0.0.1" && bare != "localhost" && bare != "[::1]") {
-		throw AuthenticationError("TOKEN_ENDPOINT " + client.token_endpoint +
+	if (SendsInTheClear(client.token_endpoint)) {
+		throw AuthenticationError("TOKEN_ENDPOINT " + PrintableUrl(client.token_endpoint) +
 		                          " is not https, and the request would carry the client secret in the clear");
 	}
 	HttpRequest request;
@@ -129,8 +125,8 @@ std::string OAuthAccessToken(const OAuthClient &client, HttpClient &http, uint64
 	request.read_timeout_seconds = read_timeout_seconds;
 	request.may_resend = true;
 	const auto response = http.Post(request);
-	const auto failed = "The OAuth token request to " + client.token_endpoint + " failed (HTTP " +
-	                    std::to_string(response.status_code) + "): " + Described(response.body);
+	const auto failed = "The OAuth token request to " + PrintableUrl(client.token_endpoint) + " failed (HTTP " +
+	                    std::to_string(response.status_code) + ")" + Described(response.body);
 	if (response.status_code == 408 || response.status_code == 429 || response.status_code >= 500) {
 		throw RetryableError(failed);
 	}
@@ -140,8 +136,8 @@ std::string OAuthAccessToken(const OAuthClient &client, HttpClient &http, uint64
 	}
 	const auto token = json::StringField(response.body, "access_token");
 	if (token.empty()) {
-		throw AuthenticationError("The OAuth token response from " + client.token_endpoint +
-		                          " has no access_token: " + Described(response.body));
+		throw AuthenticationError("The OAuth token response from " + PrintableUrl(client.token_endpoint) +
+		                          " has no access_token" + Described(response.body));
 	}
 	cache.Store(key, token, "", json::IntegerField(response.body, "expires_in"));
 	return token;

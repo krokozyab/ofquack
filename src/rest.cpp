@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 #include <stdexcept>
 
 namespace ofquack {
@@ -530,7 +531,6 @@ void RestPager::Accept(const RestPage &page) {
 		total = page.total;
 	}
 	pages++;
-	std::set<std::string> now;
 	for (const auto &item : page.items) {
 		std::string identity;
 		for (const auto position : key_positions) {
@@ -552,17 +552,15 @@ void RestPager::Accept(const RestPage &page) {
 			last = value;
 			continue;
 		}
-		if (seen.count(identity) != 0 && !identity.empty()) {
-			throw PermanentError("REST: a read of " + label + " repeats a row on a later page, so it would miss others "
-			                     "too. Narrow it with a filter, or run it again");
-		}
 		if (identity.empty() && (pages > 1 || page.has_more)) {
 			throw PermanentError("REST: " + label + " has no key and no links to tell its rows apart, and more than one "
 			                     "page of them. Narrow it with a filter");
 		}
-		now.insert(std::move(identity));
+		if (!identity.empty() && !seen.insert(std::move(identity)).second) {
+			throw PermanentError("REST: a read of " + label + " repeats a row, so it may miss others too. Narrow it with "
+			                     "a filter, or run it again");
+		}
 	}
-	seen.insert(now.begin(), now.end());
 	offset += page.items.size();
 	if (page.has_more) {
 		return;

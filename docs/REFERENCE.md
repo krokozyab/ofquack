@@ -162,6 +162,10 @@ Every function below resolves its connection the same way:
 
 Several secrets and no name is an error listing them, not a guess.
 
+A secret's credentials go to its own host only: `endpoint :=` naming another one is an
+error unless `username :=` and `password :=` for it come along. `ENDPOINT` must be https,
+except on this machine (`127.0.0.1`, `localhost`, `[::1]`).
+
 ---
 
 ## Signing in with SSO

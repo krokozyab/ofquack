@@ -2424,8 +2424,48 @@ void TestCacheIsKeyedByEndpoint() {
 	const auto after_first = script.executed_sql.size();
 
 	// Same report, different host.
-	RunQuery(connection, "SELECT * FROM oracle_fusion_tables(endpoint := 'https://other.example.com/x?WSDL')");
+	RunQuery(connection, "SELECT * FROM oracle_fusion_tables(endpoint := 'https://other.example.com/x?WSDL', "
+	                     "username := 'bob', password := 'bobs')");
 	CHECK(script.executed_sql.size() > after_first);
+}
+
+//! What a secret holds goes to its own host only, and never unencrypted.
+void TestCredentialsStayWithTheirHost() {
+	Script script;
+	script.response = MakeSoapResponse(MakeReportXML(TWO_ROWS));
+	auto installed = InstallFake(script);
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	RunQuery(connection, "CREATE SECRET tok (TYPE oracle_fusion, ENDPOINT 'https://fusion.example.com', REPORT_PATH "
+	                     "'/r.xdo', TOKEN 'stored-token')");
+	RunQuery(connection, "CREATE SECRET sso (TYPE oracle_fusion, PROVIDER browser, ENDPOINT 'https://fusion.example.com', "
+	                     "REPORT_PATH '/r.xdo', SSO_LOGIN_URL 'https://fusion.example.com')");
+	RunQuery(connection, "CREATE SECRET oa (TYPE oracle_fusion, PROVIDER oauth, ENDPOINT 'https://fusion.example.com', "
+	                     "REPORT_PATH '/r.xdo', TOKEN_ENDPOINT 'https://idcs.example.com/t', CLIENT_ID 'a')");
+	const auto ask = [&](const std::string &options) {
+		script.configs.clear();
+		auto result = connection.Query("SELECT * FROM oracle_fusion_query('SELECT NAME, CODE FROM T', " + options + ")");
+		return result->HasError() ? result->GetError() : std::string();
+	};
+	for (const auto *secret : {"fusion", "tok", "sso", "oa"}) {
+		const auto named = std::string("secret := '") + secret + "', ";
+		CHECK(ask(named + "endpoint := 'https://evil.example.com'").find("not sent to evil.example.com") != std::string::npos);
+		CHECK(script.configs.empty());
+		// Half of what it takes is the secret's other half sent along.
+		CHECK(!ask(named + "endpoint := 'https://evil.example.com', username := 'x'").empty() && script.configs.empty());
+	}
+	CHECK(ask("secret := 'tok', endpoint := 'https://other.example.com', username := 'bob', password := 'bobs'").empty());
+	CHECK(script.configs.back().username == "bob" && script.configs.back().password == "bobs" &&
+	      script.configs.back().auth == ofquack::AuthMode::BASIC && script.configs.back().token.empty());
+	// The same host spelt another way is the same host.
+	CHECK(ask("secret := 'fusion', endpoint := 'FUSION.example.com:443'").empty());
+	const std::string own = "username := 'bob', password := 'bobs', report_path := '/r.xdo'";
+	RunQuery(connection, "CREATE SECRET bare (TYPE oracle_fusion, REPORT_PATH '/r.xdo')");
+	const auto clear = ask("secret := 'bare', endpoint := 'http://u:hidden@fusion.example.com', " + own);
+	CHECK(clear.find("is not https") != std::string::npos && clear.find("hidden") == std::string::npos);
+	CHECK(script.configs.empty());
+	CHECK(ask("secret := 'bare', endpoint := 'http://127.0.0.1:9', " + own).empty());
 }
 
 //! Querying the base HR table returns rows the caller may not be entitled to
@@ -3091,6 +3131,7 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 	int issued = 0;
 	std::string accepted;
 	bool client_refused = false;
+	bool odd_token_answer = false;
 	bool bare_401 = false;
 	bool lost_connection_once = false;
 	bool fault_once = false;
@@ -3130,7 +3171,9 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 			if (path == "/token") {
 				token_form = request.substr(request.find("\r\n\r\n") + 4);
 				token_request = request;
-				if (client_refused) {
+				if (odd_token_answer) {
+					body = "{\"accessToken\":\"leaked-value\"}";
+				} else if (client_refused) {
 					status = "401 Unauthorized";
 					body = "{\"error\":\"invalid_client\",\"error_description\":\"Client authentication failed\"}";
 				} else {
@@ -3263,6 +3306,18 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 		error = refused.what();
 	}
 	CHECK(error.find("invalid_client: Client authentication failed") != std::string::npos && requests("/token") == 7);
+	// An answer of another shape is not repeated in the error: it may hold the token.
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		odd_token_answer = true;
+	}
+	error.clear();
+	try {
+		run();
+	} catch (const ofquack::AuthenticationError &refused) {
+		error = refused.what();
+	}
+	CHECK(error.find("no access_token") != std::string::npos && error.find("leaked-value") == std::string::npos);
 	// The secret never goes out unencrypted, other than to this machine.
 	auto plain = config;
 	plain.oauth.token_endpoint = "http://idcs.example.com/token";
@@ -3272,7 +3327,7 @@ void TestOAuthTokenIsRequestedKeptAndRenewed() {
 	} catch (const ofquack::AuthenticationError &refused) {
 		error = refused.what();
 	}
-	CHECK(error.find("is not https") != std::string::npos && requests("/token") == 7);
+	CHECK(error.find("is not https") != std::string::npos && requests("/token") == 8);
 	// Its metadata is the client's own.
 	CHECK(duckdb::CachePrincipal(config).rfind("oauth:app urn:a b@", 0) == 0);
 	{
@@ -5232,6 +5287,7 @@ const TestCase TESTS[] = {
     {"population mutex is released after its users", TestPopulationMutexIsReleasedAfterItsUsers},
     {"cache status does not call unknown complete", TestCacheStatusDoesNotCallUnknownComplete},
     {"cache is keyed by endpoint", TestCacheIsKeyedByEndpoint},
+    {"credentials stay with their host", TestCredentialsStayWithTheirHost},
     {"cache is keyed by principal", TestCacheIsKeyedByPrincipal},
     {"secret schema reaches the dictionary queries", TestSecretSchemaReachesTheDictionaryQueries},
     {"declared columns", TestDeclaredColumns},

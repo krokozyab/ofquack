@@ -150,6 +150,11 @@ SELECT * FROM oracle_fusion_query('SELECT … FROM …', secret := 'fusion', fet
 Secret lookup order: `secret :=` by name → `endpoint :=` by scope → the sole `oracle_fusion`
 secret. Several secrets and no name is an error, not a guess.
 
+Credentials stay with their host: `ResolveFusionConfig` refuses an `endpoint :=` of another host than the
+secret's unless `username :=` and `password :=` come with it (a browser secret too: its `SSO_LOGIN_URL` would
+file one host's token under the other), and a remote endpoint that is not https (`SendsInTheClear`). A URL goes
+into a message through `PrintableUrl` only, and an OAuth answer by its error fields only, never its body.
+
 `oracle_fusion_wsdl_query` was removed in `0.3.0`. It had stood since `0.1.0` as a stub whose
 bind explained the move to `oracle_fusion_query`; calling it now reports that no such function
 exists, which after two releases of warning is the honest answer.
@@ -543,7 +548,7 @@ What Fusion does below was seen live on dev1, here (2026-12-20) or by the JDBC d
   false), so `q=` only narrows. Not sent: `= ''` (matched every row), text with `'` `*` `\` `;`, text order, datetime.
 - A finder with a missing or empty value answers **every row**; `RestFinderCall` checks it against the describe.
 - `RestPager` is the one place that decides a read is whole: by key (`Id > last`) for one queryable integer key of a
-  top resource, else by offset with no row on two pages and as many rows as `totalResults`. A row without a key is
+  top resource, else by offset with no row twice and as many rows as `totalResults`. A row without a key is
   told apart by its `self` link, so `onlyData` is left out then.
 - The server caps `limit` at 500, and an empty field comes as null: a field not there is an error.
 - `expand` applies `limit` to each nested collection too and gives its rows in no fixed order: a nested one that is

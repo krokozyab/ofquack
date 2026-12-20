@@ -122,7 +122,7 @@ void SleepRespectingCancellation(uint64_t delay_ms, const RequestContext &contex
 	if (DescribesPermanentFailure(response.body) || (response.status_code == 500 && IsSoapFault(response.body))) {
 		throw PermanentError("Oracle Fusion rejected the request" + suffix);
 	}
-	const auto message = "Oracle Fusion returned HTTP " + std::to_string(response.status_code) + " for " + url + suffix;
+	const auto message = "Oracle Fusion returned HTTP " + std::to_string(response.status_code) + " for " + PrintableUrl(url) + suffix;
 	if (IsRetryableStatus(response.status_code)) {
 		throw RetryableError(message);
 	}
@@ -154,7 +154,7 @@ bool LooksLikeSignIn(const std::string &location) {
 //! points at the endpoint or at the account's access to BI Publisher, not at
 //! the credentials.
 [[noreturn]] void RedirectedAway(const HttpResponse &response, const std::string &endpoint, AuthMode auth) {
-	const auto target = response.location.empty() ? std::string("an unnamed page") : response.location;
+	const auto target = response.location.empty() ? std::string("an unnamed page") : PrintableUrl(response.location);
 
 	if (!response.location.empty() && !LooksLikeSignIn(response.location)) {
 		throw PermanentError(
@@ -164,7 +164,7 @@ bool LooksLikeSignIn(const std::string &location) {
 		    "points at the BI Publisher service -- it should end in "
 		    "/xmlpserver/services/ExternalReportWSSService?WSDL -- and that the account has the Access SOAP "
 		    "privilege and can open BI Publisher.\nEndpoint used: " +
-		    endpoint);
+		    PrintableUrl(endpoint));
 	}
 
 	if (auth != AuthMode::BASIC) {
@@ -507,19 +507,14 @@ private:
 		return std::to_string(std::hash<std::string>()(header));
 	}
 
-	//! Asked of BI Publisher once per process for each report and person, since a
+	//! Asked of BI Publisher once for each report and person (KnownReports), since a
 	//! transport lives for one query and the question costs a request. Only an
 	//! answer is remembered: without one the old report serves this scan.
 	bool ReportExists(const std::string &path, const std::string &who, const RequestContext &context) {
-		static std::mutex known_lock;
-		static std::map<std::string, bool> known;
+		static KnownReports known;
 		const auto key = config.endpoint + "\n" + path + "\n" + who;
-		{
-			std::lock_guard<std::mutex> guard(known_lock);
-			const auto found = known.find(key);
-			if (found != known.end()) {
-				return found->second;
-			}
+		if (const auto held = known.Find(key, NowEpochMs() / 1000)) {
+			return *held;
 		}
 		std::optional<bool> answer;
 		try {
@@ -536,8 +531,7 @@ private:
 		if (!answer) {
 			return false;
 		}
-		std::lock_guard<std::mutex> guard(known_lock);
-		known[key] = *answer;
+		known.Put(key, *answer, NowEpochMs() / 1000);
 		return *answer;
 	}
 

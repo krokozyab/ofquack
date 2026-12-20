@@ -1,6 +1,7 @@
 #include "ofquack/http_curl.hpp"
 
 #include "ofquack/errors.hpp"
+#include "ofquack/host_throttle.hpp"
 #include "ofquack/retry.hpp"
 
 #include <algorithm>
@@ -114,13 +115,6 @@ struct HttpClient::Impl {
 		if (!handle) {
 			throw PermanentError("Failed to initialise libcurl");
 		}
-		// An empty cookie file enables the in-memory cookie engine: nothing is
-		// read from or written to disk, but cookies set by the server are kept
-		// for the life of this handle. That is what preserves the BI Publisher
-		// session between the pages of one result.
-		curl_easy_setopt(handle, CURLOPT_COOKIEFILE, "");
-		// libcurl advertises what it can decode and inflates the body itself.
-		curl_easy_setopt(handle, CURLOPT_ACCEPT_ENCODING, "");
 	}
 
 	~Impl() {
@@ -147,7 +141,12 @@ HttpResponse HttpClient::Perform(const HttpRequest &request, bool post) {
 	auto *handle = impl->handle;
 	curl_easy_reset(handle);
 	// Reset clears the transfer options but keeps the cookie jar with the handle.
+	// An empty cookie file enables the in-memory cookie engine: nothing is read
+	// from or written to disk, but cookies set by the server are kept for the
+	// life of this handle. That is what preserves the BI Publisher session
+	// between the pages of one result.
 	curl_easy_setopt(handle, CURLOPT_COOKIEFILE, "");
+	// libcurl advertises what it can decode and inflates the body itself.
 	curl_easy_setopt(handle, CURLOPT_ACCEPT_ENCODING, "");
 
 	HeaderList headers;
@@ -175,20 +174,7 @@ HttpResponse HttpClient::Perform(const HttpRequest &request, bool post) {
 	curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
 	// The browser's debugging port is on this machine, whatever HTTP_PROXY says.
 	// Only there: set at all, the option replaces NO_PROXY for every other host.
-	const bool loopback = [&]() {
-		const auto scheme = request.url.find("://");
-		auto host = request.url.substr(scheme == std::string::npos ? 0 : scheme + 3);
-		host = host.substr(0, host.find_first_of("/?#"));
-		host = host.substr(host.rfind('@') == std::string::npos ? 0 : host.rfind('@') + 1);
-		if (host.rfind('[', 0) != 0) {
-			host = host.substr(0, host.find(':'));
-		} else {
-			host = host.substr(0, host.find(']') + 1);
-		}
-		std::transform(host.begin(), host.end(), host.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-		return host == "127.0.0.1" || host == "localhost" || host == "[::1]";
-	}();
-	curl_easy_setopt(handle, CURLOPT_NOPROXY, loopback ? "*" : nullptr);
+	curl_easy_setopt(handle, CURLOPT_NOPROXY, IsLoopbackUrl(request.url) ? "*" : nullptr);
 	curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L);
 
 	if (request.is_cancelled) {
@@ -203,7 +189,7 @@ HttpResponse HttpClient::Perform(const HttpRequest &request, bool post) {
 	}
 	if (code != CURLE_OK) {
 		const std::string message =
-		    std::string("Oracle Fusion request failed: ") + curl_easy_strerror(code) + " (" + request.url + ")";
+		    std::string("Oracle Fusion request failed: ") + curl_easy_strerror(code) + " (" + (post ? "POST " : "GET ") + PrintableUrl(request.url) + ")";
 		curl_off_t sent_at = 0;
 		curl_easy_getinfo(handle, CURLINFO_PRETRANSFER_TIME_T, &sent_at);
 		// Only a statement may still be running after a timeout; a token request
