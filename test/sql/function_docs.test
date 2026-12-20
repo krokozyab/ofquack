@@ -10,6 +10,9 @@ CREATE TABLE documented AS SELECT * FROM (VALUES
     ('oracle_fusion_query', 'table'),
     ('oracle_fusion_tables', 'table'),
     ('oracle_fusion_columns', 'table'),
+    ('oracle_fusion_rest', 'table'),
+    ('oracle_fusion_rest_resources', 'table'),
+    ('oracle_fusion_rest_describe', 'table'),
     ('fusion_scanner_cache_warm', 'table'),
     ('fusion_scanner_cache_status', 'table'),
     ('fusion_scanner_cache_invalidate', 'table'),
@@ -23,7 +26,7 @@ query I
 SELECT count(*) FROM documented d JOIN duckdb_functions() f ON f.function_name = d.fn
 WHERE f.function_type = d.kind AND f.description IS NOT NULL AND len(f.examples) = 1 AND len(f.categories) > 0;
 ----
-10
+13
 
 # A table function used as an expression is a binder error, so its example is a
 # whole statement; a scalar function's example is an expression.
@@ -76,6 +79,11 @@ SELECT * FROM (VALUES
     ('oracle_fusion_columns', 'table_name', 'VARCHAR'),
     ('oracle_fusion_columns', 'refresh', 'BOOLEAN'),
     ('oracle_fusion_columns', 'cache_ttl_seconds', 'BIGINT'),
+    ('oracle_fusion_rest', 'resource', 'VARCHAR'),
+    ('oracle_fusion_rest', 'finder', 'VARCHAR'),
+    ('oracle_fusion_rest', 'params', 'ANY'),
+    ('oracle_fusion_rest_resources', 'refresh', 'BOOLEAN'),
+    ('oracle_fusion_rest_describe', 'resource', 'VARCHAR'),
     ('fusion_scanner_cache_warm', 'pattern', 'VARCHAR'),
     ('fusion_scanner_cache_warm', 'max_tables', 'BIGINT'),
     ('fusion_scanner_cache_warm', 'cache_ttl_seconds', 'BIGINT'),

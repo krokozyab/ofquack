@@ -52,4 +52,12 @@ FusionFilterSplit SplitFusionFilters(const TableFilterSet &filters, const vector
                                      const vector<column_t> &scanned_columns,
                                      const FusionFilterTranslator &translate = nullptr);
 
+//! The keys a join's build side left in a run-time prefix-range filter, as
+//! ascending disjoint ranges: exactly, or a superset when there are many. False
+//! for any other expression. Only a hint's answer: the join still decides.
+bool KeyIntervals(const Expression &expression, vector<std::pair<int64_t, int64_t>> &intervals);
+
+//! Keeps the rows of the chunk the filter holds for; false when none is left.
+bool ApplyLocalFilter(ClientContext &context, const Expression &filter, DataChunk &output);
+
 } // namespace duckdb

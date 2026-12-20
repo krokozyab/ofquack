@@ -11,6 +11,7 @@
 #include "ofquack/jwt.hpp"
 #include "ofquack/oauth.hpp"
 #include "ofquack/report_call.hpp"
+#include "ofquack/rest.hpp"
 #include "ofquack/retry.hpp"
 #include "ofquack/rods.hpp"
 #include "ofquack/token_cache.hpp"
@@ -249,6 +250,96 @@ public:
 		}
 	}
 
+	std::string GetRest(const std::string &path, const RequestContext &context) override {
+		RequestRecord record("rest", path.substr(0, path.find('?')), path);
+		try {
+			std::string answer;
+			try {
+				answer = GetRestOnce(path, context);
+			} catch (const TokenExpiredError &) {
+				// As Execute: an OAuth client gets one new token.
+				if (config.auth != AuthMode::OAUTH) {
+					throw;
+				}
+				answer = GetRestOnce(path, context);
+			}
+			record.Finish(LastHttpStatus(), "");
+			return answer;
+		} catch (const std::exception &error) {
+			record.Finish(LastHttpStatus(), error.what());
+			throw;
+		}
+	}
+
+	std::string GetRestOnce(const std::string &path, const RequestContext &context) {
+		const RetryPolicy policy {config.max_attempts, config.retry_base_ms, config.retry_max_ms, 2.0, 0.2};
+		return ExecuteWithRetry(
+		    policy,
+		    [&]() {
+			    ThrowIfCancelled(context);
+			    const auto authorization = AuthorizationHeader(context);
+			    RequirePrincipal(authorization, context);
+			    HttpRequest request;
+			    request.url = "https://" + host + path;
+			    request.connect_timeout_seconds = config.connect_timeout_seconds;
+			    request.read_timeout_seconds = config.read_timeout_seconds;
+			    request.is_cancelled = context.is_cancelled;
+			    // Without the framework version the second condition of a q= was
+			    // dropped without a word.
+			    request.headers = {"Accept: application/json", "REST-Framework-Version: 4", "Accept-Language: en",
+			                       "User-Agent: ofquack", authorization};
+			    HttpResponse response;
+			    {
+				    std::lock_guard<std::mutex> guard(rest_client_lock);
+				    NoteAttempt();
+				    response = rest_client->Get(request);
+			    }
+			    NoteHttpStatus(static_cast<int>(response.status_code));
+			    return RestAnswer(response, path.substr(0, path.find('?')), authorization);
+		    },
+		    [&](uint64_t delay_ms) { SleepRespectingCancellation(delay_ms, context); },
+		    [this]() {
+			    std::uniform_real_distribution<double> distribution(0.0, 1.0);
+			    std::lock_guard<std::mutex> guard(random_lock);
+			    return distribution(random_engine);
+		    });
+	}
+
+	//! The body of a 200, or the error the answer means. The path only: the
+	//! query holds the values filtered by.
+	std::string RestAnswer(const HttpResponse &response, const std::string &path, const std::string &authorization) {
+		const auto status = response.status_code;
+		const auto start = response.body.find_first_not_of(" \t\r\n");
+		const bool html = start != std::string::npos && response.body[start] == '<';
+		if (status == 200 && !html) {
+			return response.body;
+		}
+		if (status == 401 || (status >= 300 && status < 400) || status == 200) {
+			// A redirect or a page where JSON was due is the sign-in page.
+			if (config.auth == AuthMode::BASIC) {
+				throw CredentialsRejectedError("Fusion REST did not accept the username and password (HTTP " +
+				                               std::to_string(status) + " for " + path + ")");
+			}
+			ForgetRejected(authorization);
+			throw TokenExpiredError("Fusion REST did not accept the token (HTTP " + std::to_string(status) + " for " + path +
+			                        ")" +
+			                        (config.auth == AuthMode::BEARER
+			                             ? ": sign in again with SELECT * FROM fusion_scanner_sso_login(force := true)"
+			                             : ""));
+		}
+		const auto reason = RestReason(response.body);
+		const auto said = "Fusion REST answered HTTP " + std::to_string(status) + " for " + path +
+		                  (reason.empty() ? "" : ": " + reason);
+		if (status == 403) {
+			throw PermanentError(said + ". The signed-in user has no role that may read these rows; the resource's "
+			                            "description can be readable all the same");
+		}
+		if (IsRetryableStatus(status)) {
+			throw RetryableError(said);
+		}
+		throw PermanentError(said);
+	}
+
 	std::string ExtractRodsOnce(const std::string &body, const RequestContext &context) {
 		ThrowIfCancelled(context);
 		const auto token = TokenCache::Get().Lookup(RodsTokenKey(host));
@@ -477,6 +568,25 @@ private:
 		       base64_encode(reinterpret_cast<const unsigned char *>(credentials.c_str()), credentials.size());
 	}
 
+	//! Holds a request to the person the read began as.
+	void RequirePrincipal(const std::string &authorization, const RequestContext &context) {
+		if (!context.principal.empty() && config.auth == AuthMode::BEARER &&
+		    TokenPrincipal(authorization.substr(std::string("Authorization: Bearer ").size())) != context.principal) {
+			throw AuthenticationError("Another user has signed in to Oracle Fusion since this catalog was attached. "
+			                          "DETACH it and ATTACH it again");
+		}
+	}
+
+	//! Drops the token a refused request carried, not whatever is cached by now.
+	void ForgetRejected(const std::string &authorization) {
+		const auto sent = authorization.substr(std::string("Authorization: Bearer ").size());
+		if (config.auth == AuthMode::BEARER && config.token.empty()) {
+			TokenCache::Get().ForgetIf(host, sent);
+		} else if (config.auth == AuthMode::OAUTH) {
+			ForgetOAuthTokenIf(config.oauth, sent);
+		}
+	}
+
 	std::string Attempt(const std::string &body, const RequestContext &context) {
 		// Held for the whole request: the point is to bound how many BI
 		// Publisher sessions exist at once, not how many we start per second.
@@ -500,11 +610,7 @@ private:
 				break; // RequireClosed below says why, without asking the identity provider
 			}
 		}
-		if (!context.principal.empty() && config.auth == AuthMode::BEARER &&
-		    TokenPrincipal(authorization.substr(std::string("Authorization: Bearer ").size())) != context.principal) {
-			throw AuthenticationError("Another user has signed in to Oracle Fusion since this catalog was attached. "
-			                          "DETACH it and ATTACH it again");
-		}
+		RequirePrincipal(authorization, context);
 		// Checked after the slot, not before. A queue of callers that all passed
 		// the check while the breaker was closed would otherwise run one after
 		// another into an instance that failed on the first of them.
@@ -548,14 +654,8 @@ private:
 		// following it would fetch that page and hand it to the XML parser --
 		// which is how this used to surface as "Missing SOAP Envelope",
 		// several layers away from the actual problem.
-		// The token this request carried, not whatever is cached by now.
 		const auto forget_rejected = [&]() {
-			const auto sent = authorization.substr(std::string("Authorization: Bearer ").size());
-			if (config.auth == AuthMode::BEARER && config.token.empty()) {
-				TokenCache::Get().ForgetIf(host, sent);
-			} else if (config.auth == AuthMode::OAUTH) {
-				ForgetOAuthTokenIf(config.oauth, sent);
-			}
+			ForgetRejected(authorization);
 		};
 		if (response.status_code >= 300 && response.status_code < 400) {
 			try {
@@ -615,6 +715,8 @@ private:
 	std::unique_ptr<HttpClient> client = std::make_unique<HttpClient>();
 	std::mutex random_lock;
 	std::mt19937 random_engine;
+	std::mutex rest_client_lock;
+	std::unique_ptr<HttpClient> rest_client = std::make_unique<HttpClient>();
 	std::mutex rods_client_lock;
 	std::unique_ptr<HttpClient> rods_client = std::make_unique<HttpClient>();
 };

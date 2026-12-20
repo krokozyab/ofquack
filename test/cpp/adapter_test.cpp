@@ -4722,6 +4722,298 @@ void TestBcDatesAreFilteredHere() {
 	CHECK(split.where.empty() && split.local);
 }
 
+//! A small Fusion REST: invoices 1..total (Id, Status, Amount) with lines, each
+//! invoice Id having Id % 4 of them. It answers the Id conditions of a q= and
+//! no others, so a missing local filter shows as extra rows; expanded lines of
+//! invoice 3 come cut, and those of 7 not at all.
+class RestServer : public FusionTransport {
+public:
+	RestServer(Script &script_p, int total_p) : script(script_p), total(total_p) {
+	}
+	std::string Execute(const std::string &, const RequestContext &) override {
+		return MakeSoapResponse(MakeReportXML("&lt;ROWSET/&gt;"));
+	}
+
+	std::string GetRest(const std::string &url, const RequestContext &) override {
+		const auto request = Decode(url);
+		script.executed_sql.push_back(request);
+		const std::string base = "/fscmRestApi/resources/latest/";
+		if (request.find("metadataMode=list") != std::string::npos) {
+			if (request.find("crmRestApi") != std::string::npos) {
+				throw ofquack::PermanentError("HTTP 404");
+			}
+			return request.find("fscmRestApi") != std::string::npos
+			           ? "{\"Resources\":{\"invoices\":{},\"balances\":{},\"pairs\":{}}}"
+			           : "{\"Resources\":{\"workers\":{}}}";
+		}
+		if (request == base + "invoices/describe") {
+			return R"({"Resources":{"invoices":{"attributes":[{"name":"Id","type":"integer","queryable":true},
+			    {"name":"Status","type":"string","queryable":true},{"name":"Amount","type":"number","queryable":true},
+			    {"name":"Blob","type":"attachment"}],
+			    "collection":{"finders":[{"name":"PrimaryKey","attributes":[{"name":"Id","type":"integer"}]},
+			    {"name":"ByTerm","attributes":[{"name":"Term","type":"string","required":"Required"}]}]},
+			    "children":{"lines":{"attributes":[{"name":"LineNumber","type":"integer","queryable":true},
+			    {"name":"Item","type":"string","queryable":true}],
+			    "collection":{"finders":[{"name":"PrimaryKey","attributes":[{"name":"LineNumber","type":"integer"}]}]},
+			    "children":{"taxes":{"attributes":[{"name":"Tax","type":"string"}]}}}}}}})";
+		}
+		if (request == base + "balances/describe") {
+			return R"({"Resources":{"balances":{"attributes":[{"name":"Total","type":"string"}],
+			    "collection":{"finders":[{"name":"ByLedger","attributes":[{"name":"Ledger","type":"string",
+			    "required":"Required"}]}]}}}})";
+		}
+		if (request == base + "pairs/describe") {
+			return R"({"Resources":{"pairs":{"attributes":[{"name":"A","type":"integer","queryable":true},
+			    {"name":"B","type":"integer","queryable":true}],"collection":{"finders":[{"name":"PrimaryKey",
+			    "attributes":[{"name":"A","type":"integer"},{"name":"B","type":"integer"}]}]},
+			    "children":{"kids":{"attributes":[{"name":"K","type":"string"}]}}}}})";
+		}
+		if (request.rfind(base + "balances", 0) == 0) {
+			throw ofquack::PermanentError("HTTP 400: Please use one of supported finders: ByLedger");
+		}
+		const auto lines = request.find("/child/lines");
+		if (lines != std::string::npos) {
+			const auto from = request.find("/opaque") + 7;
+			const int id = std::atoi(request.c_str() + from);
+			const auto taxes = request.find("/child/taxes");
+			if (taxes != std::string::npos) {
+				return Page({"{\"Tax\":\"T" + std::to_string(id) + "\"" + Links("opaque" + std::to_string(id) + "/child/lines/z/child/taxes/y", "") + "}"}, request);
+			}
+			return Page(Lines(id, request.find("onlyData=true") == std::string::npos), request);
+		}
+		const bool expand = request.find("expand=lines") != std::string::npos;
+		const bool data_only = request.find("onlyData=true") != std::string::npos;
+		std::vector<std::string> rows;
+		for (int id = 1; id <= total; id++) {
+			if (!Matches(Param(request, "q"), id)) {
+				continue;
+			}
+			auto row = "{\"Id\":" + std::to_string(id) + ",\"Status\":\"" + (id % 2 ? "Open" : "Paid") +
+			           "\",\"Amount\":" + std::to_string(id) + ".5";
+			if (expand && id != 7) {
+				auto nested = Lines(id, false);
+				const bool cut = id == 3;
+				if (cut) {
+					nested.resize(1);
+				}
+				row += ",\"lines\":{\"items\":[" + Join(nested) + "],\"count\":" + std::to_string(nested.size()) +
+				       ",\"hasMore\":" + (cut ? "true" : "false") + Links("opaque" + std::to_string(id) + "/child/lines", "") + "}";
+			}
+			rows.push_back(row + (data_only ? "" : Links("opaque" + std::to_string(id), "lines")) + "}");
+		}
+		return Page(rows, request);
+	}
+
+	static std::string Param(const std::string &request, const std::string &name) {
+		const auto at = request.find(name + "=");
+		return at == std::string::npos ? "" : request.substr(at + name.size() + 1, request.find('&', at) - at - name.size() - 1);
+	}
+
+private:
+	static std::string Decode(const std::string &url) {
+		std::string out;
+		for (size_t i = 0; i < url.size(); i++) {
+			if (url[i] == '%') {
+				out += static_cast<char>(std::stoi(url.substr(i + 1, 2), nullptr, 16));
+				i += 2;
+			} else {
+				out += url[i];
+			}
+		}
+		return out;
+	}
+	static bool Matches(const std::string &q, int id) {
+		size_t at = 0;
+		while (at < q.size()) {
+			auto end = q.find(" and ", at);
+			end = end == std::string::npos ? q.size() : end;
+			const auto term = q.substr(at, end - at);
+			at = end + 5;
+			if (term.rfind("Id in (", 0) == 0) {
+				if (("," + term.substr(7, term.size() - 8) + ",").find("," + std::to_string(id) + ",") == std::string::npos) {
+					return false;
+				}
+			} else if (term.rfind("Id ", 0) == 0) {
+				const auto space = term.find(' ', 3);
+				const auto op = term.substr(3, space - 3);
+				const auto value = std::stoll(term.substr(space + 1));
+				if ((op == ">" && id <= value) || (op == ">=" && id < value) || (op == "<" && id >= value) ||
+				    (op == "<=" && id > value) || (op == "=" && id != value)) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+	static std::string Links(const std::string &self, const std::string &child) {
+		const std::string base = "https://fusion.example.com:443/fscmRestApi/resources/11/invoices/";
+		return ",\"links\":[{\"rel\":\"self\",\"href\":\"" + base + self + "\"}" +
+		       (child.empty() ? "" : ",{\"rel\":\"child\",\"name\":\"" + child + "\",\"href\":\"" + base + self + "/child/" + child + "\"}") + "]";
+	}
+	static std::vector<std::string> Lines(int id, bool links) {
+		std::vector<std::string> lines;
+		for (int line = 1; line <= id % 4; line++) {
+			lines.push_back("{\"LineNumber\":" + std::to_string(line) + ",\"Item\":\"" + std::to_string(id) + "-" + std::to_string(line) + "\"" +
+			                (links ? Links("opaque" + std::to_string(id * 10 + line) + "/child/lines/z", "taxes") : "") + "}");
+		}
+		return lines;
+	}
+	static std::string Join(const std::vector<std::string> &rows) {
+		std::string out;
+		for (const auto &row : rows) {
+			out += (out.empty() ? "" : ",") + row;
+		}
+		return out;
+	}
+	static std::string Page(const std::vector<std::string> &rows, const std::string &request) {
+		const auto offset = static_cast<size_t>(std::atoi(Param(request, "offset").c_str()));
+		const auto limit = static_cast<size_t>(std::atoi(Param(request, "limit").c_str()));
+		const auto from = std::min(offset, rows.size());
+		const auto to = std::min(from + limit, rows.size());
+		const std::vector<std::string> page(rows.begin() + static_cast<long>(from), rows.begin() + static_cast<long>(to));
+		return "{\"items\":[" + Join(page) + "],\"count\":" + std::to_string(page.size()) + ",\"hasMore\":" +
+		       (to < rows.size() ? "true" : "false") + ",\"offset\":" + std::to_string(offset) + ",\"totalResults\":" +
+		       std::to_string(rows.size()) + "}";
+	}
+
+	Script &script;
+	int total;
+};
+
+struct RestFixture {
+	Script script;
+	ScopedTransportFactory installed;
+	DuckDB db {nullptr};
+	Connection connection {db};
+
+	explicit RestFixture(int total = 1200)
+	    : installed([this, total](const FusionConfig &) { return std::make_shared<RestServer>(script, total); }) {
+		ResetCache();
+		CreateSecret(connection);
+		RunQuery(connection, "SELECT * FROM fusion_scanner_cache_invalidate()");
+		Attach(connection);
+		script.executed_sql.clear();
+	}
+	std::string Ask(const std::string &sql) {
+		script.executed_sql.clear();
+		auto result = connection.Query(sql);
+		if (result->HasError()) {
+			return "error: " + result->GetError();
+		}
+		std::string out;
+		for (idx_t row = 0; row < result->RowCount(); row++) {
+			for (idx_t column = 0; column < result->ColumnCount(); column++) {
+				out += (column ? "," : row ? " " : "") + result->GetValue(column, row).ToString();
+			}
+		}
+		return out;
+	}
+	bool Sent(const std::string &text) const {
+		for (const auto &request : script.executed_sql) {
+			if (request.find(text) != std::string::npos) {
+				return true;
+			}
+		}
+		return false;
+	}
+};
+
+void TestRestSchemas() {
+	RestFixture rest;
+	CHECK(rest.Ask("SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'fus' AND schema_name LIKE 'rest%'") == "3");
+	CHECK(rest.script.executed_sql.empty());
+	CHECK(rest.Ask("SELECT schema_name, resource_name, error FROM oracle_fusion_rest_resources()") ==
+	      "rest,balances,NULL rest,invoices,NULL rest,pairs,NULL rest_hcm,workers,NULL rest_crm,NULL,HTTP 404");
+	const std::string tables = "SELECT string_agg(table_name, ' ' ORDER BY table_name) FROM duckdb_tables() WHERE "
+	                           "database_name = 'fus' AND schema_name = 'rest'";
+	CHECK(rest.Ask(tables) == "balances invoices pairs");
+	// Pages after the last key; the sum proves none is repeated or missed.
+	CHECK(rest.Ask("SELECT count(*), sum(Id), max(Amount) FROM fus.rest.INVOICES") == "1200,720600,1200.5000000000");
+	CHECK(rest.Sent("Id > 1000") && !rest.Sent("offset="));
+	// Described now, so its children are listed.
+	CHECK(rest.Ask(tables) == "balances invoices invoices__lines invoices__lines__taxes pairs");
+	CHECK(rest.Ask("SELECT * FROM fus.rest.invoicez").rfind("error", 0) == 0);
+	CHECK(rest.Ask("SELECT * FROM fus.rest.invoices__linez").rfind("error", 0) == 0);
+	CHECK(rest.Ask("CREATE SCHEMA fus.more").rfind("error", 0) == 0);
+	// An attachment is named, not read.
+	CHECK(rest.Ask("EXPLAIN SELECT * FROM fus.rest.invoices").find("Blob (attachment)") != std::string::npos);
+}
+
+//! What is sent only narrows: the answer is the same with the filters kept here.
+void TestRestFiltersAreAppliedTwice() {
+	RestFixture rest;
+	for (const auto *where : {"Id = 7", "Id IN (5, 900, 901)", "Id BETWEEN 10 AND 20", "Status = 'Open' AND Id < 10",
+	                          "Status = ''", "Status = 'O''Neil'", "Status LIKE 'O%' AND Id < 8", "Id = 3 OR Amount = 8.5",
+	                          "Amount > 1195.5", "Status IS NULL", "Status <> 'Open' AND Id <= 6", "Id IN (1, NULL)"}) {
+		const auto sent = rest.Ask(std::string("SELECT Id FROM fus.rest.invoices WHERE ") + where + " ORDER BY 1");
+		const auto control = rest.Ask(std::string("SELECT Id FROM (SELECT * FROM fus.rest.invoices LIMIT 100000) WHERE ") + where + " ORDER BY 1");
+		CHECK(sent == control);
+	}
+	rest.Ask("SELECT Amount FROM fus.rest.invoices WHERE Status = 'Open' AND Id < 10");
+	CHECK(rest.Sent("Status = 'Open'") && rest.Sent("Id < 10") && rest.Sent("fields=Status,Id,Amount&"));
+	rest.Ask("SELECT Id FROM fus.rest.invoices WHERE Status = ''");
+	CHECK(!rest.Sent("Status"  " = "));
+	rest.Ask("SELECT Id FROM fus.rest.invoices WHERE Status = 'O''Neil'");
+	CHECK(!rest.Sent("Neil"));
+}
+
+//! The keys of a join narrow the read of its other side, and change no row.
+void TestRestJoinSendsItsKeys() {
+	RestFixture rest;
+	RunQuery(rest.connection, "CREATE TABLE keys AS SELECT unnest([3, 3, 700, 5000, NULL])::BIGINT k");
+	CHECK(rest.Ask("SELECT i.Id FROM fus.rest.invoices i JOIN keys ON i.Id = k ORDER BY 1") == "3 3 700");
+	CHECK(rest.Sent("Id in (3,700") || rest.Sent("Id >= 3"));
+	CHECK(rest.Ask("SELECT k, i.Id FROM keys LEFT JOIN fus.rest.invoices i ON i.Id = k ORDER BY 1 NULLS LAST") ==
+	      "3,3 3,3 700,700 5000,NULL NULL,NULL");
+	CHECK(rest.Ask("SELECT count(*) FROM fus.rest.invoices i LEFT JOIN keys ON i.Id = k") == "1201");
+	CHECK(rest.Ask("SELECT count(*) FROM fus.rest.invoices i WHERE Id NOT IN (SELECT k FROM keys WHERE k IS NOT NULL)") == "1198");
+	RunQuery(rest.connection, "CREATE TABLE many AS SELECT range * 3 + 1 AS k FROM range(300)");
+	CHECK(rest.Ask("SELECT count(*), sum(Id) FROM fus.rest.invoices i JOIN many ON i.Id = k") == "300,134850");
+	CHECK(rest.Sent("Id in (") && rest.script.executed_sql.size() == 3);
+}
+
+void TestRestChildrenOfGivenParents() {
+	RestFixture rest;
+	const std::string lines = "SELECT __parent_Id, LineNumber, Item FROM fus.rest.invoices__lines WHERE ";
+	// Three's lines come cut and seven's not at all: both are read again whole.
+	CHECK(rest.Ask(lines + "__parent_Id IN (2, 3, 4, 7) ORDER BY ALL") ==
+	      "2,1,2-1 2,2,2-2 3,1,3-1 3,2,3-2 3,3,3-3 7,1,7-1 7,2,7-2 7,3,7-3");
+	CHECK(rest.Sent("expand=lines") && rest.Sent("fields=Id;lines:LineNumber,Item"));
+	CHECK(!rest.Sent("in (2,3,4,7) and Id in"));
+	CHECK(rest.Sent("/invoices/opaque3/child/lines") && rest.Sent("/invoices/opaque7/child/lines"));
+	// The same line number under two parents is no repetition; a filter on the child is kept.
+	CHECK(rest.Ask(lines + "__parent_Id IN (2, 3) AND LineNumber = 2 ORDER BY ALL") == "2,2,2-2 3,2,3-2");
+	RunQuery(rest.connection, "CREATE TABLE parents AS SELECT unnest([2, 2, 4, 5000])::BIGINT id");
+	CHECK(rest.Ask("SELECT p.id, l.Item FROM parents p JOIN fus.rest.invoices__lines l ON l.__parent_Id = p.id ORDER BY ALL") ==
+	      "2,2-1 2,2-1 2,2-2 2,2-2");
+	CHECK(rest.Ask("SELECT p.id, l.Item FROM parents p LEFT JOIN fus.rest.invoices__lines l ON l.__parent_Id = p.id ORDER BY ALL") ==
+	      "2,2-1 2,2-1 2,2-2 2,2-2 4,NULL 5000,NULL");
+	CHECK(rest.Ask("SELECT count(*) FROM fus.rest.invoices i JOIN fus.rest.invoices__lines l ON l.__parent_Id = i.Id WHERE i.Id IN (2, 3)") == "5");
+	CHECK(rest.Ask("SELECT count(*) FROM parents p JOIN fus.rest.invoices__lines l ON l.__parent_Id = p.id WHERE p.id < 0") == "0");
+	// Without parents, or with too many, nothing is read piecemeal.
+	CHECK(rest.Ask("SELECT * FROM fus.rest.invoices__lines").find("__parent_Id IN") != std::string::npos);
+	CHECK(rest.Ask("SELECT * FROM fus.rest.invoices__lines WHERE __parent_Id IS NOT NULL").find("__parent_Id IN") != std::string::npos);
+	CHECK(rest.Ask("SELECT count(*) FROM fus.rest.invoices__lines WHERE __parent_Id > 0").find("rest_max_parents") != std::string::npos);
+	// The second level follows the links of the first.
+	CHECK(rest.Ask("SELECT __parent_Id, __parent_lines_LineNumber, Tax FROM fus.rest.invoices__lines__taxes WHERE __parent_Id = 2 ORDER BY ALL") ==
+	      "2,1,T21 2,2,T22");
+	CHECK(rest.Ask("SELECT * FROM fus.rest.pairs__kids WHERE __parent_A = 1").find("key is not one attribute") != std::string::npos);
+}
+
+void TestRestFinders() {
+	RestFixture rest;
+	CHECK(rest.Ask("SELECT count(*) FROM oracle_fusion_rest('invoices', finder := 'ByTerm', params := {'Term': 'a'}) WHERE Id <= 3") == "3");
+	CHECK(rest.Sent("finder=ByTerm;Term=a") && !rest.Sent("q="));
+	CHECK(rest.Ask("SELECT * FROM oracle_fusion_rest('invoices', finder := 'ByTerm')").find("needs Term") != std::string::npos);
+	CHECK(rest.Ask("SELECT * FROM oracle_fusion_rest('invoices', finder := 'ByTerm', params := {'Term': NULL})").find("empty") != std::string::npos);
+	CHECK(rest.script.executed_sql.empty());
+	const auto refused = rest.Ask("SELECT * FROM fus.rest.balances");
+	CHECK(refused.find("finder := 'ByLedger', params := {'Ledger': ...}") != std::string::npos);
+	CHECK(rest.Ask("SELECT name, required FROM oracle_fusion_rest_describe('invoices') WHERE kind = 'parameter'") == "ByTerm.Term,true");
+	CHECK(rest.Ask("SELECT name FROM oracle_fusion_rest_describe('invoices__lines') WHERE is_key") == "LineNumber");
+	CHECK(rest.Ask("SELECT * FROM oracle_fusion_rest('rest_x.invoices')").find("rest_hcm") != std::string::npos);
+}
+
 //! An attached catalog lists the RODS views in a schema of their own and reads
 //! one like any table, through BOSS.
 void TestRodsSchemaInAnAttachedCatalog() {
@@ -5019,6 +5311,11 @@ const TestCase TESTS[] = {
     {"cut listing page is continued", TestCutListingPageIsContinued},
     {"cut metadata answer is an error", TestCutMetadataAnswerIsAnError},
     {"rods schema in an attached catalog", TestRodsSchemaInAnAttachedCatalog},
+    {"rest schemas", TestRestSchemas},
+    {"rest filters are applied twice", TestRestFiltersAreAppliedTwice},
+    {"rest join sends its keys", TestRestJoinSendsItsKeys},
+    {"rest children of given parents", TestRestChildrenOfGivenParents},
+    {"rest finders", TestRestFinders},
     {"explain shows what is sent", TestExplainShowsWhatIsSent},
     {"check setup says what is missing", TestCheckSetupSaysWhatIsMissing},
 };

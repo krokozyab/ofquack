@@ -14,6 +14,10 @@ std::string FusionTransport::ExtractRods(const std::string &, const RequestConte
 	throw PermanentError("This transport does not read RODS");
 }
 
+std::string FusionTransport::GetRest(const std::string &, const RequestContext &) {
+	throw PermanentError("This transport does not read REST");
+}
+
 namespace {
 
 //! Null means "no override installed": fall through to the real transport.

@@ -522,13 +522,40 @@ text `=`/`IN` and an inline date sent, a local filter, a count matching BI Publi
 `rods` schema listing 4,596 views and a join with `main`. Not done: OAuth tokens for BOSS,
 pushing `count(*)`.
 
-The `rods` schema of an attached catalog (`MakeRodsViewGenerator`, `RodsViewEntry`) exists only
+The `rods` schema of an attached catalog (`MakeRodsViewGenerator`, `RemoteEntry`) exists only
 when the secret has `BOSS_POD`. Its listing is `oracle_fusion_rods_views()`'s, cached as a table
 list under `EndpointKey(config, "rods", principal)` and held in the generator's memory: a schema
 scan creates an entry per name, and reading the cache per entry made `duckdb_tables()` take 15 s.
 The listing is one request with `COUNT(*) OVER ()`: each read filters every object's JSON, and paging
 by `OFFSET` took four minutes. Entries carry a placeholder column until `GetScanFunction` reads
 the view's fields.
+
+## REST
+
+Schemas `rest`, `rest_hcm`, `rest_crm` (`src/rest.cpp` layer 1, `src/rest_function.cpp` adapter), ported from
+the JDBC driver (`core/Rest*.kt`, `metadata/RestCatalog.kt`), read by `FusionTransport::GetRest` with the secret's
+own credentials and an HttpClient of its own. `RemoteEntry` is the catalog entry RODS and REST share.
+
+What Fusion does below was seen live on dev1, here (2026-12-20) or by the JDBC driver:
+
+- `REST-Framework-Version: 4` always: without it Fusion dropped the second condition of a `q=` silently.
+- **Every filter stays with the scan** (the translator given to `SplitFusionFilters` notes a condition and returns
+  false), so `q=` only narrows. Not sent: `= ''` (matched every row), text with `'` `*` `\` `;`, text order, datetime.
+- A finder with a missing or empty value answers **every row**; `RestFinderCall` checks it against the describe.
+- `RestPager` is the one place that decides a read is whole: by key (`Id > last`) for one queryable integer key of a
+  top resource, else by offset with no row on two pages and as many rows as `totalResults`. A row without a key is
+  told apart by its `self` link, so `onlyData` is left out then.
+- The server caps `limit` at 500, and an empty field comes as null: a field not there is an error.
+- `expand` applies `limit` to each nested collection too and gives its rows in no fixed order: a nested one that is
+  cut or absent is read again whole through its link, never continued. Links are opaque, with `:443`, and
+  `RestRelative` follows only the host's own.
+- A child is read for given parents only; what picks them may be a superset (a join's key ranges), as DuckDB joins.
+  The check is at the first row, not at init: a join with an empty side never asks. `REST_CHILD_ROWS_GUESS` is larger
+  than a resource's so the child is the probe side and gets the keys.
+- DuckDB calls `Catalog::Initialize` twice: what it collects must be cleared first (`rest_generators`).
+- Filters on a child's own columns, and `q=` beside a finder, work live but are not sent yet.
+
+Not verified live: Basic and OAuth credentials against REST.
 
 ## Still outstanding
 

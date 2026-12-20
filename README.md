@@ -235,6 +235,11 @@ Column types come from Fusion's own dictionary, so `NUMBER(10,2)` arrives as
 A value that turns out not to fit its column reads as NULL. Pass
 `on_cast_error := 'error'` to have the query fail and name it instead.
 
+The catalog also has Fusion's REST resources, in the schemas `rest`, `rest_hcm` and
+`rest_crm`: `SELECT * FROM f.rest.invoices LIMIT 10`. Run
+`SELECT * FROM oracle_fusion_rest_resources()` once to fill them. Child resources and
+finders are in [the reference](docs/REFERENCE.md#rest-resources).
+
 ### First run: load the table list
 
 > ⚠️ **Attach before loading the list and the schema looks empty.** Expand it in

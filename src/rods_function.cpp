@@ -23,6 +23,7 @@
 #include "ofquack/json_util.hpp"
 #include "ofquack/metadata_cache.hpp"
 #include "ofquack/metadata_fetch.hpp"
+#include "ofquack/remote_entry.hpp"
 #include "ofquack/rods.hpp"
 #include "ofquack/token_cache.hpp"
 
@@ -599,17 +600,9 @@ void RodsScan(ClientContext &context, TableFunctionInput &data, DataChunk &outpu
 		if (!state.local_filter || output.size() == 0) {
 			return;
 		}
-		ExpressionExecutor executor(context, *state.local_filter);
-		SelectionVector selection(STANDARD_VECTOR_SIZE);
-		const auto kept = executor.SelectExpression(output, selection);
-		if (kept == output.size()) {
+		if (ApplyLocalFilter(context, *state.local_filter, output)) {
 			return;
 		}
-		if (kept > 0) {
-			output.Slice(selection, kept);
-			return;
-		}
-		output.Reset();
 	}
 }
 
@@ -621,7 +614,6 @@ void RodsScan(ClientContext &context, TableFunctionInput &data, DataChunk &outpu
 //! Rows a page of the view listing asks for: paths are short, and there are
 //! a few thousand of them.
 constexpr uint64_t RODS_LISTING_PAGE_ROWS = 2000;
-const char *const RODS_UNREAD_COLUMN = "rods_fields_not_read_yet";
 
 string RodsListKey(const ofquack::FusionConfig &config, const string &principal) {
 	// Not a name a schema := can take, or the two listings would share a key.
@@ -788,99 +780,6 @@ TableFunction RodsScanFunction() {
 	return function;
 }
 
-//! A view in an attached catalog's rods schema. Created with a placeholder
-//! column, like a lazily listed table: its fields cost requests, and a listing
-//! creates an entry for each of thousands of views.
-class RodsViewEntry : public TableCatalogEntry {
-public:
-	RodsViewEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info, ofquack::FusionConfig config_p,
-	              FusionScanOptions options_p, string target_p, string principal_p)
-	    : TableCatalogEntry(catalog, schema, info), config(std::move(config_p)), options(std::move(options_p)),
-	      target(std::move(target_p)), principal(std::move(principal_p)) {
-		column_versions.push_back(make_uniq<ColumnList>(std::move(info.columns)));
-		columns = column_versions.back().get();
-	}
-
-	const ColumnList &GetColumns() const override {
-		return *columns.load();
-	}
-
-	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override {
-		// The catalog is the person's who attached it, as its main schema is.
-		if (!principal.empty() && CachePrincipal(config) != principal) {
-			throw BinderException("Another user has signed in to Oracle Fusion since this catalog was attached. "
-			                      "DETACH it and ATTACH it again");
-		}
-		auto bind = BindRodsView(context, config, options, target);
-		{
-			std::lock_guard<std::mutex> guard(lock);
-			if (unresolved) {
-				auto read = make_uniq<ColumnList>();
-				for (const auto &column : bind->columns) {
-					read->AddColumn(ColumnDefinition(Identifier(column.name), column.type));
-				}
-				// The placeholder stays alive: a listing may be reading it now.
-				column_versions.push_back(std::move(read));
-				columns = column_versions.back().get();
-				unresolved = false;
-			} else if (!SameColumns(*columns.load(), bind->columns)) {
-				// The binder maps column ids by the list it saw first.
-				throw BinderException("RODS view %s changed since it was first read; DETACH and ATTACH again", name);
-			}
-		}
-		bind->table_entry = this;
-		bind_data = std::move(bind);
-		return RodsScanFunction();
-	}
-
-	TableStorageInfo GetStorageInfo(ClientContext &) override {
-		return {};
-	}
-	virtual_column_map_t GetVirtualColumns() const override {
-		return {};
-	}
-	vector<column_t> GetRowIdColumns() const override {
-		return {};
-	}
-	unique_ptr<BaseStatistics> GetStatistics(ClientContext &, column_t) override {
-		return nullptr;
-	}
-	DataTable &GetStorage() override {
-		throw NotImplementedException("RODS view \"%s\" has no local storage", name);
-	}
-	void OnDrop() override {
-		throw NotImplementedException("RODS view \"%s\" cannot be dropped: ofquack is read-only", name);
-	}
-
-private:
-	//! Names and types both: a deployment that renamed or retyped a field keeps
-	//! the count, and the binder would read the new fields by the old ones.
-	static bool SameColumns(const ColumnList &seen, const vector<FusionColumn> &read) {
-		if (seen.LogicalColumnCount() != read.size()) {
-			return false;
-		}
-		idx_t index = 0;
-		for (const auto &column : seen.Logical()) {
-			if (!StringUtil::CIEquals(column.Name().GetIdentifierName(), read[index].name) ||
-			    column.Type() != read[index].type) {
-				return false;
-			}
-			index++;
-		}
-		return true;
-	}
-
-	std::mutex lock;
-	vector<unique_ptr<ColumnList>> column_versions;
-	std::atomic<ColumnList *> columns {nullptr};
-	ofquack::FusionConfig config;
-	FusionScanOptions options;
-	//! What DescribeRodsView finds it by: module.businessObject.view.
-	string target;
-	string principal;
-	std::atomic<bool> unresolved {true};
-};
-
 class RodsViewGenerator : public DefaultGenerator {
 public:
 	RodsViewGenerator(Catalog &catalog, SchemaCatalogEntry &schema_p, ofquack::FusionConfig config_p,
@@ -934,9 +833,17 @@ public:
 			target = found->second.second;
 		}
 		CreateTableInfo info(schema, Identifier(entry_label));
-		info.columns.AddColumn(ColumnDefinition(Identifier(RODS_UNREAD_COLUMN), LogicalType::VARCHAR));
-		info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
-		return make_uniq<RodsViewEntry>(catalog, schema, info, config, options, target, principal);
+		return make_uniq<RemoteEntry>(
+		    catalog, schema, info, "rods_fields_not_read_yet", config, principal,
+		    [config = config, options = options, target](ClientContext &scan_context, TableCatalogEntry &entry) {
+			    auto bind = BindRodsView(scan_context, config, options, target);
+			    bind->table_entry = entry;
+			    RemoteRead read;
+			    read.columns = bind->columns;
+			    read.bind_data = std::move(bind);
+			    read.function = RodsScanFunction();
+			    return read;
+		    });
 	}
 
 private:

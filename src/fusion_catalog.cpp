@@ -31,6 +31,7 @@
 #include "ofquack/metadata_functions.hpp"
 #include "ofquack/oracle_type_map.hpp"
 #include "ofquack/sql_rewrite.hpp"
+#include "ofquack/rest_function.hpp"
 #include "ofquack/rods_function.hpp"
 #include "ofquack/secured_views.hpp"
 #include "ofquack/transport.hpp"
@@ -1281,7 +1282,7 @@ public:
 	//! Deliberately does not talk to Fusion. The schema is fixed, so an ATTACH
 	//! costs nothing; the first question about a table is what pays.
 	void Initialize(bool load_builtin) override {
-		// Only this makes the rods schema; CREATE SCHEMA f.rods may not.
+		// Only this makes the rods and rest schemas; CREATE SCHEMA f.rods may not.
 		initializing = true;
 		DuckCatalog::Initialize(load_builtin);
 		auto transaction = CatalogTransaction::GetSystemTransaction(GetAttached().GetDatabase());
@@ -1299,6 +1300,18 @@ public:
 			auto views = MakeRodsViewGenerator(*this, rods, state->config, state->options, state->principal);
 			rods_generator = views.get();
 			rods.GetCatalogSet(CatalogType::TABLE_ENTRY).SetDefaultGenerator(std::move(views));
+		}
+		// DuckDB initializes a catalog twice, and the second time replaces the generators.
+		rest_generators.clear();
+		for (const auto &family : ofquack::REST_FAMILIES) {
+			CreateSchemaInfo info;
+			info.SetQualifiedName(QualifiedName({Identifier(family.schema)}, Identifier()));
+			info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
+			CreateSchema(transaction, info);
+			auto &rest = GetSchema(transaction, family.schema).Cast<DuckSchemaEntry>();
+			auto resources = MakeRestGenerator(*this, rest, family, state->config, state->options, state->principal);
+			rest_generators.push_back(*resources);
+			rest.GetCatalogSet(CatalogType::TABLE_ENTRY).SetDefaultGenerator(std::move(resources));
 		}
 		initializing = false;
 	}
@@ -1324,6 +1337,9 @@ public:
 		if (rods_generator) {
 			rods_generator->created_all_entries = false;
 		}
+		for (auto &rest_generator : rest_generators) {
+			rest_generator.get().created_all_entries = false;
+		}
 		return DuckCatalog::LookupSchema(transaction, schema_lookup, if_not_found);
 	}
 
@@ -1343,13 +1359,16 @@ public:
 		if (rods_generator) {
 			rods_generator->created_all_entries = false;
 		}
+		for (auto &rest_generator : rest_generators) {
+			rest_generator.get().created_all_entries = false;
+		}
 		DuckCatalog::ScanSchemas(context, std::move(callback));
 	}
 
 	optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) override {
 		// DuckCatalog::Initialize creates `main` through this very method, so
 		// refusing unconditionally would refuse our own construction.
-		if (info.SchemaName() == DEFAULT_SCHEMA || (initializing && info.SchemaName() == RODS_SCHEMA)) {
+		if (info.SchemaName() == DEFAULT_SCHEMA || initializing) {
 			return DuckCatalog::CreateSchema(transaction, info);
 		}
 		throw NotImplementedException("ofquack exposes its own schemas and cannot create another");
@@ -1393,6 +1412,7 @@ private:
 	//! Owned by the table CatalogSet; kept here to reset its flag on lookup.
 	optional_ptr<FusionTableGenerator> generator;
 	optional_ptr<DefaultGenerator> rods_generator;
+	vector<reference<DefaultGenerator>> rest_generators;
 	bool initializing = false;
 };
 
@@ -1754,7 +1774,7 @@ void ExplainScans(LogicalOperator &op) {
 	}
 	const optional_ptr<TableFilterSet> filters =
 	    get.table_filters.HasFilters() || get.table_filters.HasMultiColumnFilters() ? &get.table_filters : nullptr;
-	if (ExplainRodsScan(*get.bind_data, ids, filters)) {
+	if (ExplainRodsScan(*get.bind_data, ids, filters) || ExplainRestScan(*get.bind_data, ids, filters)) {
 		return;
 	}
 	auto *scan = dynamic_cast<FusionCatalogScanBindData *>(get.bind_data.get());

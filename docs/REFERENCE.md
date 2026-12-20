@@ -359,6 +359,72 @@ never queried shows a placeholder column.
   holds every scale). Fields of other types, translatable fields and fields
   readable only within their module are left out.
 
+## REST resources
+
+An attached catalog has three more schemas, read through Fusion's REST APIs with the
+secret's own credentials: `rest` (`fscmRestApi`: Financials, Supply Chain, Procurement,
+Projects), `rest_hcm` (`hcmRestApi`) and `rest_crm` (`crmRestApi`). No report is needed
+for them, and no other sign-in.
+
+```sql
+SELECT * FROM oracle_fusion_rest_resources();          -- once: reads and caches the lists
+SELECT InvoiceNumber, InvoiceAmount FROM f.rest.invoices
+WHERE InvoiceCurrency = 'EUR' AND InvoiceDate >= DATE '2024-12-01';
+SELECT count(*) FROM f.rest_hcm.workers;
+```
+
+- `oracle_fusion_rest_resources(refresh := false)` lists all three families (about 4,000
+  resources, half a minute) and caches the lists; the schemas show what is cached. A
+  family that cannot be read is one row with its `error`.
+- `oracle_fusion_rest_describe('invoices')` lists a resource's attributes, children, and
+  finders with their parameters. Outside an attached catalog a resource is named
+  `'invoices'`, `'rest_hcm.workers'` or `'rest_crm.accounts'`, also in
+  `oracle_fusion_rest('rest_hcm.workers')`, which reads one without `ATTACH`.
+- **Types:** integer → BIGINT, number → DECIMAL(38,10), date → DATE, datetime →
+  TIMESTAMPTZ, boolean → BOOLEAN, string → VARCHAR. Others (attachments) are not read;
+  `EXPLAIN` names them. A value its type cannot hold exactly is an error, never rounded:
+  leave the column out, or read numbers as text with `number_mode := 'text'`.
+- **Sent to Fusion:** the columns read, and on queryable attributes `=`, `<>`, `IN` (text,
+  numbers; `=`, `<>` on dates), `<`, `<=`, `>`, `>=` and `BETWEEN` on numbers and dates,
+  `IS [NOT] NULL`. DuckDB applies every filter again, so what is sent only saves time.
+- **A join** hands the read its other side's keys, 100 to a request.
+- **Pages** of 500 rows, the most Fusion gives. By the key, each page the rows after the
+  last, where the key is one whole number; otherwise by offset, and then the read fails
+  rather than return a result in which a row came twice or fewer came than Fusion counts.
+
+### Child resources
+
+An invoice's lines are `invoices__invoiceLines`, their distributions
+`invoices__invoiceLines__invoiceDistributions`. The keys of the levels above come first:
+`__parent_InvoiceId`, `__parent_invoiceLines_LineNumber`. The children appear in the
+schema once their resource was read or described.
+
+```sql
+SELECT * FROM f.rest.invoices__invoiceLines WHERE __parent_InvoiceId IN (1001, 1002);
+SELECT p.id, l.LineAmount
+FROM my_invoices p JOIN f.rest.invoices__invoiceLines l ON l.__parent_InvoiceId = p.id;
+```
+
+- **Read for given parents only**, from the `WHERE` or a join; without them it is an error.
+  `SET fusion_scanner_rest_max_parents = 5000` (default 1000, 0 for no limit) allows more.
+- Children of the first level come 100 parents to a request; deeper ones cost a request
+  per row above them. Filters on a child's own columns are applied by DuckDB.
+- A resource whose key is not one queryable attribute does not offer its children.
+
+### Finders
+
+Some resources (`ledgerBalances`) are read through a finder only; the error names them.
+
+```sql
+SELECT * FROM oracle_fusion_rest('ledgersLOV', finder := 'KeywordFinder',
+                                 params := {'SearchTerm': 'Vision'});
+```
+
+Parameters are checked before anything is sent, since Fusion answers **every row** to a
+finder whose value is empty. A required one left out, an unknown one, an empty value, or
+one with `,` `;` `=` or `"` is an error. One the describe calls optional can be left out,
+and then narrows nothing.
+
 ## Attaching Fusion as a schema
 
 ### `ATTACH 'secret' AS name (TYPE oracle_fusion, …)`

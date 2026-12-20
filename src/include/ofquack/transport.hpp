@@ -110,6 +110,10 @@ public:
 	//! Posts one RODS extraction request (see rods.hpp) to BOSS with the BOSS
 	//! token the browser sign-in obtained, and returns the 200 body.
 	virtual std::string ExtractRods(const std::string &body, const RequestContext &context);
+
+	//! GETs one Fusion REST path (see rest.hpp) of the endpoint's host with the
+	//! secret's own credentials, and returns the 200 body.
+	virtual std::string GetRest(const std::string &path_and_query, const RequestContext &context);
 };
 
 using TransportFactory = std::function<std::shared_ptr<FusionTransport>(const FusionConfig &)>;

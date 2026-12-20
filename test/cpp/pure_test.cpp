@@ -17,6 +17,7 @@
 #include "ofquack/json_report.hpp"
 #include "ofquack/report_call.hpp"
 #include "ofquack/last_request.hpp"
+#include "ofquack/rest.hpp"
 #include "ofquack/rods.hpp"
 #include "ofquack/metadata_queries.hpp"
 #include "ofquack/oracle_type_map.hpp"
@@ -2374,6 +2375,166 @@ void TestRodsViewsAreNamedApart() {
 	CHECK(distinct.size() == 3);
 }
 
+std::string RestItems(const std::string &items, const std::string &rest) {
+	return "{\"items\":[" + items + "]," + rest + "}";
+}
+
+ofquack::RestNode RestInvoices() {
+	return ofquack::ParseRestDescribe(
+	    "invoices",
+	    R"({"Resources":{"invoices":{"title":"Invoices","attributes":[
+	    {"name":"InvoiceId","type":"integer","queryable":true},{"name":"Amount","type":"number","queryable":true},
+	    {"name":"File","type":"attachment"}],
+	    "collection":{"finders":[{"name":"PrimaryKey","attributes":[{"name":"InvoiceId","type":"integer"}]},
+	    {"name":"ByTerm","attributes":[{"name":"Term","type":"string","required":"Required"},
+	    {"name":"On","type":"date","required":"Optional"}]}]},
+	    "children":{"lines":{"attributes":[{"name":"LineNumber","type":"integer","queryable":true}],
+	    "collection":{"finders":[{"name":"PrimaryKey","attributes":[{"name":"Hidden","type":"string"}]}]}}}}}})");
+}
+
+void TestRestDescribe() {
+	const auto node = RestInvoices();
+	CHECK(node.key == std::vector<std::string>({"InvoiceId"}));
+	CHECK(node.attributes.size() == 3 && !node.attributes[2].Readable());
+	CHECK(node.finders.size() == 1 && node.finders[0].parameters[0].required && !node.finders[0].parameters[1].required);
+	// A key its rows do not carry is no key.
+	CHECK(node.children.size() == 1 && node.children[0].key.empty());
+	CHECK(Throws([]() { ofquack::ParseRestDescribe("x", "{\"Resources\":{\"y\":{}}}"); }));
+	CHECK(ofquack::ParseRestList("{\"Resources\":{\"b\":{},\"a\":{}}}") == std::vector<std::string>({"a", "b"}));
+	CHECK(Throws([]() { ofquack::ParseRestList("{\"items\":[]}"); }));
+}
+
+//! Every odd page is an error, never data nor the end of it.
+void TestRestPageIsChecked() {
+	const std::vector<ofquack::RestField> id = {{"Id", "integer"}};
+	const auto page = [&](const std::string &body) { return ofquack::ParseRestPage(body, 0, id); };
+	const auto good = page(RestItems("{\"Id\":1},{\"Id\":null}", "\"count\":2,\"hasMore\":true,\"offset\":0,\"totalResults\":9"));
+	CHECK(good.items.size() == 2 && good.has_more && good.total == 9 && !good.items[1].values[0]);
+	CHECK(Throws([&]() { page("{\"count\":0,\"hasMore\":false}"); }));
+	CHECK(Throws([&]() { page(RestItems("", "\"hasMore\":true")); }));
+	CHECK(Throws([&]() { page(RestItems("{\"Id\":1}", "\"count\":1")); }));
+	CHECK(Throws([&]() { page(RestItems("{\"Id\":1}", "\"count\":2,\"hasMore\":false")); }));
+	CHECK(Throws([&]() { page(RestItems("{\"Id\":1}", "\"count\":1,\"hasMore\":false,\"offset\":500")); }));
+	CHECK(Throws([&]() { page(RestItems("{\"Other\":1}", "\"hasMore\":false")); }));
+	const auto holds = [](const std::string &type, const std::string &value) {
+		return !Throws([&]() { ofquack::ParseRestPage(RestItems("{\"V\":" + value + "}", "\"hasMore\":false"), 0, {{"V", type}}); });
+	};
+	CHECK(holds("integer", "300000014084017") && holds("integer", "9223372036854775807"));
+	CHECK(!holds("integer", "9223372036854775808") && !holds("integer", "1.5"));
+	CHECK(holds("number", "1.0123456789") && !holds("number", "1.01234567891") && holds("string", "1.01234567891"));
+	CHECK(holds("date", "\"2024-12-03\"") && !holds("date", "\"2024-12-03T00:00:00+00:00\""));
+	CHECK(holds("datetime", "\"2024-12-03T09:28:24+00:00\"") && holds("datetime", "\"2024-12-03T09:28:24.123Z\""));
+	CHECK(!holds("datetime", "\"2024-12-03T09:28:24\"") && !holds("datetime", "\"2024-12-03T09:28:24.1234567Z\""));
+	CHECK(holds("boolean", "true") && !holds("boolean", "\"Y\""));
+}
+
+ofquack::RestPage RestRows(std::vector<std::string> ids, bool more, int64_t total = -1, bool links = false) {
+	ofquack::RestPage page;
+	for (auto &id : ids) {
+		ofquack::RestItem item;
+		if (links) {
+			item.self = "/x/" + id;
+		}
+		item.values = {id};
+		page.items.push_back(item);
+	}
+	page.has_more = more;
+	page.total = total;
+	return page;
+}
+
+std::string RestParam(const ofquack::RestPager &pager, const std::string &name) {
+	for (const auto &param : pager.Next()) {
+		if (param.first == name) {
+			return param.second;
+		}
+	}
+	return "-";
+}
+
+void TestRestPagerReadsTheWholeOrFails() {
+	const auto node = RestInvoices();
+	const auto by_key = [&]() { return ofquack::RestPager("invoices", node, "Amount > 1", "", {0}, true, 500); };
+	auto pager = by_key();
+	CHECK(RestParam(pager, "totalResults") == "true" && RestParam(pager, "offset") == "-");
+	pager.Accept(RestRows({"1", "12"}, true, 3));
+	CHECK(RestParam(pager, "q") == "Amount > 1 and InvoiceId > 12" && RestParam(pager, "orderBy") == "InvoiceId:asc");
+	pager.Accept(RestRows({"100"}, false));
+	CHECK(pager.Done());
+	// Fewer rows than counted: one more request tells a deletion from a false end.
+	auto early = by_key();
+	early.Accept(RestRows({"1"}, false, 3));
+	CHECK(!early.Done());
+	early.Accept(RestRows({}, false));
+	CHECK(early.Done());
+	CHECK(Throws([&]() { by_key().Accept(RestRows({}, false, 3)); }));
+	CHECK(Throws([&]() { by_key().Accept(RestRows({"2", "1"}, false)); }));
+	CHECK(Throws([&]() { by_key().Accept(RestRows({"2", "2"}, false)); }));
+	// By offset: steps by the rows received, and proves it repeated and missed none.
+	const auto by_offset = [&]() { return ofquack::RestPager("invoices", node, "", "ByTerm;Term=a", {0}, true, 500); };
+	auto steps = by_offset();
+	steps.Accept(RestRows({"5", "3"}, true, 3));
+	CHECK(RestParam(steps, "offset") == "2" && RestParam(steps, "finder") == "ByTerm;Term=a");
+	auto repeats = steps;
+	CHECK(Throws([&]() { repeats.Accept(RestRows({"3"}, false)); }));
+	steps.Accept(RestRows({"4"}, false));
+	CHECK(steps.Done());
+	auto misses = by_offset();
+	misses.Accept(RestRows({"5"}, true, 3));
+	CHECK(Throws([&]() { misses.Accept(RestRows({"4"}, false)); }));
+	auto uncounted = by_offset();
+	uncounted.Accept(RestRows({"5"}, true));
+	CHECK(Throws([&]() { uncounted.Accept(RestRows({"4"}, false)); }));
+	// Without a key the links tell rows apart; with neither, one page only.
+	const auto keyless = [&]() { return ofquack::RestPager("lines", node.children[0], "", "", {}, false, 500); };
+	auto linked = keyless();
+	linked.Accept(RestRows({"1"}, true, 2, true));
+	CHECK(Throws([&]() { auto again = linked; again.Accept(RestRows({"1"}, false, -1, true)); }));
+	CHECK(Throws([&]() { keyless().Accept(RestRows({"1"}, true, 2)); }));
+	CHECK(!Throws([&]() { keyless().Accept(RestRows({"1"}, false, 1)); }));
+}
+
+void TestRestFiltersAndLinks() {
+	CHECK(ofquack::RestTextLiteral("A b").value() == "'A b'");
+	for (const auto *refused : {"", "O'Neil", "A*", "a\\b", "a;b", "a\nb"}) {
+		CHECK(!ofquack::RestTextLiteral(refused));
+	}
+	CHECK(ofquack::RestKeyBatches("Id", {"1", "2", "1"}) == std::vector<std::string>({"Id in (1,2)"}));
+	CHECK(ofquack::RestKeyBatches("Id", {"1"}, {{5, 9}}) == std::vector<std::string>({"Id in (1)", "Id >= 5 and Id <= 9"}));
+	std::vector<std::string> many;
+	for (int i = 0; i < 250; i++) {
+		many.push_back(std::to_string(i));
+	}
+	CHECK(ofquack::RestKeyBatches("Id", many).size() == 3);
+	CHECK(ofquack::RestKeyBatches("Name", {std::string(1000, 'a'), std::string(1000, 'b')}).size() == 2);
+	CHECK(ofquack::RestUrl("/a?x=1", {{"q", "A = 'b c'"}}) == "/a?x=1&q=A%20%3D%20%27b%20c%27");
+	const auto path = std::string("/fscmRestApi/resources/11.13.18.05/invoices/1/child/lines");
+	CHECK(ofquack::RestRelative("https://H.example.com:443" + path, "h.example.com", "fscmRestApi") == path);
+	for (const auto &bad : {"https://evil.example.com" + path, "https://h.example.com.evil.com" + path,
+	                        "http://h.example.com" + path, "https://x@h.example.com" + path, "https://h.example.com/hcmRestApi/resources/1/x" + std::string(),
+	                        "https://h.example.com/fscmRestApi/resources/../../x" + std::string(),
+	                        "https://h.example.com/fscmRestApi/resources/%2e%2e/x" + std::string(), std::string("/x"), std::string()}) {
+		CHECK(Throws([&]() { ofquack::RestRelative(bad, "h.example.com", "fscmRestApi"); }));
+	}
+	CHECK(ofquack::RestReason("{\"title\":\"Bad\",\"o:errorDetails\":[{\"detail\":\"a\"},{\"detail\":\"b\"}]}") == "a; b");
+	CHECK(ofquack::RestReason("<html>x</html>").empty() && ofquack::RestReason("plain") == "plain");
+}
+
+//! Fusion answers a finder without its value with every row, so it is checked here.
+void TestRestFinderIsChecked() {
+	const auto node = RestInvoices();
+	using Values = std::vector<std::pair<std::string, std::string>>;
+	const auto call = [&](const std::string &finder, const Values &values) { return ofquack::RestFinderCall(node, finder, values); };
+	CHECK(call("byterm", {{"term", "a b"}, {"On", "2024-01-31"}}) == "ByTerm;Term=a b,On=2024-01-31");
+	CHECK(Throws([&]() { call("Nope", {}); }));
+	CHECK(Throws([&]() { call("ByTerm", {}); }));
+	CHECK(Throws([&]() { call("ByTerm", {{"Term", ""}}); }));
+	CHECK(Throws([&]() { call("ByTerm", {{"Term", "a,On=2020-01-01"}}); }));
+	CHECK(Throws([&]() { call("ByTerm", {{"Term", "a"}, {"Nope", "b"}}); }));
+	CHECK(Throws([&]() { call("ByTerm", {{"Term", "a"}, {"term", "b"}}); }));
+	CHECK(Throws([&]() { call("ByTerm", {{"Term", "a"}, {"On", "31.01.2024"}}); }));
+}
+
 void TestRodsCatalogSql() {
 	// A live instance lists a view's fields as an array of names.
 	CHECK(ofquack::RodsViewFieldNames("[\"id\",\"code\",{\"lines\":[\"x\"]}]") == std::vector<std::string>({"id", "code"}));
@@ -2790,6 +2951,11 @@ const TestCase TESTS[] = {
     {"rods rows are read by name", TestRodsRowsAreReadByName},
     {"rods view resolves through its objects", TestRodsViewResolvesThroughItsObjects},
     {"rods catalog sql", TestRodsCatalogSql},
+    {"rest describe", TestRestDescribe},
+    {"rest page is checked", TestRestPageIsChecked},
+    {"rest pager reads the whole or fails", TestRestPagerReadsTheWholeOrFails},
+    {"rest filters and links", TestRestFiltersAndLinks},
+    {"rest finder is checked", TestRestFinderIsChecked},
     {"rods views are named apart", TestRodsViewsAreNamedApart},
     {"oracle types no decimal holds", TestOracleTypesNoDecimalHolds},
     {"inference keeps text that only starts like a type", TestInferenceKeepsTextThatOnlyStartsLikeAType},

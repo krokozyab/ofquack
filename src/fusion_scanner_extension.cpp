@@ -10,6 +10,7 @@
 #include "ofquack/function_docs.hpp"
 #include "ofquack/metadata_functions.hpp"
 #include "ofquack/check_setup.hpp"
+#include "ofquack/rest_function.hpp"
 #include "ofquack/rods_function.hpp"
 #include "ofquack/sso_functions.hpp"
 
@@ -65,6 +66,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterFusionCatalog(loader);
 	RegisterFusionSsoFunctions(loader);
 	RegisterFusionRodsFunction(loader);
+	RegisterFusionRestFunctions(loader);
 	RegisterCheckSetupFunction(loader);
 }
 

@@ -336,7 +336,9 @@ int64_t CeilMidpoint(int64_t a, int64_t b) {
 	return FloorMidpoint(a, b) + ((a ^ b) & 1);
 }
 
-bool KeyRanges(const Expression &expression, const FusionColumn &column, const string &quoted_name, string &out) {
+} // namespace
+
+bool KeyIntervals(const Expression &expression, vector<std::pair<int64_t, int64_t>> &merged) {
 	if (expression.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
 	}
@@ -452,7 +454,6 @@ bool KeyRanges(const Expression &expression, const FusionColumn &column, const s
 		}
 	}
 	// Neighbours that touch are one range.
-	std::vector<std::pair<int64_t, int64_t>> merged;
 	for (const auto &interval : intervals) {
 		if (!merged.empty() && merged.back().second != NumericLimits<int64_t>::Maximum() &&
 		    merged.back().second + 1 == interval.first) {
@@ -460,6 +461,16 @@ bool KeyRanges(const Expression &expression, const FusionColumn &column, const s
 		} else {
 			merged.push_back(interval);
 		}
+	}
+	return true;
+}
+
+namespace {
+
+bool KeyRanges(const Expression &expression, const FusionColumn &column, const string &quoted_name, string &out) {
+	vector<std::pair<int64_t, int64_t>> merged;
+	if (!KeyIntervals(expression, merged)) {
+		return false;
 	}
 	const auto literal = [&](int64_t value) {
 		return OracleLiteral(Value::BIGINT(value), column);
@@ -526,6 +537,21 @@ void AddLocal(unique_ptr<Expression> &local, unique_ptr<Expression> piece) {
 }
 
 } // namespace
+
+bool ApplyLocalFilter(ClientContext &context, const Expression &filter, DataChunk &output) {
+	ExpressionExecutor executor(context, filter);
+	SelectionVector selection(STANDARD_VECTOR_SIZE);
+	const auto kept = executor.SelectExpression(output, selection);
+	if (kept == output.size()) {
+		return true;
+	}
+	if (kept > 0) {
+		output.Slice(selection, kept);
+		return true;
+	}
+	output.Reset();
+	return false;
+}
 
 bool IsVarchar2(const string &oracle_type_name) {
 	// FND_COLUMNS spells the type as one letter: V is VARCHAR2, C is CHAR.

@@ -1,4 +1,5 @@
 #include "ofquack/error_codes.hpp"
+#include "ofquack/rest_function.hpp"
 #include "ofquack/rods_function.hpp"
 #include "ofquack/metadata_functions.hpp"
 
@@ -714,6 +715,7 @@ unique_ptr<FunctionData> CacheInvalidateBind(ClientContext &context, TableFuncti
 			cache.InvalidateTables(endpoint_key);
 			// The RODS views of the same environment, kept apart from the tables.
 			ForgetRodsMetadata(config, principal);
+			ForgetRestMetadata(config, principal);
 		} else {
 			cache.InvalidateColumns(endpoint_key, table_name);
 		}
