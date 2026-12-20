@@ -43,6 +43,7 @@
 #include "ofquack/transport.hpp"
 #include "ofquack/xml_report.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <optional>
 #include <cstdint>

@@ -6,6 +6,8 @@
 #include "ofquack/jwt.hpp"
 #include "ofquack/token_cache.hpp"
 
+#include <unordered_set>
+#include <system_error>
 #include <chrono>
 #include <filesystem>
 #include <cstdint>

@@ -549,7 +549,7 @@ void RestPager::Accept(const RestPage &page) {
 			identity = item.self;
 		}
 		if (by_key) {
-			const auto &value = *item.values[key_positions[0]];
+			const auto value = item.values[key_positions[0]].value_or("");
 			if (last && std::stoll(value) <= std::stoll(*last)) {
 				throw PermanentError("REST: the rows of " + label + " do not follow its key " + key + " (" + value +
 				                     " after " + *last + "), so the read would repeat or miss rows");

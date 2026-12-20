@@ -7,6 +7,7 @@
 #include "ofquack/proc.hpp"
 #include "ofquack/websocket.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <system_error>
 #include <filesystem>
