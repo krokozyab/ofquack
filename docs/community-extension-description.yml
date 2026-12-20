@@ -10,8 +10,8 @@
 
 extension:
   name: fusion_scanner
-  description: Query Oracle Fusion from DuckDB through BI Publisher, with SSO, an ATTACH-able catalog and cached metadata
-  version: 0.6.0
+  description: Query Oracle Fusion from DuckDB through BI Publisher, BOSS (RODS) and REST, with SSO, an ATTACH-able catalog and cached metadata
+  version: 0.7.0
   language: C++
   build: cmake
   license: MIT
@@ -33,11 +33,11 @@ repo:
   # without its own key builds `ref`, and a 2.0 commit does not compile
   # against 1.5, so both keys are needed.
   #
-  # ref -- 0.6.0, branch main. Its duckdb submodule is 8d78114e, tagged
+  # ref -- 0.7.0, branch main. Its duckdb submodule is 8d78114e, tagged
   # v2.0.1: the commit build.yml defaults to. Full matrix passed:
   # clang-tidy, linux_amd64, linux_arm64, osx_arm64 and windows_amd64, run
-  # 46933021395. osx_amd64 is opt-in in extension-ci-tools v2.0-cyanoptera.
-  ref: 53aa84ab04d416d8b6e51d3b7927434987704ff1
+  # 50677139885. osx_amd64 is opt-in in extension-ci-tools v2.0-cyanoptera.
+  ref: b9c6fb1b1bd32501665fb569c9b91563efaba456
   # variegata -- 0.3.1, branch v1.5. Its duckdb submodule is d8cdaa33fd
   # (v1.5.5); full matrix passed in run 36334543221, and it builds and passes
   # every suite against v1.5.6 unchanged.
@@ -99,3 +99,9 @@ docs:
     sum, min, max, GROUP BY) are sent to Oracle whenever Oracle computes them
     exactly as DuckDB would, so the matching rows or the groups travel rather
     than the table; what cannot be sent is applied by DuckDB.
+
+    **Beyond BI Publisher**, an attached catalog also has a `rods` schema,
+    Oracle's business object views read through its BOSS extraction service
+    with the browser sign-in's token, and `rest`, `rest_hcm` and `rest_crm`
+    schemas of Fusion's REST resources. Each sends what it can compute to
+    Fusion: filters, and for RODS aggregates.
