@@ -413,6 +413,10 @@ pages of `PUSHED_AGGREGATE_PAGE_ROWS` (10,000): each page reruns the grouping, s
 made 14,626 groups take 53 s instead of 8. Sums come back as `TO_CHAR(…, 'TM9')` with the
 decimal point spelled out. Tests that mean the scan itself turn it off.
 
+`PushLimit` (same optimizer, always on): a `LIMIT n [OFFSET m]` with no `ORDER BY` right above an attached scan,
+every filter sent to Oracle and n+m ≤ `fetch_size`, is one request `… FETCH FIRST n+m ROWS ONLY` with no order. Ordered
+by ROWID, a `LIMIT 10` over keyless `XLA_DISTRIBUTION_LINKS` sorted the whole table and timed out at 120 s on dev1.
+
 ## EXPLAIN and diagnostics
 
 A scan's `to_string` sees only its bind data, while the filters and columns arrive at init. So

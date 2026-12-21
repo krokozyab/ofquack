@@ -14,6 +14,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
@@ -387,6 +388,9 @@ struct FusionCatalogScanBindData : public TableFunctionData {
 	//! describe in that order. Empty for a scan of the table.
 	string pushed_sql;
 	idx_t pushed_groups = 0;
+	//! Set when the optimizer saw a LIMIT with no ORDER BY right above the scan
+	//! (PushLimit): any rows will do, so one request of this many, unordered.
+	idx_t row_limit = 0;
 	bool pushed_compares_text = false;
 	//! The statement Oracle is sent, as the optimizer worked it out for EXPLAIN.
 	string explained;
@@ -679,6 +683,11 @@ unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &contex
 	state->paginate =
 	    ofquack::ClassifyForPagination("SELECT " + select_list + from_table + where,
 	                                   bind_data.state->options.fetch_size) == ofquack::PaginationVerdict::YES;
+	if (bind_data.row_limit) {
+		// No order to keep: ORDER BY ROWID over XLA_DISTRIBUTION_LINKS sorted the whole table
+		// for a LIMIT 10 and timed out after 120 s.
+		state->paginate = false;
+	}
 	state->mode =
 	    state->paginate ? FusionCatalogScanState::PagingMode::OFFSET : FusionCatalogScanState::PagingMode::NONE;
 
@@ -750,6 +759,9 @@ unique_ptr<GlobalTableFunctionState> FusionCatalogScanInit(ClientContext &contex
 
 	state->select_from = "SELECT " + select_list + from_table;
 	state->base_sql = state->select_from + where;
+	if (bind_data.row_limit) {
+		state->base_sql += " FETCH FIRST " + std::to_string(bind_data.row_limit) + " ROWS ONLY";
+	}
 	if (state->mode == FusionCatalogScanState::PagingMode::OFFSET && bind_data.state->options.stable_paging) {
 		if (!order_by_names.empty()) {
 			// A key that orders but cannot be sought: by name, since Oracle
@@ -1884,6 +1896,55 @@ void Walk(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &op, Colum
 	}
 }
 
+//! A LIMIT (no ORDER BY: that is a TOP_N) over an attached table's scan, through
+//! projections: one request for the rows it keeps, when every filter goes to Oracle
+//! and the rows fit in a page -- a cut response without paging is an error.
+void PushLimit(LogicalOperator &op) {
+	const auto &limit = op.Cast<LogicalLimit>();
+	if (limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE ||
+	    (limit.offset_val.Type() != LimitNodeType::UNSET && limit.offset_val.Type() != LimitNodeType::CONSTANT_VALUE)) {
+		return;
+	}
+	auto *node = op.children[0].get();
+	while (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		node = node->children[0].get();
+	}
+	if (node->type != LogicalOperatorType::LOGICAL_GET) {
+		return;
+	}
+	auto &get = node->Cast<LogicalGet>();
+	auto *scan = dynamic_cast<FusionCatalogScanBindData *>(get.bind_data.get());
+	if (!scan || !scan->pushed_sql.empty() || get.extra_info.sample_options ||
+	    (get.dynamic_filters && get.dynamic_filters->HasFilters())) {
+		return;
+	}
+	const auto rows = limit.limit_val.GetConstantValue() +
+	                  (limit.offset_val.Type() == LimitNodeType::CONSTANT_VALUE ? limit.offset_val.GetConstantValue() : 0);
+	const auto fetch_size = scan->state->options.fetch_size;
+	if (rows == 0 || fetch_size == 0 || rows > fetch_size) {
+		return;
+	}
+	if (get.table_filters.HasFilters() || get.table_filters.HasMultiColumnFilters()) {
+		vector<column_t> ids;
+		for (const auto &column : get.GetColumnIds()) {
+			ids.push_back(column.GetPrimaryIndex());
+		}
+		if (SplitFusionFilters(get.table_filters, scan->columns, ids).local) {
+			return; // DuckDB would drop some of the n rows and the LIMIT would come up short
+		}
+	}
+	scan->row_limit = rows;
+}
+
+void PushLimits(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		PushLimits(*child);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_LIMIT) {
+		PushLimit(op);
+	}
+}
+
 //! Works out what each Fusion and RODS scan of the final plan sends, for
 //! EXPLAIN: the filters and columns are known only now, after the optimizer,
 //! and the scan's to_string sees nothing but its bind data.
@@ -1937,6 +1998,9 @@ void ExplainScans(LogicalOperator &op) {
 			scan->explained += "\n(and filters Oracle is not sent, applied by DuckDB)";
 		}
 	}
+	if (scan->row_limit) {
+		scan->explained += " FETCH FIRST " + std::to_string(scan->row_limit) + " ROWS ONLY";
+	}
 }
 
 void OptimizeFusionPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
@@ -1952,6 +2016,7 @@ void OptimizeFusionPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperat
 			replacer.VisitOperator(*plan);
 		}
 	}
+	PushLimits(*plan);
 	ExplainScans(*plan);
 }
 

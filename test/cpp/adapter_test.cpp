@@ -3744,6 +3744,53 @@ void TestAttachedScanOrdersByThePrimaryKey() {
 	}
 }
 
+//! A LIMIT with no ORDER BY wants any n rows: one request for them, unordered. Ordered by
+//! ROWID, a LIMIT 10 over XLA_DISTRIBUTION_LINKS sorted the whole table and timed out.
+void TestLimitWithoutOrderIsOneUnorderedRequest() {
+	ResetCache();
+	Script script;
+	auto installed = InstallCatalog(script);
+
+	DuckDB db(nullptr);
+	Connection connection(db);
+	CreateSecret(connection);
+	RunQuery(connection, "ATTACH 'fusion' AS fus (TYPE oracle_fusion)");
+	struct Sent {
+		idx_t rows;
+		std::vector<std::string> scans;
+	};
+	const auto sent = [&](const std::string &query) {
+		const auto before = script.executed_sql.size();
+		auto result = RunQuery(connection, query);
+		std::vector<std::string> scans;
+		for (auto i = before; i < script.executed_sql.size(); i++) {
+			if (script.executed_sql[i].find("FROM \"GL_JE_HEADERS\"") != std::string::npos) {
+				scans.push_back(script.executed_sql[i]);
+			}
+		}
+		return Sent {result->RowCount(), scans};
+	};
+
+	auto plain = sent("SELECT NAME FROM fus.main.GL_JE_HEADERS LIMIT 1");
+	CHECK(plain.rows == 1);
+	CHECK(plain.scans.size() == 1);
+	CHECK(plain.scans[0] == "SELECT \"NAME\" FROM \"GL_JE_HEADERS\" FETCH FIRST 1 ROWS ONLY");
+
+	auto filtered = sent("SELECT NAME FROM fus.main.GL_JE_HEADERS WHERE JE_HEADER_ID = 1 LIMIT 2 OFFSET 1");
+	CHECK(filtered.rows == 1);
+	CHECK(filtered.scans.size() == 1);
+	CHECK(filtered.scans[0].find("WHERE") != std::string::npos);
+	CHECK(filtered.scans[0].find("FETCH FIRST 3 ROWS ONLY") != std::string::npos);
+
+	// An order to keep, or more rows than a page: paged as before.
+	for (const auto *query : {"SELECT NAME FROM fus.main.GL_JE_HEADERS ORDER BY NAME LIMIT 1",
+	                          "SELECT NAME FROM fus.main.GL_JE_HEADERS LIMIT 501"}) {
+		auto paged = sent(query);
+		CHECK(!paged.scans.empty());
+		CHECK(paged.scans[0].find("ORDER BY \"JE_HEADER_ID\"") != std::string::npos);
+	}
+}
+
 //! DuckDB materialises an attached table's schema. If that metadata is
 //! invalidated later, silently scanning with the old schema is unsafe; the
 //! catalog requires a reattach and succeeds again afterwards.
@@ -5537,6 +5584,7 @@ const TestCase TESTS[] = {
     {"unique indexes arrive grouped and narrowest first", TestUniqueIndexesArriveGroupedAndNarrowestFirst},
     {"table is found after the schema was listed", TestTableIsFoundAfterTheSchemaWasListed},
     {"attached scan orders by the primary key", TestAttachedScanOrdersByThePrimaryKey},
+    {"a LIMIT without ORDER BY is one unordered request", TestLimitWithoutOrderIsOneUnorderedRequest},
     {"attached entry rejects invalidated metadata", TestAttachedEntryRejectsInvalidatedMetadata},
     {"retained catalog columns survive invalidation", TestRetainedCatalogColumnsSurviveInvalidation},
     {"nulls survive above an attached scan", TestNullsSurviveAboveAnAttachedScan},
