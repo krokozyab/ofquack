@@ -63,45 +63,35 @@ docs:
     ATTACH 'fusion' AS f (TYPE oracle_fusion);
     SELECT * FROM f.main.GL_JE_HEADERS LIMIT 10;
   extended_description: |
-    Oracle Fusion exposes no SQL endpoint. This extension reaches its database
-    the way Oracle leaves open: a SELECT is wrapped in a SOAP `runReport` call
-    to BI Publisher, a report runs it through `dbms_xmlgen`, and the rows come
-    back as XML.
+    Query Oracle Fusion Cloud with SQL: read its tables by name, join them with
+    your own files, and export the result to Parquet. Free, open source and
+    read-only, with no server in between.
 
-    That detour requires a report deployed on the Fusion side — `DM_ARB.xdm`
-    and `RP_ARB.xdo`, taking a `p_sql` parameter. The extension cannot work
-    against a stock instance. The repository's README links the catalog
-    archives, which live in the ofjdbc repository. A second report,
-    `RP_ARB2_V3.xdo`, returns rows as JSON and is used when it is deployed
-    next to the first.
+    **Before you start**, Fusion needs one small BI Publisher report, uploaded
+    once per environment. The [setup guide](https://github.com/krokozyab/ofquack/blob/main/docs/SETUP.md)
+    has the files and the steps. If you already use the ofjdbc driver, it is
+    the same report and you can skip this.
 
-    Read-only by construction: BI Publisher cannot write.
+    **What you can do**
 
-    **Credentials** live in a DuckDB secret. Where the instance is behind
-    corporate single sign-on, `PROVIDER browser` opens a browser, lets the
-    person sign in however their organisation requires, and collects the token
-    Fusion issues to that session — no client secret, no registered
-    application, and no password in the process. Tokens are kept in memory
-    only. For jobs with nobody to sign in, `PROVIDER oauth` gets tokens for an
-    OAuth application with the client credentials grant.
+    - Query Fusion tables and views by name after `ATTACH`, or run Oracle SQL
+      as you wrote it with `oracle_fusion_query`.
+    - Join Fusion with CSV, Parquet and anything else DuckDB reads.
+    - Read REST resources as tables, in the schemas `rest`, `rest_hcm` and
+      `rest_crm`.
+    - Extract large volumes from Oracle's business object views, in the schema
+      `rods` (experimental).
+    - Sign in with single sign-on in a browser, or with a user name and password.
 
-    **ATTACH** exposes Fusion's tables as an ordinary read-only catalog, typed
-    from Fusion's own dictionary. Attaching costs no request; resolving a table
-    costs that table's columns. Metadata is cached on disk between sessions,
-    because every dictionary read is a SOAP call measured in seconds.
+    Filters, totals and join keys are sent to Fusion when the answer is certain
+    to be the same, so less data travels. DuckDB does the rest.
 
-    **Large results** are paged by rewriting the statement, and transient
-    failures are retried with exponential backoff. Requests to one host are
-    serialised: each `runReport` opens a BI Publisher session that the server
-    holds on to, and a handful of parallel scans leaves hundreds behind.
+    **Good to know**
 
-    **On an attached table**, filters, a join's keys and aggregates (count,
-    sum, min, max, GROUP BY) are sent to Oracle whenever Oracle computes them
-    exactly as DuckDB would, so the matching rows or the groups travel rather
-    than the table; what cannot be sent is applied by DuckDB.
-
-    **Beyond BI Publisher**, an attached catalog also has a `rods` schema,
-    Oracle's business object views read through its BOSS extraction service
-    with the browser sign-in's token, and `rest`, `rest_hcm` and `rest_crm`
-    schemas of Fusion's REST resources. Each sends what it can compute to
-    Fusion: filters, and for RODS aggregates.
+    - Every query on a table runs a report: expect seconds, not milliseconds.
+    - Whoever may run the report can read what it can read. Fusion's row-level
+      security does not apply to it, so grant it with care.
+    - To browse tables in a client, run
+      `SELECT * FROM oracle_fusion_tables();` once and refresh the tree.
+    - Not connecting? `SELECT * FROM fusion_scanner_check_setup();` says what to
+      do.

@@ -1,437 +1,298 @@
-# Ofquack — SQL against Oracle Fusion
+<h1 align="center">Query Oracle Fusion Cloud with SQL, right from DuckDB</h1>
 
-Oracle Fusion gives you no SQL endpoint. No listener, no `tnsnames.ora`, no
-`sqlplus`. If you want to know what is actually in `AP_INVOICES_ALL`, your
-options are OTBI, a BI Publisher report you build by hand, or a REST API that
-covers a fraction of the schema.
+<p align="center">
+  <strong>Read Fusion tables by name, join them with your own files, total millions of rows and export the result to Parquet.</strong>
+</p>
 
-**Ofquack turns that into ordinary SQL.** You write a `SELECT`; it goes to
-Fusion inside a BI Publisher web service call, `dbms_xmlgen` runs it, and the
-rows come back to your machine as a result set you can join, filter and export.
+<p align="center">
+  Free. Open source. Read-only. No server in between.
+</p>
 
-```sql
-SELECT * FROM oracle_fusion_query(
-    'SELECT invoice_num, invoice_amount, invoice_date
-       FROM AP_INVOICES_ALL
-      WHERE vendor_id = 12345'
-);
-```
+<p align="center">
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Install-from%20DuckDB-success.svg?style=for-the-badge" alt="Install from DuckDB"></a>
+  <a href="docs/SETUP.md#1-check-your-duckdb"><img src="https://img.shields.io/badge/DuckDB-2.0.1-yellow.svg?style=for-the-badge" alt="DuckDB 2.0.1"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="MIT license"></a>
+  <a href="https://github.com/krokozyab/ofquack"><img src="https://img.shields.io/github/stars/krokozyab/ofquack?style=for-the-badge" alt="Stars"></a>
+</p>
 
-Read-only, by construction: there is no write path through BI Publisher.
+<p align="center">
+  <a href="#pick-a-task">Pick a task</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#good-to-know-before-you-rely-on-it">Limits and safety</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
 
-**[Full function reference →](docs/REFERENCE.md)** — every function, what it
-does, and worked examples.
+Oracle Fusion Cloud gives you no database connection. To see what is in
+`AP_INVOICES_ALL` you build a report, or look for a REST resource that happens
+to cover it.
 
----
-
-## If you have not used DuckDB before
-
-Most of the Fusion people who try this have never touched DuckDB, so here is
-the whole of it in a minute.
-
-**DuckDB is a SQL engine that runs inside your own process.** Not a server.
-There is no listener to configure, no instance to provision, no DBA to ask, and
-nothing is installed on any host but yours. If you know SQLite: DuckDB is
-SQLite's idea applied to analytics — columnar, fast at aggregation, and it
-reads CSV, Parquet and JSON as if they were tables. A `duckdb` binary is a
-single file; download it, run it, and you have a SQL prompt.
-
-**Ofquack is an extension** — DuckDB's word for a plugin. `INSTALL` it once,
-`LOAD` it per session, and your DuckDB gains the functions in this document.
-
-**What this means in practice:**
-
-- Everything runs on your laptop. Fusion sees ordinary BI Publisher web service
-  calls made as *you*: the report runs under your credentials, and Fusion checks
-  that you are allowed to run it. That is authentication and function security.
-  It is **not** the row-level data security you get on a Fusion page — a report
-  that runs arbitrary SQL against base tables does not inherit it. Read
-  [the security notes](docs/CAPABILITIES.md#security-notes) before pointing this
-  at a production instance.
-- No third party is involved. Nothing is relayed through anyone's cloud.
-- The result lands locally, so you can join Fusion data to a spreadsheet, write
-  it to Parquet, or feed it to whatever comes next.
-
-**One idiom you will need.** DuckDB functions that return a table are called
-by selecting from them:
+Ofquack is a DuckDB extension that lets you write the query instead:
 
 ```sql
-SELECT * FROM oracle_fusion_tables();
+ATTACH 'fusion' AS f (TYPE oracle_fusion);
+
+SELECT invoice_currency_code, count(*) AS invoices
+FROM f.AP_INVOICES_ALL
+GROUP BY ALL
+ORDER BY invoices DESC;
 ```
 
-Oracle writes that as `SELECT * FROM TABLE(some_pipelined_function())`. DuckDB
-drops the `TABLE()` wrapper. And these functions are not always passive — for
-example `SELECT * FROM fusion_scanner_sso_login()` opens a browser and signs you in.
-The row it returns afterwards reports what happened; the call is the point. The
-[reference](docs/REFERENCE.md) says for each function what it actually does.
+Oracle does the counting, and only the totals travel to your computer. From
+there it is ordinary DuckDB: join it, chart it, save it to a file.
 
----
+The project is called Ofquack. The extension you install is called
+`fusion_scanner`.
 
-## Before you start: the report
+## Pick a task
 
-**This does not work against a stock Fusion instance.** It needs one small
-report deployed in your instance — that report is what accepts a SQL statement
-and runs it.
+In these examples `f` is your Fusion, attached as above.
 
-> **Already using ofjdbc? Skip this step.**
->
-> It is the **same report**. [ofjdbc](https://github.com/krokozyab/ofjdbc) is
-> the JDBC driver for this same detour, by the same author, and this extension
-> talks to the report it deploys. If your DBeaver already connects through
-> ofjdbc, the Fusion side is done: take the folder from your JDBC URL, add
-> `/RP_ARB.xdo` (`jdbc:wsdl://<host>/Custom/Financials` gives
-> `/Custom/Financials/RP_ARB.xdo`), use that as `REPORT_PATH` here, and go
-> straight to [Install](#install).
+| I want to… | Run | More |
+|---|---|---|
+| Look at a Fusion table | `SELECT * FROM f.GL_LEDGERS LIMIT 10;` | [Quick start](#quick-start) |
+| Find the right table by a word | `SELECT table_name, remarks FROM oracle_fusion_tables() WHERE remarks ILIKE '%invoice%';` | [Dictionary](docs/REFERENCE.md#the-dictionary) |
+| See a table's columns and types | `SELECT * FROM oracle_fusion_columns('AP_INVOICES_ALL');` | [Dictionary](docs/REFERENCE.md#the-dictionary) |
+| Run an Oracle query I already have | `SELECT * FROM oracle_fusion_query('SELECT …');` | [Oracle SQL](docs/REFERENCE.md#running-sql-against-fusion) |
+| Join Fusion with a CSV file | `SELECT * FROM read_csv('list.csv') JOIN f.FND_CURRENCIES_B USING (currency_code);` | [Attached tables](docs/REFERENCE.md#attaching-fusion-as-a-schema) |
+| Export to Parquet | `COPY (SELECT * FROM f.GL_LEDGERS) TO 'ledgers.parquet';` | [Export](#export-and-keep-a-local-copy) |
+| Keep a local copy and add what changed | `INSERT INTO my_periods SELECT …` | [Local copy](#export-and-keep-a-local-copy) |
+| Extract journal lines in bulk | `SELECT * FROM f.rods.journalLinesExtract WHERE periodName = 'APR-25';` | [Business object views](docs/RODS.md) |
+| Read a REST resource as a table | `SELECT InvoiceNumber, InvoiceAmount FROM f.rest.invoices LIMIT 10;` | [REST](docs/REST.md) |
+| See what a query sends to Fusion | `EXPLAIN SELECT …` | [Diagnostics](docs/REFERENCE.md#diagnostics) |
+| Find out why it does not connect | `SELECT * FROM fusion_scanner_check_setup();` | [Setup guide](docs/SETUP.md#something-not-working) |
 
-Otherwise, deploy it once. Download the four files from
-[the `otbireport` folder of the ofjdbc repository](https://github.com/krokozyab/ofjdbc/tree/master/otbireport)
-and upload them to `/Shared Folders/Custom/Financials` in your Fusion instance
-(Catalog → **Upload**), the data models first:
+<a name="before-you-start-the-report"></a>
+<a name="install"></a>
+<a name="your-first-query"></a>
 
-1. [DM_ARB.xdmz](https://github.com/krokozyab/ofjdbc/raw/master/otbireport/DM_ARB.xdmz) and [DM_ARB2_V3.xdmz](https://github.com/krokozyab/ofjdbc/raw/master/otbireport/DM_ARB2_V3.xdmz) — the data models;
-2. [RP_ARB.xdoz](https://github.com/krokozyab/ofjdbc/raw/master/otbireport/RP_ARB.xdoz) and [RP_ARB2_V3.xdoz](https://github.com/krokozyab/ofjdbc/raw/master/otbireport/RP_ARB2_V3.xdoz) — the reports on them.
+## Quick start
 
-`REPORT_PATH` on your secret names the report; for this folder it is
-`/Custom/Financials/RP_ARB.xdo`. Keep the folder if you can: `RP_ARB2_V3.xdo`
-names its data model as `/Custom/Financials/DM_ARB2_V3.xdm`, so in another
-folder it still reads the model from `/Custom/Financials` until it is bound to
-its new neighbour in the BI Publisher report editor.
+You need DuckDB **2.0.1** and a Fusion user who may run BI Publisher reports.
+The [setup guide](docs/SETUP.md) covers each step in detail, DBeaver included.
 
-Uploading a changed data model over the old one does not take effect: BI
-Publisher caches a data model by its path.
+### 1. Add the report to Fusion (once per environment)
 
-`RP_ARB2_V3` is the JSON data model: faster on wide and large results, takes
-SQL longer than 32 KB, and keeps the time of day of a `DATE`. Uploaded next to
-`RP_ARB.xdo`, it is found and used by itself; `RP_ARB` still answers the few
-queries it cannot take. See [the two data models](docs/REFERENCE.md#the-two-data-models).
+Fusion runs your SQL through a small BI Publisher report. Someone with write
+access to the BI Publisher catalog uploads four files to
+`/Shared Folders/Custom/Financials` (Catalog → **Upload**), in this order:
 
-Uploading needs write access to the BI Publisher catalog; the account you then
-connect with needs **Access SOAP** and permission to run the report. If it
-lacks either, the error says so by name.
+1. [DM_ARB.xdmz](https://github.com/krokozyab/ofjdbc/raw/master/otbireport/DM_ARB.xdmz)
+2. [DM_ARB2_V3.xdmz](https://github.com/krokozyab/ofjdbc/raw/master/otbireport/DM_ARB2_V3.xdmz)
+3. [RP_ARB.xdoz](https://github.com/krokozyab/ofjdbc/raw/master/otbireport/RP_ARB.xdoz)
+4. [RP_ARB2_V3.xdoz](https://github.com/krokozyab/ofjdbc/raw/master/otbireport/RP_ARB2_V3.xdoz)
 
----
+**Already using [ofjdbc](https://github.com/krokozyab/ofjdbc)?** Skip this step:
+it is the same report.
 
-## Install
+> **For Fusion administrators:** this report runs any `SELECT` it is given.
+> Decide who may run it before you upload it. See [safety](#safety).
+
+### 2. Install the extension
 
 ```sql
 INSTALL fusion_scanner FROM community;
 LOAD fusion_scanner;
 ```
 
-`INSTALL` downloads it once. `LOAD` is per session — put it at the top of your
-script, or in your DuckDB startup file.
+`INSTALL` is needed once, `LOAD` in every new session.
 
-> **Going to use `ATTACH` and browse tables in a client?** Load
-> [the table list once](#first-run-load-the-table-list) first, or the schema will look
-> empty and you will think it is broken.
+### 3. Connect
 
----
-
-## Your first query
-
-```sql
-CREATE SECRET fusion (
-    TYPE oracle_fusion,
-    ENDPOINT 'https://fa-xxxx-dev1.fa.ocs.oraclecloud.com',
-    REPORT_PATH '/Custom/Financials/RP_ARB.xdo',
-    USERNAME 'your.name',
-    PASSWORD '…'
-);
-
-SELECT * FROM oracle_fusion_query(
-    'SELECT currency_code, name FROM FND_CURRENCIES_TL WHERE ROWNUM < 10'
-);
-```
-
-The **secret** is DuckDB's credential store. Keeping the connection there is
-the point: passed as function arguments, your password would sit in the SQL
-text, in `duckdb_queries()` and in your shell history. `duckdb_secrets()` shows
-the secret with the password redacted.
-
-> `CREATE PERSISTENT SECRET` writes `~/.duckdb/stored_secrets` **unencrypted**.
-> Redaction hides the password from the catalog view, not from the disk. The
-> plain `CREATE SECRET` above lives only for the session.
-
-**Signing in with SSO instead** — if your instance uses Okta, Entra or MFA and
-you have no password to give:
+With single sign-on (Okta, Entra, MFA):
 
 ```sql
 CREATE SECRET fusion (
     TYPE oracle_fusion,
     PROVIDER browser,
-    ENDPOINT 'https://fa-xxxx-dev1.fa.ocs.oraclecloud.com',
+    ENDPOINT 'https://<your-fusion-host>',
     REPORT_PATH '/Custom/Financials/RP_ARB.xdo'
 );
 
-SELECT * FROM fusion_scanner_sso_login();   -- opens a browser; sign in there
+SELECT * FROM fusion_scanner_sso_login();   -- opens a browser window
 ```
 
-That second statement is the sign-in. A browser window opens, you authenticate
-however your organisation requires, and the token is kept in memory for the
-session. See [SSO](docs/SSO.md).
+With a Fusion user name and password, leave out `PROVIDER browser` and the
+sign-in, and add `USERNAME '…'` and `PASSWORD '…'` to the secret. For a
+scheduled job, see [OAuth](docs/SETUP.md#a-scheduled-job-oauth).
 
-**A job with nobody to sign in** — `PROVIDER oauth` with `TOKEN_ENDPOINT`,
-`CLIENT_ID`, `CLIENT_SECRET` and `OAUTH_SCOPE` of an application in your identity
-domain gets its own tokens with the client credentials grant and renews them.
-See [the reference](docs/REFERENCE.md#provider-oauth--an-application-for-jobs-with-no-person).
-
----
-
-## Two SQL dialects in one statement
-
-This trips people up once, and then never again.
-
-```sql
-SELECT count(*)                                  -- ← DuckDB SQL
-FROM oracle_fusion_query(
-    'SELECT * FROM GL_JE_HEADERS WHERE ROWNUM < 100'   -- ← Oracle SQL
-);
-```
-
-The **string** is Oracle SQL. It is sent to Fusion and executed by Oracle, so
-`ROWNUM`, `NVL`, `TO_DATE`, `CONNECT BY`, optimiser hints and every Oracle
-built-in work exactly as they do in Oracle.
-
-**Everything outside the string** is DuckDB SQL — closer to PostgreSQL than to
-Oracle. So `LIMIT`, not `ROWNUM`; `NULLIF`/`COALESCE`, not `NVL`; no `DUAL`.
-
-Two practical consequences:
-
-- Doubled quotes inside the string: `WHERE status = ''APPROVED''`. Or use
-  DuckDB's dollar quoting — `$$…$$` — and stop escaping altogether.
-- Push the work into the Oracle side when it is selective. Filtering in the
-  string means fewer rows cross the wire; filtering outside it means Fusion
-  sends everything first.
-
----
-
-## Attaching Fusion as a schema
-
-Passing SQL strings gets tiring. `ATTACH` makes Fusion tables look like tables:
+### 4. Query
 
 ```sql
 ATTACH 'fusion' AS f (TYPE oracle_fusion);
 
-SELECT invoice_num, invoice_amount
-FROM f.AP_INVOICES_ALL
-WHERE vendor_id = 12345;
+SELECT * FROM f.GL_LEDGERS LIMIT 10;
 ```
 
-Column types come from Fusion's own dictionary, so `NUMBER(10,2)` arrives as
-`DECIMAL`. Two mappings are worth knowing before you total a column:
+The first query on a computer also reads the list of Fusion's tables, which can
+take half a minute. After that the list is kept on disk.
 
-- Oracle's `DATE` carries a time of day, so it arrives as `TIMESTAMP`. DuckDB's
-  `DATE` would drop half of it.
-- A `NUMBER` that declares neither precision nor scale — which is how Fusion
-  declares its amount columns, `GL_JE_LINES.ENTERED_DR` among them — arrives as
-  `DOUBLE`. There is no declared scale for `DECIMAL` to use, and the only one
-  available would round every amount to a whole number. `DOUBLE` cannot hold all
-  38 digits Oracle allows, so an unconstrained `NUMBER` used as a wide
-  identifier loses its low digits past 2^53. `number_mode := 'decimal'` gives
-  `DECIMAL(38,6)` instead, and `'text'` gives up nothing at all;
-  `SELECT * FROM oracle_fusion_columns('…') WHERE lossy` lists the columns where
-  the choice matters.
+<a name="first-run-load-the-table-list"></a>
 
-A value that turns out not to fit its column reads as NULL. Pass
-`on_cast_error := 'error'` to have the query fail and name it instead.
+**Browsing in DBeaver?** The tree stays empty until that list is loaded. Run
+`SELECT * FROM oracle_fusion_tables();` once, select the catalog and press **F5**.
+`rest` and `rods` have [lists of their own](docs/SETUP.md#5-fill-the-table-tree).
 
-The catalog also has Fusion's REST resources, in the schemas `rest`, `rest_hcm` and
-`rest_crm`: `SELECT * FROM f.rest.invoices LIMIT 10`. Run
-`SELECT * FROM oracle_fusion_rest_resources()` once to fill them. Child resources and
-finders are in [the reference](docs/REFERENCE.md#rest-resources).
+<a name="troubleshooting"></a>
 
-### First run: load the table list
-
-> ⚠️ **Attach before loading the list and the schema looks empty.** Expand it in
-> DBeaver and there are no tables. Nothing is broken — the catalog is answered
-> from the cache, and on a fresh install the cache is empty.
-
-One statement fixes it:
+### 5. Something not working?
 
 ```sql
-LOAD fusion_scanner;
-
-SELECT * FROM oracle_fusion_tables();
+SELECT * FROM fusion_scanner_check_setup();
 ```
 
-That fetches every table and view in the instance and saves the list to
-`~/.fusion_scanner/metadata.duckdb`. It takes seconds; later runs read the file.
-After it, an attached catalog lists **all of them** and every query that names a
-table works.
+One row per step (the secret, the sign-in, the report), each with what to do if
+it failed. More in the [setup guide](docs/SETUP.md#something-not-working).
 
-The other schemas have lists of their own, each loaded once the same way:
+<a name="attaching-fusion-as-a-schema"></a>
 
-| Schema | Fill it with |
-|---|---|
-| `main` | `SELECT * FROM oracle_fusion_tables();` |
-| `rest`, `rest_hcm`, `rest_crm` | `SELECT * FROM oracle_fusion_rest_resources();` (about half a minute) |
-| `rods` (a secret with `BOSS_POD`) | `SELECT * FROM oracle_fusion_rods_views();` |
+## What you get
 
-Then refresh the tree: in DBeaver, select the attached catalog and press **F5**.
-There is no need to `ATTACH` again.
+An attached Fusion has up to five schemas:
 
-Columns are not part of the list and do not need to be: a table's columns are
-fetched the first time it is queried, and cached with it. So you pay once for
-the list, and after that only for the tables you actually read.
-
-| | Before the list is loaded | After |
+| Schema | What is in it | Example |
 |---|---|---|
-| `ATTACH` | instant | instant |
-| `SHOW TABLES`, DBeaver tree | empty | every table and view |
-| `SELECT … FROM f.AP_INVOICES_ALL` | loads the list, then this table's columns | this table's columns |
-| the same query again | — | no requests |
+| `main` | Fusion's tables and views. The default, so `f.GL_LEDGERS` is enough | `f.AP_INVOICES_ALL` |
+| `rest`, `rest_hcm`, `rest_crm` | Fusion's REST resources: finance and supply chain, HCM, CRM. [Guide](docs/REST.md) | `f.rest.invoices` |
+| `rods` | Oracle's business object views, made for extracting data. Experimental, and needs one more setting. [Guide](docs/RODS.md) | `f.rods.journalLinesExtract` |
 
-**One wrinkle in the tree.** A table that is listed but has never been queried
-carries a placeholder column until it is. Expanding it in a client shows that
-placeholder rather than its real columns; querying it once and refreshing the
-tree replaces them. A REST resource's children (`invoices__invoiceLines`) are
-listed only after the resource itself was queried, too.
-DuckDB reads a table's column list without any hook the extension could use to
-fetch it first, so listing a name and describing it cannot both be lazy.
+Filters, totals and join keys are sent to Fusion whenever the answer is certain
+to be the same. The rest is worked out on your computer, so a condition Fusion
+cannot take costs time, never rows.
 
-Nothing expires by age. `oracle_fusion_tables(refresh := true)` refetches the
-list, and deleting `~/.fusion_scanner/metadata.duckdb` clears everything.
-`fusion_scanner_cache_status()` shows what is cached.
+### Export and keep a local copy
 
-## What to expect from it
+```sql
+COPY (SELECT * FROM f.GL_LEDGERS) TO 'ledgers.parquet';
+```
 
-**It is a report, not a connection.** Every request opens a BI Publisher
-session, takes seconds, and leaves a session behind on the server. That single
-fact explains most of the design:
+To work on the same data all day, copy it once and later add what is newer:
 
-- requests to one instance are **serialised** — a few parallel scans would
-  otherwise leave hundreds of sessions behind;
-- results are **paged**, and a page is a request;
-- dictionary answers are **cached on disk** and do not expire, because asking
-  again repeats seconds-long SOAP calls;
-- transient failures are **retried** with backoff, and an instance that keeps
-  failing trips a breaker instead of being hammered.
+```sql
+CREATE TABLE my_periods AS
+SELECT * FROM f.GL_PERIODS;
 
-**Speed, honestly.** A small query is a few seconds. Reading a million-row
-table is bounded by the number of round trips — raise `FETCH_SIZE` to make
-fewer of them, and expect minutes. This is the shape of the channel, not
-something a future version fixes.
+INSERT INTO my_periods
+SELECT * FROM f.GL_PERIODS
+WHERE last_update_date > (SELECT max(last_update_date) FROM my_periods);
+```
 
-**Large tables:** an attached table is read by seeking on its key, so every
-page costs the same however deep you are. Through `oracle_fusion_query`, give
-your statement its own `ORDER BY` on an indexed key — otherwise the extension
-has to add one over every column so that pages do not overlap, and Oracle
-sorts the whole result before the first page arrives.
+Only the newer rows are read from Fusion. A row changed in Fusion is added
+again beside its old version, and a deleted one stays in your copy.
 
-More detail: [capabilities and limits](docs/CAPABILITIES.md).
+For large extracts look at the [`rods` schema](docs/RODS.md) first: on a test
+environment, 6.2 million journal lines went to Parquet in about seven minutes.
 
----
+<a name="two-sql-dialects-in-one-statement"></a>
+
+### Two ways to write a query
+
+Name an attached table and you write **DuckDB SQL**. Pass text to
+`oracle_fusion_query` and the text is **Oracle SQL**, run by Oracle as you wrote it:
+
+```sql
+SELECT count(*)                                            -- DuckDB SQL
+FROM oracle_fusion_query($$
+    SELECT * FROM GL_JE_HEADERS WHERE status = 'P' AND ROWNUM <= 100
+$$);                                                       -- Oracle SQL inside
+```
+
+Use the first for exploring, exporting and joining with local data. Use the
+second for a query you already have, or when Oracle should join large tables
+itself. The `$$` saves you from doubling every quote.
+[How to choose](docs/REFERENCE.md#when-to-use-attach-and-when-to-use-oracle_fusion_query).
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph Local["Your computer"]
+        A["DuckDB shell, DBeaver or your script"]
+        B["DuckDB + fusion_scanner"]
+        C[("Your files and local tables")]
+        A --> B
+        B <--> C
+    end
+    subgraph Oracle["Your Oracle Fusion"]
+        D["BI Publisher report"]
+        E["REST APIs"]
+        F["Business object views"]
+    end
+    B -->|HTTPS| D
+    B -->|HTTPS| E
+    B -->|HTTPS| F
+```
+
+DuckDB is a free SQL engine that runs inside a program on your computer. There
+is no server to install. Ofquack adds Fusion to it, and connects directly from
+your computer to your Fusion environment as the user you signed in with.
+
+<a name="what-to-expect-from-it"></a>
+
+## Good to know before you rely on it
+
+- **Read-only.** You can read Fusion, never change it.
+- **Seconds, not milliseconds.** Each query on a Fusion table runs a report. A
+  small one takes a few seconds, a full read of a million rows takes minutes.
+- **One request at a time.** Queries to the same environment wait for each
+  other, so that Fusion is not flooded with report sessions.
+- **Large amounts are read as floating point** when Fusion declares no
+  precision for the column. [Read them as decimals or text](docs/CAPABILITIES.md#numbers-and-dates)
+  when every digit matters.
+- **Platforms:** macOS on Apple silicon, Linux and Windows. On a Mac with an
+  Intel processor, and on DuckDB 1.5, you get an older version without `rest` and `rods`.
+
+### Safety
+
+- **A narrow Fusion role does not narrow what you can read.** Fusion checks that
+  you may run the report. It does not apply the row-level security you see on a
+  Fusion page. Give the report to the people meant to have that access, through
+  a role of its own.
+- **No service of ours is involved.** Your computer talks directly to your Fusion
+  and to your organisation's own sign-in page.
+- **Sign-in tokens stay in memory.** A password in `CREATE PERSISTENT SECRET` is
+  written to disk unencrypted; the plain `CREATE SECRET` keeps it for the session.
+
+Read the [security notes](docs/CAPABILITIES.md#security-notes) before using it
+with production.
+
+<a name="building-from-source"></a>
 
 ## Documentation
 
-| | |
+| Guide | Read it when |
 |---|---|
-| [**Function reference**](docs/REFERENCE.md) | Every function and setting, what it does, examples |
-| [SSO](docs/SSO.md) | The browser sign-in flow |
-| [Metadata and caching](docs/METADATA.md) | Where the dictionary comes from, and why it is cached |
-| [Capabilities and limits](docs/CAPABILITIES.md) | What works, what does not, and why |
-| [Updating](docs/UPDATING.md) | Moving to a new DuckDB version |
+| [Setup guide](docs/SETUP.md) | You are installing, connecting DBeaver, or something does not work |
+| [Function reference](docs/REFERENCE.md) | You need every function, parameter and setting |
+| [REST resources](docs/REST.md) | You query invoices, workers or accounts through REST |
+| [Business object views](docs/RODS.md) | You extract large volumes |
+| [Single sign-on](docs/SSO.md) | You sign in with Okta, Entra or MFA |
+| [What it can and cannot do](docs/CAPABILITIES.md) | You plan to rely on it: types, limits, security |
+| [The metadata cache](docs/METADATA.md) | A table is missing, or Fusion was just updated |
+| [Building and updating](docs/UPDATING.md) | You build it from source |
+
+## Ofquack or ofjdbc?
+
+Both read the same Fusion, through the same report, and come from the same author.
+
+| Choose | If you want to |
+|---|---|
+| **Ofquack** (this one) | Work in DuckDB: join Fusion with files, build local tables, export, run scripts |
+| [**ofjdbc**](https://github.com/krokozyab/ofjdbc) | Work in DBeaver or another JDBC tool: autocomplete, diagrams, ready-made checks for imports and scheduled processes |
+
+## Questions and contributions
+
+Something is unclear, broken or missing? [Open an issue](https://github.com/krokozyab/ofquack/issues).
+Include the output of `SELECT fusion_scanner_version();` and the error, but leave
+out host names, passwords and data.
+
+Built on the [DuckDB extension template](https://github.com/duckdb/extension-template)
+and released under the [MIT license](LICENSE).
 
 ---
 
-## Troubleshooting
-
-**The attached schema is empty — no tables in the tree** — the table list has
-not been loaded on this machine yet. `SELECT * FROM oracle_fusion_tables();`
-once, then refresh the tree (F5 in DBeaver), and it fills with every table and view.
-If only `rest`, `rest_hcm`, `rest_crm` or `rods` is empty, load
-[that schema's own list](#first-run-load-the-table-list).
-`fusion_scanner_cache_status()` shows what is cached.
-
-**The first query on a new machine is unexpectedly slow** — naming a table on a
-cold cache first builds the name index inside your `SELECT`. Run
-`oracle_fusion_tables()` deliberately and it happens once, visibly, instead of
-inside an unrelated query.
-
-**"Oracle Fusion redirected the request to a sign-in page"** — the credentials
-were not accepted, or the instance uses SSO and you have not run
-`fusion_scanner_sso_login()`.
-
-**"redirected the SOAP request to … a page of the application"** — the request
-reached Fusion but was not treated as a web service call. Check that the
-account has **Access SOAP** and can open BI Publisher.
-
-**"Oracle Fusion returned no rows, so the result has no columns"** — a result
-with no rows has no schema to describe. Add a predicate that matches something.
-
-**A query that used to work now fails after you rebuilt the extension** — check
-`SELECT fusion_scanner_version()`. The build timestamp tells you whether your client
-is still holding the previous binary in memory; if it is, restart it.
-
-**A table "does not exist" that plainly does** — `oracle_fusion_columns('THE_TABLE')`
-will say whether the dictionary knows it. If the dictionary listing was cached
-while incomplete, `SELECT * FROM oracle_fusion_tables(refresh := true)`.
-
----
-
-## Building from source
-
-Dependencies (libcurl, OpenSSL, tinyxml2) come from vcpkg:
-
-```sh
-git clone https://github.com/Microsoft/vcpkg.git ~/vcpkg
-~/vcpkg/bootstrap-vcpkg.sh
-export VCPKG_TOOLCHAIN_PATH=$HOME/vcpkg/scripts/buildsystems/vcpkg.cmake
-```
-
-Then:
-
-```sh
-git submodule update --init --recursive
-export GEN=ninja          # the default generator is considerably slower here
-make release              # or: make debug
-```
-
-Built binaries:
-
-- `./build/release/duckdb` — the DuckDB shell with the extension linked in
-- `./build/release/extension/fusion_scanner/fusion_scanner.duckdb_extension` — the loadable binary
-- `./build/release/test/unittest` — DuckDB's test runner
-
-Built against DuckDB **v2.0.1**; the 1.5 line is built from the `v1.5`
-branch against v1.5.5. A loadable extension refuses to load into any
-other version, so the `duckdb` submodule, the `extension-ci-tools` submodule
-and `duckdb_version` in the CI workflow have to move together.
-
-Loading a locally built binary needs unsigned extensions allowed:
-
-```sh
-./build/release/duckdb -unsigned -c "LOAD './build/release/extension/fusion_scanner/fusion_scanner.duckdb_extension'"
-```
-
-### Tests
-
-Three suites, in increasing order of cost. None of them needs a network or
-credentials:
-
-```sh
-# Pure unit tests: no DuckDB at all, about a second.
-cmake -S test/standalone -B build/pure -G Ninja && cmake --build build/pure
-./build/pure/fusion_scanner_pure_test
-
-# Adapter tests: drive the table functions and the catalog against a scripted
-# transport.
-./build/release/extension/fusion_scanner/fusion_scanner_adapter_test
-
-# SQL tests.
-make test
-```
-
-Anything that would otherwise need a live instance belongs in
-`test/cpp/adapter_test.cpp`, which swaps the transport for a scripted one.
-
----
-
-## Credits
-
-The Fusion detour, the report, the dictionary queries and the browser sign-in
-flow come from [ofjdbc](https://github.com/krokozyab/ofjdbc), the JDBC driver
-for the same problem. Use that one if you want a driver for a JDBC tool; use
-this one if you want DuckDB.
-
-Built on the [DuckDB extension template](https://github.com/duckdb/extension-template).
+<p align="center">
+  <strong>You already know SQL. Now Fusion answers it.</strong>
+  <br><br>
+  <a href="#quick-start">Run your first query</a>, and if Ofquack saves you time, leave a ⭐ so others can find it.
+</p>

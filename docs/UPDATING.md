@@ -1,4 +1,65 @@
-# Moving to a new DuckDB release
+# Building and updating
+
+For contributors: how to build the extension from source, move it to a new DuckDB
+release and publish it. To install it, see the [setup guide](SETUP.md).
+
+## Building from source
+
+Dependencies (libcurl, OpenSSL, tinyxml2) come from vcpkg:
+
+```sh
+git clone https://github.com/Microsoft/vcpkg.git ~/vcpkg
+~/vcpkg/bootstrap-vcpkg.sh
+export VCPKG_TOOLCHAIN_PATH=$HOME/vcpkg/scripts/buildsystems/vcpkg.cmake
+```
+
+Then:
+
+```sh
+git submodule update --init --recursive
+export GEN=ninja          # the default generator is considerably slower here
+make release              # or: make debug
+```
+
+Built binaries:
+
+- `./build/release/duckdb` — the DuckDB shell with the extension linked in
+- `./build/release/extension/fusion_scanner/fusion_scanner.duckdb_extension` — the loadable binary
+- `./build/release/test/unittest` — DuckDB's test runner
+
+Built against DuckDB **v2.0.1**; the 1.5 line is built from the `v1.5`
+branch against v1.5.5. A loadable extension refuses to load into any
+other version, so the `duckdb` submodule, the `extension-ci-tools` submodule
+and `duckdb_version` in the CI workflow have to move together.
+
+Loading a locally built binary needs unsigned extensions allowed:
+
+```sh
+./build/release/duckdb -unsigned -c "LOAD './build/release/extension/fusion_scanner/fusion_scanner.duckdb_extension'"
+```
+
+### Tests
+
+Three suites, in increasing order of cost. None of them needs a network or
+credentials:
+
+```sh
+# Pure unit tests: no DuckDB at all, about a second.
+cmake -S test/standalone -B build/pure -G Ninja && cmake --build build/pure
+./build/pure/fusion_scanner_pure_test
+
+# Adapter tests: drive the table functions and the catalog against a scripted
+# transport.
+./build/release/extension/fusion_scanner/fusion_scanner_adapter_test
+
+# SQL tests.
+make test
+```
+
+Anything that would otherwise need a live instance belongs in
+`test/cpp/adapter_test.cpp`, which swaps the transport for a scripted one.
+
+## Moving to a new DuckDB release
 
 The extension is built against DuckDB's **internal C++ API**, which is not
 stable between releases. A loadable extension also refuses to load into any

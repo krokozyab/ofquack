@@ -1,143 +1,135 @@
-# What this extension can and cannot do
+# What it can and cannot do
 
-Written so that the limits are known before they are discovered mid-analysis.
-Most of them follow from one fact: Oracle Fusion has no SQL endpoint, and
-everything here goes through a BI Publisher report.
+Read this before you build something on it. Most limits follow from one fact:
+Fusion has no database connection, so every query on a table is a BI Publisher
+report run in the background.
 
-## Requires a report deployed in Fusion
+[In short](#in-short) · [Speed](#speed) · [Numbers and dates](#numbers-and-dates) ·
+[What Fusion computes](#what-fusion-computes-and-what-you-do) ·
+[Security notes](#security-notes)
 
-`DM_ARB.xdm` and `RP_ARB.xdo`, taking a `p_sql` parameter, must exist in your
-instance. Without them nothing works — this is not something the extension can
-supply. See the README.
+## In short
 
-## Read-only
-
-BI Publisher runs a query and returns rows. There is no write path, so
-`INSERT`, `UPDATE`, `DELETE` and `CREATE TABLE` against an attached catalog are
-refused rather than quietly doing something local.
-
-## Everything is a report run
-
-Each query is a SOAP call that opens a BI Publisher session on the server.
-Consequences worth planning around:
-
-- **Latency is seconds, not milliseconds**, even for a trivial query.
-- **One request at a time per host.** Sessions are expensive and the server
-  accumulates them, so requests are serialised deliberately. A join across two
-  Fusion tables runs them one after the other.
-- **Reading the dictionary is a query too**, which is why metadata is cached on
-  disk and does not expire. `SELECT * FROM oracle_fusion_tables()` loads the
-  table list once; after that an attached catalog lists every table and view,
-  and a table's columns are fetched the first time it is queried. A listed table
-  nobody has queried yet shows a placeholder column in `duckdb_columns()` and
-  `DESCRIBE` until it is. See
-  [the README](../README.md#first-run-load-the-table-list).
-
-## Result shape
-
-- A query returning **no rows** is an error, not an empty table: the result
-  carries no columns, so its schema is genuinely unknown.
-- Column types on `oracle_fusion_query` are **inferred from the first page**. A
-  later row that contradicts the guess is returned as NULL. `all_varchar :=
-  true` turns inference off. An attached catalog does not have this problem: it
-  types columns from the dictionary.
-- Values with leading zeros stay VARCHAR — `'00123'` is an account code.
-- A NULL arrives as SQL NULL, whether the report omitted the element or wrote
-  it empty, and in a VARCHAR column too: Oracle stores the empty string as
-  NULL, so an empty element has no other value it could be. An `EMPTY_CLOB()`
-  reads as NULL for the same reason.
-
-## Filter pushdown is conservative
-
-On by default, for attached tables. DuckDB removes a filter it hands to a scan,
-so every part of it is applied exactly by one side: what can be written as
-Oracle SQL with certainty goes to Oracle, and the scan applies the rest to the
-rows that come back. Kept in DuckDB on purpose:
-
-| Predicate | Why |
+| You can | You cannot |
 |---|---|
-| `text_col > 'M'`, `LIKE` | Ordering depends on `NLS_SORT`/`NLS_COMP` |
-| `col = ''` | Oracle stores `''` as NULL, so this means something different there |
-| Dates before 1582-10-15 | Oracle keeps them on the Julian calendar, DuckDB on the Gregorian |
-| Strings over 4,000 bytes | Oracle's literal limit |
-| Functions of a column, two columns | Not translated |
-| Any inferred-type column | The comparison Oracle makes and the one DuckDB makes need not agree |
+| Read any table or view the report's user can | Change anything in Fusion |
+| Join Fusion with local files and tables | Work without [the report](SETUP.md#2-add-the-report-to-fusion), apart from REST |
+| Export any result | Get an answer in milliseconds |
+| Read [REST resources](REST.md) and [business object views](RODS.md) | See primary and foreign keys on attached tables |
+| Sign in with SSO, a password or a token | Have an expired browser sign-in renewed in the middle of a query |
+| Run on macOS, Linux and Windows | Run in a web browser (WebAssembly) |
 
-Equality on text *is* sent, once the session is checked to compare text byte by
-byte. A column with a `COLLATE` of its own is not detected; there were none on
-dev1. `SET fusion_scanner_filter_pushdown = false` keeps every filter in DuckDB.
+## Speed
 
-A join's keys reach Oracle the same way, as an `IN` list or as integer ranges.
-They are a hint DuckDB does not rely on: one that cannot be sent is dropped and
-the join still filters. Every attached table reports a million rows, a guess
-that makes it the side whose keys are looked up; the dictionary's `NUM_ROWS` is
-not read, so the order of a join between two Fusion tables is not informed.
+- **A small query takes a few seconds**, however simple it is.
+- **A large read takes minutes.** It arrives in pages of 500 rows, and each page
+  is a request. Raise `FETCH_SIZE` (up to 10,000) on the secret or the `ATTACH`
+  for fewer, larger pages, and name only the columns you need.
+- **Queries to one environment run one after another.** Fusion keeps a session
+  for every report, and many at once would burden it.
+- **A query not answered in 120 seconds fails** and is not sent again, because it
+  may still be running in Fusion. Narrow it, or raise `READ_TIMEOUT`.
+- **For millions of rows** try [business object views](RODS.md) first.
 
-Aggregates over an attached table run in Oracle when it computes them exactly
-as DuckDB would: `count`, `sum` of exact numbers, `min`/`max` of numbers and
-timestamps, grouped by numbers, timestamps or `VARCHAR2`. The extreme of text
-(it depends on `NLS_SORT`) and a sum of floating-point values stay in DuckDB.
-`SET fusion_scanner_aggregate_pushdown = false` keeps them all there.
+A few habits help:
 
-## Not supported
+- Filter and total in the query. Fusion then sends less.
+- Preview with a small `LIMIT`. Fusion is asked for only that many rows, from
+  version 0.7.1 also quickly on large tables without a primary key.
+- With `oracle_fusion_query` on a large table, write your own `ORDER BY` on an
+  indexed key. Without one, the extension orders by every column to keep the
+  pages consistent, and Oracle has to sort everything first.
 
-- **WebAssembly.** No process spawning, no sockets, no libcurl.
-- **Writing**, in any form.
-- **Automatic token refresh mid-query.** An expired token surfaces as an error
-  asking you to sign in again.
-- **Primary and foreign keys as constraints** on attached tables. They can be
-  read through the metadata functions but are not exposed to the planner.
-- **`ROWNUM` with paging.** A statement using `ROWNUM` is sent unchanged and
-  fetched in one request, because `ROWNUM` is assigned before `ORDER BY` and
-  does not compose with `OFFSET`.
+## Numbers and dates
+
+**Attached tables** take their types from Fusion's dictionary. Two are worth
+knowing before you add up a column:
+
+- **An Oracle `DATE` includes a time**, so it arrives as `TIMESTAMP`.
+- **Many amount columns declare no precision**, `GL_JE_LINES.ENTERED_DR` among
+  them. They arrive as `DOUBLE`, which is fine for looking and can lose the last
+  digits of very large numbers. Choose another form for the whole attachment:
+
+```sql
+ATTACH 'fusion' AS f (TYPE oracle_fusion, NUMBER_MODE 'decimal');  -- DECIMAL(38,6)
+ATTACH 'fusion' AS f (TYPE oracle_fusion, NUMBER_MODE 'text');     -- every digit, as text
+
+SELECT * FROM oracle_fusion_columns('GL_JE_LINES') WHERE lossy;    -- where it matters
+```
+
+**`oracle_fusion_query`** has no dictionary to ask and works the types out from the
+first page:
+
+- Codes with leading zeros, such as `'00123'`, stay text.
+- `all_varchar := true` keeps every column as text.
+- A query that finds no rows can be an error, since there is nothing to take the
+  columns from. [What to do](REFERENCE.md#a-query-that-returns-no-rows-is-an-error).
+
+**A value that does not fit its column becomes NULL**, so that one odd row does not
+cost you the rest. If you would rather know, use `on_cast_error := 'error'`: the
+query then fails and names the value.
+
+An empty string is NULL, as always in Oracle.
+
+<a name="filter-pushdown-is-conservative"></a>
+
+## What Fusion computes, and what you do
+
+On attached tables, a filter or total goes to Oracle when the result is certain to
+be the same. Otherwise your computer applies it to the rows that come back.
+**Either way the result is right; only the time differs.**
+
+| Oracle does it | Your computer does it |
+|---|---|
+| `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `IS NULL` on numbers and dates | Filters on `DOUBLE` columns without a declared precision |
+| `=`, `<>`, `IN` on text | `LIKE`, `<` and `>` on text, `= ''` |
+| `count`, `count(DISTINCT …)`, `sum` and `avg` of exact numbers, `min` and `max` of numbers and dates | `min` and `max` of text, `sum` and `avg` of `DOUBLE` |
+| `GROUP BY` numbers, dates and text | Totals in a query with any filter from this column |
+| The keys of a local table you join to | Joins between two Fusion tables |
+
+`EXPLAIN` shows the statement Oracle gets. For a join of two large Fusion tables,
+write it in Oracle SQL with `oracle_fusion_query` and let Oracle do it.
+[The exact rules](REFERENCE.md#settings).
+
+A query with `ROWNUM`, `OFFSET` or `FETCH` of its own in `oracle_fusion_query` is
+sent once, as written, and has to fit into one answer.
 
 ## Security notes
 
 ### Row-level security is not inherited
 
-Every request runs as the signed-in user, and Fusion checks that this user may
-run the report. Neither check restricts *which rows* the report returns.
+**Who can run the report can read whatever the report can read.** Fusion checks who
+you are and that you may run it. It does not limit *which rows* come back.
 
-- **Authentication is not data security.** Oracle is explicit that physical SQL
-  against base tables does not necessarily honour Fusion's data-security
-  profiles; for HCM the supported path is the `*_SECURED_LIST_V` views. See
-  [BI Publisher Secured List Views][secured-list-views]. Signing in as a user
-  with a narrow Fusion role does not narrow what this extension can read.
-- **`RP_ARB.xdo` is a privileged channel, not a reporting one.** It accepts an
-  arbitrary `SELECT` and returns what it produces. Whoever can run it can read
-  whatever its execution context can reach, and nothing on this side changes
-  that.
-- **Grant the report through a purpose-made custom role**, held only by the
-  people meant to have that reach, rather than adding it to a broad seeded role.
-  That grant is the real control, because it is enforced on Fusion's side where
-  a client cannot weaken it. Treat access to this report the way you would treat
-  a database account, not a report subscription.
-- **`secured_views := true` is a convenience, not a boundary.** It is a textual
-  rewrite done on this machine before the statement is sent, so anyone who can
-  run a query can simply leave it off. It covers eleven HR tables
-  (`src/secured_views.cpp`), it is **off by default**, and it applies to
-  statements sent through `oracle_fusion_query()` and to tables read through a
-  catalog attached with it. SQL inside a string is not seen.
+- **A narrow Fusion role does not narrow this.** Oracle says so itself: SQL on base
+  tables does not necessarily follow Fusion's data security. For HR the supported
+  way is the `*_SECURED_LIST_V` views
+  ([Oracle's documentation][secured-list-views]).
+- **Treat access to the report like a database account**, not like a report
+  subscription. Grant it through a role made for it, held only by the people meant
+  to have that reach. This is the control that counts, because Fusion enforces it.
+- **`secured_views := true` is a convenience, not a protection.** It reads eleven HR
+  tables through their secured views, but it works on your computer and anyone can
+  leave it off. [Details](REFERENCE.md#secured-hr-views).
 
 [secured-list-views]: https://docs.oracle.com/en/cloud/saas/human-resources/ochus/business-intelligence-publisher-secured-list-views.html
 
 ### Credentials on this machine
 
-- `CREATE PERSISTENT SECRET` writes `~/.duckdb/stored_secrets` **unencrypted**.
-  Redaction hides a password from `duckdb_secrets()`, not from the disk. A
-  temporary secret (the default) is not written at all.
-- SSO tokens are kept in memory only. The browser profile at
-  `~/.fusion_scanner/chrome-profile` does persist, and holds the session cookie.
-- OAuth tokens (`PROVIDER oauth`) are kept in memory only too, and requested
-  again when they expire. `CLIENT_SECRET` is hidden from `duckdb_secrets()`
-  the way a password is, and a `PERSISTENT` secret writes it to disk in the
-  clear the way it does a password. Whether BI Publisher accepts a client
-  credentials token, and which `OAUTH_SCOPE` it needs, has not been checked on a live
-  instance.
-- JWT signatures are not verified. Fusion authenticates a token when it is
-  used; the extension only reads the expiry to know when to ask for another.
+- **Passwords.** `CREATE SECRET` keeps them for the session.
+  `CREATE PERSISTENT SECRET` writes them to `~/.duckdb/stored_secrets`
+  **unencrypted**; `duckdb_secrets()` hides them from view, not from the disk. The
+  same goes for an OAuth client secret and a token you pass yourself.
+- **Tokens** from a browser sign-in or OAuth stay in memory.
+- **The browser profile** in `~/.fusion_scanner/chrome-profile` stays on disk with
+  its cookies.
+- **The table list** in `~/.fusion_scanner` holds names and descriptions, no data.
+- **Credentials go to their own host only**, and only over `https`.
+
+OAuth has not been tried on a live Fusion environment yet: which scope it needs, and
+whether BI Publisher accepts such a token, is open.
 
 ---
 
-See also: [the function reference](REFERENCE.md) for every function and
-setting, and the [README](../README.md) to start from the beginning.
+See also: [the setup guide](SETUP.md), [the reference](REFERENCE.md), and
+[the README](../README.md).
